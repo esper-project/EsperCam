@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDisplayName</key>
+    <string>Esper</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>4.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Esper requires camera access to capture attested video and Layer 1 multi-camera / TrueDepth physical telemetry.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Esper requires microphone access for audio recording in attested sessions.</string>
+    <key>NSMotionUsageDescription</key>
+    <string>Esper uses motion sensors to verify physical camera movement.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Esper requires photo library access to export attested videos to your camera roll.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Esper requires photo library access to save and verify attested videos in your Photos library.</string>
+    <key>UIRequiresFullScreen</key>
+    <true/>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+    </array>
+</dict>
+</plist>

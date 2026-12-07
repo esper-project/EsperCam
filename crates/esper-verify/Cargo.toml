@@ -1,0 +1,30 @@
+[package]
+name = "esper-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Verification state machine + JSON report"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+esper-crypto = { path = "../esper-crypto" }
+esper-l1 = { path = "../esper-l1" }
+esper-telemetry = { path = "../esper-telemetry" }
+esper-l2 = { path = "../esper-l2" }
+esper-bmff = { path = "../esper-bmff" }
+esper-jpeg = { path = "../esper-jpeg" }
+esper-jumbf = { path = "../esper-jumbf" }
+esper-manifest = { path = "../esper-manifest" }
+esper-attest = { path = "../esper-attest" }
+serde.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "blind-ca"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "ADR-007 Profile 2 Blind Certificate Authority scaffold (unimplemented placeholder)"
+
+[[bin]]
+name = "blind-ca"
+path = "src/main.rs"
+
+[dependencies]
+esper-types = { path = "../../crates/esper-types" }
+
+[lints]
+workspace = true

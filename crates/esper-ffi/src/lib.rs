@@ -1,0 +1,2292 @@
+//! UniFFI and C-ABI façade (the only crate the iOS app links).
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod c_abi;
+
+use esper_telemetry::{
+    evaluate_leaf0, generate_physical_context_summary, lens_pair_label, telemetry_blind_leaf0,
+    EvalResult, SegmentScorecardReport, Verdict,
+};
+use esper_types::{CanonicalCbor, Leaf0Extension, Leaf0Payload, LEAF0_MAX_BYTES};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::sync::{Arc, Mutex};
+
+uniffi::setup_scaffolding!();
+
+// ==============================================================================
+// 1. Error Types
+// ==============================================================================
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SignerError {
+    #[error("Hardware unavailable: {reason}")]
+    HardwareUnavailable { reason: String },
+    #[error("Signature failed: {reason}")]
+    SignatureFailed { reason: String },
+    #[error("Key destroyed or invalid")]
+    KeyDestroyed,
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum DecodeError {
+    #[error("Failed to decode segment: {reason}")]
+    DecodeFailed { reason: String },
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum EncodeError {
+    #[error("Failed to reencode segment: {reason}")]
+    EncodeFailed { reason: String },
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum EsperError {
+    #[error("Invalid configuration: {reason}")]
+    InvalidConfig { reason: String },
+    #[error("Capture error: {reason}")]
+    CaptureError { reason: String },
+    #[error("Crypto error: {reason}")]
+    CryptoError { reason: String },
+    #[error("Verification error: {reason}")]
+    VerificationError { reason: String },
+    #[error("Redaction error: {reason}")]
+    RedactionError { reason: String },
+    #[error("Network error: {reason}")]
+    NetworkError { reason: String },
+    #[error("IO error: {reason}")]
+    IoError { reason: String },
+}
+
+// ==============================================================================
+// 2. Data Records
+// ==============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HardwarePublicKeys {
+    pub p256_compressed: Vec<u8>,
+    pub mldsa65: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SignerCertificate {
+    pub cert_type: u8,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TimeToken {
+    pub token_type: u8,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PlanarFrame {
+    pub width: u32,
+    pub height: u32,
+    pub y_plane: Vec<u8>,
+    pub cb_plane: Vec<u8>,
+    pub cr_plane: Vec<u8>,
+    pub y_stride: u32,
+    pub c_stride: u32,
+    pub pts_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TileId {
+    pub row: u8,
+    pub col: u8,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PcmBlock {
+    pub timestamp_ns: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Leaf0EvalReport {
+    pub verdict: String,
+    pub verdict_code: u8,
+    pub rule_set_id: String,
+    pub facing: String,
+    pub capture_status: String,
+    pub capture_status_code: u8,
+    pub p_nonplanar_bp: u16,
+    pub center_p_nonplanar_bp: u16,
+    pub epi_ok_pct: u8,
+    pub tiles_planar: u8,
+    pub tiles_depth_step: u8,
+    pub tiles_unobservable: u8,
+    pub tile_map_6x4: Vec<u8>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DecodedLeaf0Report {
+    pub cbor_len: u32,
+    pub cbor_hex: String,
+    pub schema_ver: u8,
+    pub capture_us: u64,
+    pub max_skew_us: u16,
+    pub facing: String,
+    pub capture_status: String,
+    pub capture_status_code: u8,
+    pub flags: u16,
+    pub ext_id: u8,
+    pub lens_pair: Option<String>,
+    pub zoom_d10: Option<u8>,
+    pub wide_lut_applied: Option<bool>,
+    pub ultrawide_gdc_on: Option<bool>,
+    pub n_matches: Option<u16>,
+    pub epi_ok_pct: Option<u8>,
+    pub sigma_perp_urad: Option<u16>,
+    pub tau_epi_urad: Option<u16>,
+    pub td_accuracy_abs: Option<bool>,
+    pub td_quality_high: Option<bool>,
+    pub td_valid_pct: Option<u8>,
+    pub td_median_mm: Option<u16>,
+    pub tau_mm_x10: Option<u16>,
+    pub p_nonplanar_bp: u16,
+    pub center_p_nonplanar_bp: u16,
+    pub tiles_planar: u8,
+    pub tiles_depth_step: u8,
+    pub tiles_unobservable: u8,
+    pub tile_map_6x4: Vec<u8>,
+    pub eval: Leaf0EvalReport,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SessionConfig {
+    pub profile_id: u8,
+    pub crypto_suite_id: u16,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub fps: u32,
+    #[uniffi(default = "")]
+    pub device_model: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SegmentReport {
+    pub segment_index: u32,
+    pub duration_ms: u16,
+    pub is_idr: bool,
+    #[uniffi(default = 0)]
+    pub start_pts_ns: u64,
+    #[uniffi(default = 0)]
+    pub end_pts_ns: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SegmentStatus {
+    pub segment_index: u32,
+    pub chain_hash: Vec<u8>,
+    pub is_checkpoint: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SessionSummary {
+    pub total_segments: u32,
+    pub final_chain_hash: Vec<u8>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PhotoInput {
+    pub jpeg_bytes: Vec<u8>,
+    pub leaf0_cbor: Vec<u8>,
+    #[uniffi(default = "")]
+    pub device_model: String,
+    #[uniffi(default = 0)]
+    pub crypto_suite_id: u16,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RecoveryResult {
+    pub recovered_segments: u32,
+    pub last_checkpoint_index: u32,
+    pub is_complete: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerifyOptions {
+    pub allow_test_roots: bool,
+    pub verify_redacted: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerificationReport {
+    pub authenticity_status: String,
+    pub hardware_trust_root: String,
+    pub identity_mode: String,
+    pub crypto_suite: String,
+    pub pq_protection: String,
+    pub t_min: Option<u64>,
+    pub t_max: Option<u64>,
+    pub completeness: String,
+    pub overall_verdict: String,
+    pub rule_set_id: String,
+    pub device_model: String,
+    pub physical_context_summary: String,
+    pub latest_leaf0: Option<DecodedLeaf0Report>,
+    pub leaf0_summary_json: Option<String>,
+    pub segment_leaf0_json: Option<String>,
+    pub telemetry_eval_json: Option<String>,
+    pub report_json: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AudioSliceAction {
+    Mute,
+    Beep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct AudioRedactionSlice {
+    pub slice_index: u8,
+    pub action: AudioSliceAction,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RedactionPlan {
+    pub target_segment_index: u32,
+    pub blurred_tiles: Vec<TileId>,
+    pub muted_audio_slices: Vec<u8>,
+    pub audio_slice_actions: Vec<AudioRedactionSlice>,
+    pub apply_8px_guard_band: bool,
+}
+
+#[derive(uniffi::Object)]
+pub struct RedactionJob {
+    plan: RedactionPlan,
+    source_path: String,
+}
+
+#[uniffi::export]
+impl RedactionJob {
+    pub fn target_segment(&self) -> u32 {
+        self.plan.target_segment_index
+    }
+
+    pub fn source_path(&self) -> String {
+        self.source_path.clone()
+    }
+}
+
+// ==============================================================================
+// 3. Callback Traits & Adapters Implemented in Swift / Platform Shell
+// ==============================================================================
+
+#[uniffi::export(with_foreign)]
+pub trait HardwareSigner: Send + Sync {
+    fn public_keys(&self) -> HardwarePublicKeys;
+    fn signer_certificate(&self) -> SignerCertificate;
+    fn sign_p256(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError>;
+    fn sign_mldsa65(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError>;
+    fn destroy(&self) -> Result<(), SignerError>;
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FrameDecoder: Send + Sync {
+    fn decode_segment(
+        &self,
+        init: Vec<u8>,
+        fragment: Vec<u8>,
+    ) -> Result<Vec<PlanarFrame>, DecodeError>;
+}
+
+#[uniffi::export(with_foreign)]
+pub trait SegmentReencoder: Send + Sync {
+    fn reencode(
+        &self,
+        init: Vec<u8>,
+        fragment: Vec<u8>,
+        blur_tiles: Vec<TileId>,
+    ) -> Result<Vec<u8>, EncodeError>;
+}
+
+pub struct ForeignHardwareSignerAdapter {
+    foreign: Arc<dyn HardwareSigner>,
+}
+
+impl ForeignHardwareSignerAdapter {
+    pub fn new(foreign: Arc<dyn HardwareSigner>) -> Self {
+        Self { foreign }
+    }
+}
+
+impl esper_l2::signer::HardwareSigner for ForeignHardwareSignerAdapter {
+    fn sign(&self, format: u32, payload: &[u8]) -> Result<Vec<u8>, esper_l2::error::SignerError> {
+        match format {
+            esper_types::SIG_FORMAT_ECDSA_P256 => {
+                self.foreign
+                    .sign_p256(payload.to_vec())
+                    .map_err(|e| match e {
+                        SignerError::KeyDestroyed => esper_l2::error::SignerError::KeyDestroyed,
+                        SignerError::HardwareUnavailable { reason } => {
+                            esper_l2::error::SignerError::Other(reason)
+                        }
+                        SignerError::SignatureFailed { reason } => {
+                            esper_l2::error::SignerError::SigningFailed(reason)
+                        }
+                    })
+            }
+            esper_types::SIG_FORMAT_ML_DSA_65 => self
+                .foreign
+                .sign_mldsa65(payload.to_vec())
+                .map_err(|e| match e {
+                    SignerError::KeyDestroyed => esper_l2::error::SignerError::KeyDestroyed,
+                    SignerError::HardwareUnavailable { reason } => {
+                        esper_l2::error::SignerError::Other(reason)
+                    }
+                    SignerError::SignatureFailed { reason } => {
+                        esper_l2::error::SignerError::SigningFailed(reason)
+                    }
+                }),
+            other => Err(esper_l2::error::SignerError::UnsupportedFormat(other)),
+        }
+    }
+
+    fn public_key(&self, format: u32) -> Result<Vec<u8>, esper_l2::error::SignerError> {
+        let keys = self.foreign.public_keys();
+        match format {
+            esper_types::SIG_FORMAT_ECDSA_P256 => Ok(keys.p256_compressed),
+            esper_types::SIG_FORMAT_ML_DSA_65 => keys
+                .mldsa65
+                .ok_or(esper_l2::error::SignerError::KeyNotAvailable(format)),
+            other => Err(esper_l2::error::SignerError::UnsupportedFormat(other)),
+        }
+    }
+
+    fn certificate(&self) -> Result<(u32, Vec<u8>), esper_l2::error::SignerError> {
+        let cert = self.foreign.signer_certificate();
+        Ok((cert.cert_type as u32, cert.bytes))
+    }
+
+    fn destroy(&mut self) -> Result<(), esper_l2::error::SignerError> {
+        self.foreign.destroy().map_err(|e| match e {
+            SignerError::KeyDestroyed => esper_l2::error::SignerError::KeyDestroyed,
+            SignerError::HardwareUnavailable { reason } => {
+                esper_l2::error::SignerError::Other(reason)
+            }
+            SignerError::SignatureFailed { reason } => {
+                esper_l2::error::SignerError::SigningFailed(reason)
+            }
+        })
+    }
+}
+
+// ==============================================================================
+// 4. Layer 1 Leaf 0 Conversion Helpers
+// ==============================================================================
+
+fn eval_result_to_ffi(ev: &EvalResult) -> Leaf0EvalReport {
+    Leaf0EvalReport {
+        verdict: ev.verdict.as_str().to_string(),
+        verdict_code: ev.verdict.code(),
+        rule_set_id: ev.rule_set_id.clone(),
+        facing: ev.facing.as_str().to_string(),
+        capture_status: ev.capture_status.as_str().to_string(),
+        capture_status_code: ev.capture_status.as_u8(),
+        p_nonplanar_bp: ev.p_nonplanar_bp,
+        center_p_nonplanar_bp: ev.center_p_nonplanar_bp,
+        epi_ok_pct: ev.epi_ok_pct,
+        tiles_planar: ev.tiles_planar,
+        tiles_depth_step: ev.tiles_depth_step,
+        tiles_unobservable: ev.tiles_unobservable,
+        tile_map_6x4: ev.tile_map_6x4.clone(),
+        reason: ev.reason.clone(),
+    }
+}
+
+fn decode_leaf0_report_inner(leaf0_cbor: &[u8]) -> Result<DecodedLeaf0Report, EsperError> {
+    if leaf0_cbor.len() > LEAF0_MAX_BYTES {
+        return Err(EsperError::CaptureError {
+            reason: format!(
+                "Leaf 0 CBOR exceeds 128-byte limit ({} bytes)",
+                leaf0_cbor.len()
+            ),
+        });
+    }
+    let payload =
+        Leaf0Payload::from_cbor_strict_leaf0(leaf0_cbor).map_err(|e| EsperError::CaptureError {
+            reason: format!("Invalid Leaf 0 CBOR: {e}"),
+        })?;
+    let flags = payload
+        .decode_flags()
+        .map_err(|e| EsperError::CaptureError {
+            reason: format!("Invalid Leaf 0 flags: {e}"),
+        })?;
+    let ext = payload
+        .decode_extension()
+        .map_err(|e| EsperError::CaptureError {
+            reason: format!("Invalid Leaf 0 extension: {e}"),
+        })?;
+    let ev = evaluate_leaf0(leaf0_cbor).map_err(|e| EsperError::CaptureError {
+        reason: format!("Leaf 0 evaluation failed: {e}"),
+    })?;
+
+    let cbor_hex: String = leaf0_cbor.iter().map(|b| format!("{b:02x}")).collect();
+    let eval = eval_result_to_ffi(&ev);
+
+    let (rear_ext, front_ext) = match ext {
+        Leaf0Extension::Rear(r) => (Some(r), None),
+        Leaf0Extension::Front(f) => (None, Some(f)),
+        Leaf0Extension::None | Leaf0Extension::Unknown { .. } => (None, None),
+    };
+
+    Ok(DecodedLeaf0Report {
+        cbor_len: leaf0_cbor.len() as u32,
+        cbor_hex,
+        schema_ver: payload.schema_ver,
+        capture_us: payload.capture_us,
+        max_skew_us: payload.max_skew_us,
+        facing: flags.facing.as_str().to_string(),
+        capture_status: flags.capture_status.as_str().to_string(),
+        capture_status_code: flags.capture_status.as_u8(),
+        flags: payload.flags,
+        ext_id: payload.ext_id,
+        lens_pair: rear_ext.map(|_| lens_pair_label(flags.lens_pair_id).to_string()),
+        zoom_d10: rear_ext.map(|r| r.zoom_d10),
+        wide_lut_applied: rear_ext.map(|_| flags.wide_lut_applied()),
+        ultrawide_gdc_on: rear_ext.map(|_| flags.ultrawide_gdc_on()),
+        n_matches: rear_ext.map(|r| r.n_matches),
+        epi_ok_pct: rear_ext.map(|r| r.epi_ok_pct),
+        sigma_perp_urad: rear_ext.map(|r| r.sigma_perp_urad),
+        tau_epi_urad: rear_ext.map(|r| r.tau_epi_urad),
+        td_accuracy_abs: front_ext.map(|_| flags.td_accuracy_abs()),
+        td_quality_high: front_ext.map(|_| flags.td_quality_high()),
+        td_valid_pct: front_ext.map(|f| f.td_valid_pct),
+        td_median_mm: front_ext.map(|f| f.td_median_mm),
+        tau_mm_x10: front_ext.map(|f| f.tau_mm_x10),
+        p_nonplanar_bp: ev.p_nonplanar_bp,
+        center_p_nonplanar_bp: ev.center_p_nonplanar_bp,
+        tiles_planar: ev.tiles_planar,
+        tiles_depth_step: ev.tiles_depth_step,
+        tiles_unobservable: ev.tiles_unobservable,
+        tile_map_6x4: ev.tile_map_6x4,
+        eval,
+    })
+}
+
+fn segment_report_to_ffi(seg: &SegmentScorecardReport) -> DecodedLeaf0Report {
+    let rear = seg.rear.as_ref();
+    let front = seg.front.as_ref();
+    DecodedLeaf0Report {
+        cbor_len: seg.cbor_len as u32,
+        cbor_hex: seg.cbor_hex.clone(),
+        schema_ver: seg.schema_ver,
+        capture_us: seg.capture_us,
+        max_skew_us: seg.max_skew_us,
+        facing: seg.facing.as_str().to_string(),
+        capture_status: seg.capture_status.as_str().to_string(),
+        capture_status_code: seg.capture_status.as_u8(),
+        flags: seg.flags,
+        ext_id: seg.ext_id,
+        lens_pair: rear.map(|r| r.lens_pair.clone()),
+        zoom_d10: rear.map(|r| r.zoom_d10),
+        wide_lut_applied: rear.map(|r| r.wide_lut_applied),
+        ultrawide_gdc_on: rear.map(|r| r.ultrawide_gdc_on),
+        n_matches: rear.map(|r| r.n_matches),
+        epi_ok_pct: rear.map(|r| r.epi_ok_pct),
+        sigma_perp_urad: rear.map(|r| r.sigma_perp_urad),
+        tau_epi_urad: rear.map(|r| r.tau_epi_urad),
+        td_accuracy_abs: front.map(|f| f.td_accuracy_abs),
+        td_quality_high: front.map(|f| f.td_quality_high),
+        td_valid_pct: front.map(|f| f.td_valid_pct),
+        td_median_mm: front.map(|f| f.td_median_mm),
+        tau_mm_x10: front.map(|f| f.tau_mm_x10),
+        p_nonplanar_bp: seg.evaluation.p_nonplanar_bp,
+        center_p_nonplanar_bp: seg.evaluation.center_p_nonplanar_bp,
+        tiles_planar: seg.evaluation.tiles_planar,
+        tiles_depth_step: seg.evaluation.tiles_depth_step,
+        tiles_unobservable: seg.evaluation.tiles_unobservable,
+        tile_map_6x4: seg.evaluation.tile_map_6x4.clone(),
+        eval: eval_result_to_ffi(&seg.evaluation),
+    }
+}
+
+// ==============================================================================
+// 5. CaptureSession Object
+// ==============================================================================
+
+#[derive(Debug, Clone)]
+struct AudioFormatRun {
+    sample_rate: u32,
+    channels: u16,
+    sample_count: usize,
+    pcm_le_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct AudioContinuityAccumulator {
+    runs: Vec<AudioFormatRun>,
+    expected_next_pts_ns: Option<u64>,
+}
+
+impl AudioContinuityAccumulator {
+    fn push_block(&mut self, block: &PcmBlock, record_pcm_bytes: bool) {
+        if block.sample_rate < 8000
+            || block.channels == 0
+            || block.samples.is_empty()
+            || block.samples.len() % block.channels as usize != 0
+        {
+            self.expected_next_pts_ns = None;
+            return;
+        }
+        let frames = block.samples.len() / block.channels as usize;
+        let duration_ns = ((frames as u128 * 1_000_000_000u128) / block.sample_rate as u128) as u64;
+
+        let format_changed = self
+            .runs
+            .last()
+            .is_some_and(|r| r.sample_rate != block.sample_rate || r.channels != block.channels);
+        let pts_gap = self
+            .expected_next_pts_ns
+            .is_some_and(|exp| block.timestamp_ns.abs_diff(exp) > 25_000_000);
+
+        if self.runs.is_empty() || format_changed || pts_gap {
+            self.runs.push(AudioFormatRun {
+                sample_rate: block.sample_rate,
+                channels: block.channels,
+                sample_count: 0,
+                pcm_le_bytes: Vec::new(),
+            });
+        }
+
+        if let Some(run) = self.runs.last_mut() {
+            run.sample_count = run.sample_count.saturating_add(block.samples.len());
+            if record_pcm_bytes {
+                run.pcm_le_bytes.reserve(block.samples.len() * 2);
+                for &s in &block.samples {
+                    let clamped = s.clamp(-1.0, 1.0);
+                    let val = (clamped * 32767.0) as i16;
+                    run.pcm_le_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        self.expected_next_pts_ns = Some(block.timestamp_ns.saturating_add(duration_ns));
+    }
+
+    fn take_best_run(&mut self) -> Option<AudioFormatRun> {
+        let runs = std::mem::take(&mut self.runs);
+        runs.into_iter().max_by_key(|r| {
+            let ch = (r.channels as usize).max(1);
+            r.sample_count / ch
+        })
+    }
+}
+
+struct SessionInner {
+    engine: esper_l2::chain::L2SessionEngine,
+    journal: esper_manifest::SidecarJournal<File>,
+    video_accumulator: Option<Box<esper_l1::VideoTileAccumulator>>,
+    acc_dimensions: (u32, u32),
+    segment_frame_attempted: bool,
+    segment_frame_error: Option<String>,
+    audio_accumulator: AudioContinuityAccumulator,
+    init_bytes: Option<Vec<u8>>,
+    stopped: bool,
+    last_segment: Option<(
+        u64,
+        esper_types::L2SegmentChainRecord,
+        esper_types::SegmentL1Disclosure,
+    )>,
+}
+
+fn accumulate_planar_frame(
+    inner: &mut SessionInner,
+    frame: &PlanarFrame,
+) -> Result<(), EsperError> {
+    if inner.video_accumulator.is_none() {
+        return Ok(());
+    }
+    inner.segment_frame_attempted = true;
+
+    if frame.width == 0 || frame.height == 0 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+        let reason = format!(
+            "Invalid PlanarFrame dimensions {}x{} (must be even non-zero)",
+            frame.width, frame.height
+        );
+        inner.segment_frame_error = Some(reason.clone());
+        return Err(EsperError::CaptureError { reason });
+    }
+
+    let current_count = inner
+        .video_accumulator
+        .as_ref()
+        .map(|acc| acc.frame_count())
+        .unwrap_or(0);
+
+    if (frame.width, frame.height) != inner.acc_dimensions {
+        if current_count == 0 {
+            let new_acc =
+                esper_l1::VideoTileAccumulator::new(frame.width, frame.height).map_err(|e| {
+                    let reason = e.to_string();
+                    inner.segment_frame_error = Some(reason.clone());
+                    EsperError::CaptureError { reason }
+                })?;
+            inner.video_accumulator = Some(Box::new(new_acc));
+            inner.acc_dimensions = (frame.width, frame.height);
+        } else {
+            let reason = format!(
+                "Mid-segment PlanarFrame dimension mismatch: expected {}x{}, got {}x{}",
+                inner.acc_dimensions.0, inner.acc_dimensions.1, frame.width, frame.height
+            );
+            inner.segment_frame_error = Some(reason.clone());
+            return Err(EsperError::CaptureError { reason });
+        }
+    }
+
+    let yuv = esper_l1::Yuv420PlanarFrame {
+        y: &frame.y_plane,
+        cb: &frame.cb_plane,
+        cr: &frame.cr_plane,
+        y_stride: frame.y_stride as usize,
+        cb_stride: frame.c_stride as usize,
+        cr_stride: frame.c_stride as usize,
+    };
+    if let Some(acc) = inner.video_accumulator.as_mut() {
+        if let Err(e) = acc.add_frame(&yuv) {
+            let reason = e.to_string();
+            inner.segment_frame_error = Some(reason.clone());
+            return Err(EsperError::CaptureError { reason });
+        }
+    }
+    Ok(())
+}
+
+#[derive(uniffi::Object)]
+pub struct CaptureSession {
+    config: SessionConfig,
+    signer: Arc<dyn HardwareSigner>,
+    inner: Mutex<SessionInner>,
+}
+
+#[uniffi::export]
+impl CaptureSession {
+    #[uniffi::constructor]
+    pub fn start(
+        config: SessionConfig,
+        signer: Arc<dyn HardwareSigner>,
+        t_min: TimeToken,
+        journal_path: String,
+    ) -> Result<Arc<Self>, EsperError> {
+        let adapter = ForeignHardwareSignerAdapter::new(signer.clone());
+        let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+        let ephemeral_pubkey = ephemeral_signer.pubkey();
+
+        let capture_start_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let anchor = esper_l2::anchor::build_anchor(
+            config.profile_id as u32,
+            config.crypto_suite_id as u32,
+            capture_start_unix_ms,
+            t_min.token_type as u32,
+            t_min.bytes,
+            ephemeral_pubkey,
+            [0u8; 32],
+            &adapter,
+        )
+        .map_err(|e| EsperError::CaptureError {
+            reason: e.to_string(),
+        })?;
+
+        let engine = esper_l2::chain::L2SessionEngine::new(anchor.clone(), ephemeral_signer)
+            .map_err(|e| EsperError::CaptureError {
+                reason: e.to_string(),
+            })?;
+
+        let file = File::create(&journal_path).map_err(|e| EsperError::IoError {
+            reason: e.to_string(),
+        })?;
+        let mut journal = esper_manifest::SidecarJournal::new(file);
+        let model_opt = if config.device_model.is_empty() {
+            None
+        } else {
+            Some(config.device_model.as_str())
+        };
+        journal
+            .append_anchor_with_device_model(&anchor, model_opt)
+            .map_err(|e| EsperError::CaptureError {
+                reason: e.to_string(),
+            })?;
+
+        let video_accumulator = if config.frame_width > 0 && config.frame_height > 0 {
+            Some(Box::new(
+                esper_l1::VideoTileAccumulator::new(config.frame_width, config.frame_height)
+                    .map_err(|e| EsperError::CaptureError {
+                        reason: e.to_string(),
+                    })?,
+            ))
+        } else {
+            None
+        };
+
+        let inner = SessionInner {
+            engine,
+            journal,
+            video_accumulator,
+            acc_dimensions: (config.frame_width, config.frame_height),
+            segment_frame_attempted: false,
+            segment_frame_error: None,
+            audio_accumulator: AudioContinuityAccumulator::default(),
+            init_bytes: None,
+            stopped: false,
+            last_segment: None,
+        };
+
+        Ok(Arc::new(Self {
+            config,
+            signer,
+            inner: Mutex::new(inner),
+        }))
+    }
+
+    /// Accumulates a raw YUV420 frame from the recorded segment for D_k tile hashing.
+    pub fn push_segment_frame(&self, frame: PlanarFrame) -> Result<(), EsperError> {
+        let mut inner = self.inner.lock().map_err(|_| EsperError::CaptureError {
+            reason: "Mutex poisoned".into(),
+        })?;
+        if inner.stopped {
+            return Err(EsperError::CaptureError {
+                reason: "Session already stopped".into(),
+            });
+        }
+        accumulate_planar_frame(&mut inner, &frame)
+    }
+
+    pub fn push_video_frame(&self, frame: PlanarFrame) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if inner.stopped {
+            return;
+        }
+        let _ = accumulate_planar_frame(&mut inner, &frame);
+    }
+
+    pub fn push_audio_pcm(&self, block: PcmBlock) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if inner.stopped {
+            return;
+        }
+        inner.audio_accumulator.push_block(&block, true);
+    }
+
+    pub fn on_init_segment(&self, bytes: Vec<u8>) -> Result<(), EsperError> {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.init_bytes = Some(bytes);
+        }
+        Ok(())
+    }
+
+    pub fn on_media_segment(
+        &self,
+        bytes: Vec<u8>,
+        report: SegmentReport,
+    ) -> Result<SegmentStatus, EsperError> {
+        let mut inner = self.inner.lock().map_err(|_| EsperError::CaptureError {
+            reason: "Mutex poisoned".into(),
+        })?;
+
+        if inner.stopped {
+            return Err(EsperError::CaptureError {
+                reason: "Session already stopped".into(),
+            });
+        }
+
+        let frame_attempted = std::mem::replace(&mut inner.segment_frame_attempted, false);
+        let frame_error = inner.segment_frame_error.take();
+        let has_video_track = inner
+            .init_bytes
+            .as_deref()
+            .is_some_and(|ib| esper_bmff::parse_init_tracks(ib).video_track_id.is_some());
+
+        let acc_dims = inner.acc_dimensions;
+        let finished_digests = if let Some(acc) = inner.video_accumulator.take() {
+            if let Ok(new_acc) = esper_l1::VideoTileAccumulator::new(acc_dims.0, acc_dims.1) {
+                inner.video_accumulator = Some(Box::new(new_acc));
+            }
+            Some(acc.finish())
+        } else {
+            None
+        };
+
+        if let Some(err) = frame_error {
+            return Err(EsperError::CaptureError {
+                reason: format!(
+                    "Segment {} video frame ingestion failed: {err}",
+                    report.segment_index
+                ),
+            });
+        }
+
+        let tile_digests = match finished_digests {
+            Some(Ok(digests)) => digests,
+            Some(Err(e)) => {
+                if frame_attempted || has_video_track {
+                    return Err(EsperError::CaptureError {
+                        reason: format!(
+                            "Segment {} has no accumulated video frames for D_k tile digests: {e}",
+                            report.segment_index
+                        ),
+                    });
+                }
+                [[0u8; 24]; 64]
+            }
+            None => [[0u8; 24]; 64],
+        };
+
+        let best_audio_run = inner.audio_accumulator.take_best_run();
+        let (pcm_data, pcm_rate, pcm_ch) = match best_audio_run {
+            Some(run) => (run.pcm_le_bytes, run.sample_rate, run.channels),
+            None => (Vec::new(), 48000, 2),
+        };
+        let audio_slices = if let Some(init_bytes) = inner
+            .init_bytes
+            .as_deref()
+            .filter(|ib| esper_bmff::parse_init_tracks(ib).audio_track_id.is_some())
+        {
+            let aac_units: Vec<esper_l1::AacAccessUnit> =
+                esper_bmff::extract_fragment_audio_units(init_bytes, &bytes)
+                    .map_err(|e| EsperError::CaptureError {
+                        reason: format!(
+                            "Segment {} audio extraction failed: {e}",
+                            report.segment_index
+                        ),
+                    })?
+                    .into_iter()
+                    .map(|u| esper_l1::AacAccessUnit::new(u.pts_ms, u.data))
+                    .collect();
+            esper_l1::slice_aac(&aac_units)
+        } else if !pcm_data.is_empty() {
+            esper_l1::slice_pcm(&pcm_data, pcm_rate, pcm_ch, 2)
+                .unwrap_or_else(|_| esper_l1::empty_audio_slices())
+        } else {
+            esper_l1::empty_audio_slices()
+        };
+
+        // Video Mode is telemetry-blind (`ext_id = EXT_ID_NONE`).
+        let start_us = report.start_pts_ns / 1_000;
+        let leaf0_bytes =
+            telemetry_blind_leaf0(start_us)
+                .to_cbor()
+                .map_err(|e| EsperError::CaptureError {
+                    reason: format!("Failed to encode telemetry-blind Leaf 0: {e}"),
+                })?;
+
+        let mut seed = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+
+        let commitment = esper_l1::SegmentBuilder::new(report.segment_index, seed)
+            .with_scorecard(leaf0_bytes)
+            .with_segment_bytes(&bytes)
+            .with_tile_digests(tile_digests)
+            .with_audio_slices(audio_slices)
+            .build()
+            .map_err(|e| EsperError::CaptureError {
+                reason: e.to_string(),
+            })?;
+
+        let adapter = ForeignHardwareSignerAdapter::new(self.signer.clone());
+        let chain_record = inner
+            .engine
+            .step_segment(
+                &commitment.segment_root(),
+                report.duration_ms,
+                false,
+                Some(&adapter),
+            )
+            .map_err(|e| EsperError::CaptureError {
+                reason: e.to_string(),
+            })?;
+
+        use std::io::Seek;
+        let offset =
+            inner
+                .journal
+                .writer_mut()
+                .stream_position()
+                .map_err(|e| EsperError::IoError {
+                    reason: e.to_string(),
+                })?;
+
+        inner
+            .journal
+            .append_segment(&chain_record, commitment.disclosure())
+            .map_err(|e| EsperError::CaptureError {
+                reason: e.to_string(),
+            })?;
+
+        inner.last_segment = Some((
+            offset,
+            chain_record.clone(),
+            commitment.disclosure().clone(),
+        ));
+
+        let chain_hash = inner.engine.current_chain().to_vec();
+        let is_checkpoint = (chain_record.flags & esper_types::FLAG_CHECKPOINT) != 0;
+
+        Ok(SegmentStatus {
+            segment_index: chain_record.segment_index as u32,
+            chain_hash,
+            is_checkpoint,
+        })
+    }
+
+    pub fn stop(&self) -> Result<SessionSummary, EsperError> {
+        let mut inner = self.inner.lock().map_err(|_| EsperError::CaptureError {
+            reason: "Mutex poisoned".into(),
+        })?;
+
+        if !inner.stopped {
+            let mut adapter = ForeignHardwareSignerAdapter::new(self.signer.clone());
+
+            if let Some((offset, mut record, disclosure)) = inner.last_segment.take() {
+                let flags = esper_types::FLAG_FINAL | esper_types::FLAG_CHECKPOINT;
+                let current_chain = inner.engine.current_chain();
+                let ckpt_msg = esper_l2::compute_checkpoint_message(
+                    current_chain,
+                    record.segment_index as u32,
+                    flags as u8,
+                );
+                use esper_l2::signer::HardwareSigner as _;
+                if let (Ok(p256_sig), Ok(mldsa_sig)) = (
+                    adapter.sign(esper_types::SIG_FORMAT_ECDSA_P256, &ckpt_msg),
+                    adapter.sign(esper_types::SIG_FORMAT_ML_DSA_65, &ckpt_msg),
+                ) {
+                    record.flags = flags;
+                    record.checkpoint_sigs = vec![
+                        esper_types::Signature::new(esper_types::SIG_FORMAT_ECDSA_P256, p256_sig),
+                        esper_types::Signature::new(esper_types::SIG_FORMAT_ML_DSA_65, mldsa_sig),
+                    ];
+
+                    use std::io::Seek;
+                    let file = inner.journal.writer_mut();
+                    if file.seek(std::io::SeekFrom::Start(offset)).is_ok() {
+                        let _ = file.set_len(offset);
+                        let _ = inner.journal.append_segment(&record, &disclosure);
+                    }
+                }
+            }
+
+            let _ = inner.journal.append_finalizer(None);
+            let _ = inner.engine.stop_session(Some(&mut adapter));
+            inner.stopped = true;
+
+            if self.config.profile_id == esper_types::PROFILE_ANONYMOUS as u8 {
+                let _ = self.signer.destroy();
+            }
+        }
+
+        let total_segments = inner.engine.last_segment_index() as u32;
+        let final_chain_hash = inner.engine.current_chain().to_vec();
+
+        Ok(SessionSummary {
+            total_segments,
+            final_chain_hash,
+            complete: true,
+        })
+    }
+}
+
+// ==============================================================================
+// 6. Standalone Exported Functions
+// ==============================================================================
+
+#[uniffi::export]
+pub fn esper_version() -> String {
+    esper_types::SPEC_VERSION.to_string()
+}
+
+#[uniffi::export]
+pub fn build_synthetic_photo(width: u32, height: u32) -> Vec<u8> {
+    let w = width.clamp(16, u16::MAX as u32) as u16;
+    let h = height.clamp(16, u16::MAX as u32) as u16;
+    esper_jpeg::build_synthetic_baseline_jpeg(w, h)
+}
+
+#[uniffi::export]
+pub fn evaluate_leaf0_cbor(leaf0_cbor: Vec<u8>) -> Result<Leaf0EvalReport, EsperError> {
+    if leaf0_cbor.len() > LEAF0_MAX_BYTES {
+        return Err(EsperError::CaptureError {
+            reason: format!(
+                "Leaf 0 CBOR exceeds 128-byte limit ({} bytes)",
+                leaf0_cbor.len()
+            ),
+        });
+    }
+    let ev = evaluate_leaf0(&leaf0_cbor).map_err(|e| EsperError::CaptureError {
+        reason: format!("Invalid Leaf 0 CBOR: {e}"),
+    })?;
+    Ok(eval_result_to_ffi(&ev))
+}
+
+#[uniffi::export]
+pub fn decode_leaf0_cbor(leaf0_cbor: Vec<u8>) -> Result<DecodedLeaf0Report, EsperError> {
+    decode_leaf0_report_inner(&leaf0_cbor)
+}
+
+#[uniffi::export]
+pub fn default_unavailable_leaf0_cbor(capture_us: u64) -> Vec<u8> {
+    telemetry_blind_leaf0(capture_us)
+        .to_cbor()
+        .unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn mldsa65_pubkey_from_seed(seed: Vec<u8>) -> Result<Vec<u8>, EsperError> {
+    let seed = zeroize::Zeroizing::new(seed);
+    let seed_arr: zeroize::Zeroizing<[u8; 32]> =
+        zeroize::Zeroizing::new(seed.as_slice().try_into().map_err(|_| {
+            EsperError::CryptoError {
+                reason: format!("ML-DSA-65 seed must be 32 bytes, got {}", seed.len()),
+            }
+        })?);
+    Ok(esper_crypto::mldsa65_pubkey_from_seed(&seed_arr))
+}
+
+#[uniffi::export]
+pub fn mldsa65_sign_with_seed(seed: Vec<u8>, message: Vec<u8>) -> Result<Vec<u8>, EsperError> {
+    let seed = zeroize::Zeroizing::new(seed);
+    let seed_arr: zeroize::Zeroizing<[u8; 32]> =
+        zeroize::Zeroizing::new(seed.as_slice().try_into().map_err(|_| {
+            EsperError::CryptoError {
+                reason: format!("ML-DSA-65 seed must be 32 bytes, got {}", seed.len()),
+            }
+        })?);
+    Ok(esper_crypto::mldsa65_sign_with_seed(&seed_arr, &message))
+}
+
+#[uniffi::export]
+pub fn capture_photo(
+    input: PhotoInput,
+    signer: Arc<dyn HardwareSigner>,
+    t_min: TimeToken,
+) -> Result<Vec<u8>, EsperError> {
+    if input.leaf0_cbor.is_empty() || input.leaf0_cbor.len() > LEAF0_MAX_BYTES {
+        return Err(EsperError::CaptureError {
+            reason: format!(
+                "Photo capture requires a valid <= 128-byte Layer 1 Leaf 0 payload (got {} bytes)",
+                input.leaf0_cbor.len()
+            ),
+        });
+    }
+    let leaf0 = Leaf0Payload::from_cbor_strict_leaf0(&input.leaf0_cbor).map_err(|e| {
+        EsperError::CaptureError {
+            reason: format!("Invalid photo Leaf 0 CBOR: {e}"),
+        }
+    })?;
+    let _ = generate_physical_context_summary(&leaf0);
+
+    let stripped_jpeg = esper_jpeg::strip_app11_markers(&input.jpeg_bytes).map_err(|e| {
+        EsperError::CaptureError {
+            reason: format!("Failed to strip APP11 markers: {e}"),
+        }
+    })?;
+
+    let tile_digests = esper_jpeg::extract_tile_digests_from_jpeg(&stripped_jpeg).map_err(|e| {
+        EsperError::CaptureError {
+            reason: format!("Failed to extract DCT tile digests: {e}"),
+        }
+    })?;
+
+    let mut seed = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+
+    let commitment = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_scorecard(input.leaf0_cbor)
+        .with_stripped_jpeg(&stripped_jpeg)
+        .with_tile_digests(tile_digests)
+        .build()
+        .map_err(|e| EsperError::CaptureError {
+            reason: format!("Failed to build photo segment: {e}"),
+        })?;
+
+    let _pubkeys = signer.public_keys();
+    let resolved_suite: u32 = if input.crypto_suite_id == 0 {
+        esper_types::CRYPTO_SUITE_P256_SW_MLDSA
+    } else {
+        input.crypto_suite_id as u32
+    };
+
+    let adapter = ForeignHardwareSignerAdapter::new(signer);
+    let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let ephemeral_pubkey = ephemeral_signer.pubkey();
+
+    let capture_start_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let anchor = esper_l2::anchor::build_anchor(
+        esper_types::PROFILE_STANDARD,
+        resolved_suite,
+        capture_start_unix_ms,
+        t_min.token_type as u32,
+        t_min.bytes,
+        ephemeral_pubkey,
+        [0u8; 32],
+        &adapter,
+    )
+    .map_err(|e| EsperError::CaptureError {
+        reason: format!("Failed to build anchor: {e}"),
+    })?;
+
+    let mut engine = esper_l2::chain::L2SessionEngine::new(anchor.clone(), ephemeral_signer)
+        .map_err(|e| EsperError::CaptureError {
+            reason: format!("Failed to initialize L2 engine: {e}"),
+        })?;
+
+    let chain_record = engine
+        .step_segment(&commitment.segment_root(), 0, true, Some(&adapter))
+        .map_err(|e| EsperError::CaptureError {
+            reason: format!("Failed to step L2 photo segment: {e}"),
+        })?;
+
+    let mut session_id = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut session_id);
+
+    let diagnostics = if input.device_model.is_empty() {
+        None
+    } else {
+        let mut map = BTreeMap::new();
+        map.insert("device_model".to_string(), input.device_model);
+        Some(map)
+    };
+
+    let manifest = esper_types::EsperManifest {
+        spec_version: esper_types::SPEC_VERSION_U8,
+        session_id,
+        session_anchor: anchor,
+        chain_records: vec![chain_record],
+        segment_disclosures: vec![commitment.disclosure],
+        redacted_leaves: None,
+        t_max_receipt: None,
+        diagnostics,
+    };
+
+    let manifest_cbor =
+        esper_manifest::serialize_manifest(&manifest).map_err(|e| EsperError::CaptureError {
+            reason: format!("Failed to serialize manifest: {e}"),
+        })?;
+    let jumbf_payload = esper_jumbf::wrap_jumbf_manifest(&manifest_cbor);
+
+    esper_jpeg::inject_app11_jumbf(&stripped_jpeg, &jumbf_payload, 1).map_err(|e| {
+        EsperError::CaptureError {
+            reason: format!("Failed to inject APP11 JUMBF: {e}"),
+        }
+    })
+}
+
+#[uniffi::export]
+pub fn recover_session(
+    journal_path: String,
+    media_path: String,
+) -> Result<RecoveryResult, EsperError> {
+    let file = File::open(&journal_path).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+    let entries = esper_manifest::read_journal(file).map_err(|e| EsperError::CaptureError {
+        reason: e.to_string(),
+    })?;
+
+    if entries.is_empty() {
+        return Ok(RecoveryResult {
+            recovered_segments: 0,
+            last_checkpoint_index: 0,
+            is_complete: false,
+        });
+    }
+
+    let session_id = [0u8; 16];
+    let manifest = esper_manifest::reconstruct_manifest_from_journal(&entries, session_id)
+        .map_err(|e| EsperError::CaptureError {
+            reason: e.to_string(),
+        })?;
+
+    let mp4_bytes = std::fs::read(&media_path).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+
+    let embedded = esper_manifest::embed_manifest_in_fmp4(&mp4_bytes, &manifest).map_err(|e| {
+        EsperError::CaptureError {
+            reason: e.to_string(),
+        }
+    })?;
+
+    std::fs::write(&media_path, embedded).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+
+    let recovered_segments = manifest.chain_records.len() as u32;
+    let mut last_checkpoint_index = 0u32;
+    let mut is_complete = false;
+
+    for r in &manifest.chain_records {
+        if (r.flags & esper_types::FLAG_CHECKPOINT) != 0 {
+            last_checkpoint_index = r.segment_index as u32;
+        }
+        if (r.flags & esper_types::FLAG_FINAL) != 0 {
+            is_complete = true;
+        }
+    }
+
+    if entries
+        .iter()
+        .any(|e| e.entry_type == esper_manifest::journal::JOURNAL_ENTRY_FINALIZER)
+    {
+        is_complete = true;
+    }
+
+    Ok(RecoveryResult {
+        recovered_segments,
+        last_checkpoint_index,
+        is_complete,
+    })
+}
+
+struct FfiFrameDecoderAdapter(Arc<dyn FrameDecoder>);
+
+impl esper_verify::FrameDecoder for FfiFrameDecoderAdapter {
+    fn decode_segment(
+        &self,
+        init: Vec<u8>,
+        fragment: Vec<u8>,
+    ) -> Result<Vec<esper_verify::DecodedFrame>, String> {
+        self.0
+            .decode_segment(init, fragment)
+            .map(|frames| {
+                frames
+                    .into_iter()
+                    .map(|f| esper_verify::DecodedFrame {
+                        width: f.width,
+                        height: f.height,
+                        y_plane: f.y_plane,
+                        cb_plane: f.cb_plane,
+                        cr_plane: f.cr_plane,
+                        y_stride: f.y_stride as usize,
+                        cb_stride: f.c_stride as usize,
+                        cr_stride: f.c_stride as usize,
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct FfiSegmentReencoderAdapter(Arc<dyn SegmentReencoder>);
+
+impl esper_redact::SegmentReencoder for FfiSegmentReencoderAdapter {
+    fn reencode(
+        &self,
+        init: Vec<u8>,
+        fragment: Vec<u8>,
+        blur_tiles: Vec<esper_redact::TileId>,
+    ) -> Result<Vec<u8>, String> {
+        let ffi_tiles: Vec<TileId> = blur_tiles
+            .into_iter()
+            .map(|t| TileId {
+                row: t.row,
+                col: t.col,
+            })
+            .collect();
+        self.0
+            .reencode(init, fragment, ffi_tiles)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn convert_verify_report(
+    report: esper_verify::VerificationReport,
+    source_tag: &str,
+) -> VerificationReport {
+    let authenticity_status = serde_json::to_value(report.authenticity_status)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("{:?}", report.authenticity_status));
+
+    let hardware_trust_root = serde_json::to_value(report.hardware_trust_root)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("{:?}", report.hardware_trust_root));
+
+    let identity_mode = serde_json::to_value(report.identity_mode)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("{:?}", report.identity_mode));
+
+    let pq_protection = serde_json::to_value(report.pq_protection)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("{:?}", report.pq_protection));
+
+    let completeness = serde_json::to_value(report.completeness)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("{:?}", report.completeness));
+
+    let overall_verdict = report
+        .telemetry_evaluation
+        .as_ref()
+        .map(|t| t.overall_verdict.as_str().to_string())
+        .unwrap_or_else(|| Verdict::Inconclusive.as_str().to_string());
+
+    let rule_set_id = report
+        .telemetry_evaluation
+        .as_ref()
+        .map(|t| t.rule_set_id.clone())
+        .unwrap_or_else(|| esper_telemetry::RULE_SET_ID.to_string());
+
+    let device_model = report
+        .scorecard_summary
+        .as_ref()
+        .map(|s| s.device_model.clone())
+        .unwrap_or_default();
+
+    let latest_leaf0 = report
+        .segment_scorecards
+        .as_ref()
+        .and_then(|segs| segs.last())
+        .map(segment_report_to_ffi);
+
+    let leaf0_summary_json = report
+        .scorecard_summary
+        .as_ref()
+        .and_then(|s| serde_json::to_string(s).ok());
+    let segment_leaf0_json = report
+        .segment_scorecards
+        .as_ref()
+        .and_then(|s| serde_json::to_string(s).ok());
+    let telemetry_eval_json = report
+        .telemetry_evaluation
+        .as_ref()
+        .and_then(|s| serde_json::to_string(s).ok());
+
+    let report_json = serde_json::to_string_pretty(&report)
+        .unwrap_or_else(|_| format!(r#"{{"source":"{source_tag}"}}"#));
+
+    VerificationReport {
+        authenticity_status,
+        hardware_trust_root,
+        identity_mode,
+        crypto_suite: report.crypto_suite,
+        pq_protection,
+        t_min: Some(report.time_bounds.t_min),
+        t_max: report.time_bounds.t_max,
+        completeness,
+        overall_verdict,
+        rule_set_id,
+        device_model,
+        physical_context_summary: report.physical_context_summary,
+        latest_leaf0,
+        leaf0_summary_json,
+        segment_leaf0_json,
+        telemetry_eval_json,
+        report_json,
+    }
+}
+
+#[uniffi::export]
+pub fn verify_file(
+    path: String,
+    options: VerifyOptions,
+    decoder: Option<Arc<dyn FrameDecoder>>,
+) -> VerificationReport {
+    let media_bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            return VerificationReport {
+                authenticity_status: "TAMPERED_INVALID".to_string(),
+                hardware_trust_root: "UNKNOWN_UNTRUSTED".to_string(),
+                identity_mode: "DEVICE_CERT_VERIFIED".to_string(),
+                crypto_suite: "UNKNOWN".to_string(),
+                pq_protection: "NONE".to_string(),
+                t_min: None,
+                t_max: None,
+                completeness: "MISSING_SEGMENTS".to_string(),
+                overall_verdict: Verdict::Inconclusive.as_str().to_string(),
+                rule_set_id: esper_telemetry::RULE_SET_ID.to_string(),
+                device_model: String::new(),
+                physical_context_summary: "File read error".to_string(),
+                latest_leaf0: None,
+                leaf0_summary_json: None,
+                segment_leaf0_json: None,
+                telemetry_eval_json: None,
+                report_json: format!(r#"{{"path":"{}","error":"{}"}}"#, path, e),
+            };
+        }
+    };
+
+    verify_media_bytes(media_bytes, options, decoder)
+}
+
+#[uniffi::export]
+pub fn verify_media_bytes(
+    bytes: Vec<u8>,
+    options: VerifyOptions,
+    decoder: Option<Arc<dyn FrameDecoder>>,
+) -> VerificationReport {
+    let decoder_adapter = decoder.map(FfiFrameDecoderAdapter);
+    let report = esper_verify::verify_session_with_decoder(
+        &bytes,
+        options.allow_test_roots,
+        decoder_adapter
+            .as_ref()
+            .map(|d| d as &dyn esper_verify::FrameDecoder),
+    );
+    convert_verify_report(report, "memory")
+}
+
+#[uniffi::export]
+pub fn plan_redaction(path: String, plan: RedactionPlan) -> Result<Arc<RedactionJob>, EsperError> {
+    Ok(Arc::new(RedactionJob {
+        plan,
+        source_path: path,
+    }))
+}
+
+#[uniffi::export]
+pub fn apply_redaction(
+    job: Arc<RedactionJob>,
+    reencoder: Arc<dyn SegmentReencoder>,
+    out_path: String,
+) -> Result<(), EsperError> {
+    let source_bytes = std::fs::read(&job.source_path).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+
+    let plan = esper_redact::RedactionPlan {
+        target_segment_index: job.plan.target_segment_index,
+        blurred_tiles: job
+            .plan
+            .blurred_tiles
+            .iter()
+            .map(|t| esper_redact::TileId::new(t.row, t.col))
+            .collect(),
+        muted_audio_slices: job.plan.muted_audio_slices.clone(),
+        audio_slice_actions: job
+            .plan
+            .audio_slice_actions
+            .iter()
+            .map(|s| esper_redact::AudioRedactionSlice {
+                slice_index: s.slice_index,
+                action: match s.action {
+                    AudioSliceAction::Mute => esper_redact::AudioSliceAction::Mute,
+                    AudioSliceAction::Beep => esper_redact::AudioSliceAction::Beep,
+                },
+            })
+            .collect(),
+        apply_8px_guard_band: job.plan.apply_8px_guard_band,
+    };
+
+    let adapter = FfiSegmentReencoderAdapter(reencoder);
+    let (redacted_bytes, _manifest) =
+        esper_redact::apply_redaction(&source_bytes, &plan, Some(&adapter)).map_err(|e| {
+            EsperError::RedactionError {
+                reason: e.to_string(),
+            }
+        })?;
+
+    std::fs::write(&out_path, redacted_bytes).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn redact_jpeg_tiles(jpeg_bytes: Vec<u8>, wiped_tiles: Vec<u8>) -> Result<Vec<u8>, EsperError> {
+    let mut tile_ids = Vec::with_capacity(wiped_tiles.len());
+    for tile_num in wiped_tiles {
+        let tid = esper_redact::TileId::from_tile_number(tile_num).map_err(|e| {
+            EsperError::RedactionError {
+                reason: e.to_string(),
+            }
+        })?;
+        tile_ids.push(tid);
+    }
+
+    let (redacted_jpeg, _manifest) = esper_redact::redact_jpeg_tiles(&jpeg_bytes, &tile_ids)
+        .map_err(|e| EsperError::RedactionError {
+            reason: e.to_string(),
+        })?;
+    Ok(redacted_jpeg)
+}
+
+#[uniffi::export]
+pub fn build_tsa_request(digest: Vec<u8>) -> Vec<u8> {
+    esper_attest::build_tsa_request(&digest)
+}
+
+#[uniffi::export]
+pub fn attach_tmax_receipt(path: String, receipt: Vec<u8>) -> Result<(), EsperError> {
+    let media_bytes = std::fs::read(&path).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+
+    if media_bytes.starts_with(&[0xFF, 0xD8]) {
+        let jumbf_data = esper_jpeg::extract_app11_jumbf(&media_bytes).map_err(|e| {
+            EsperError::CaptureError {
+                reason: format!("Failed to extract APP11 JUMBF: {e}"),
+            }
+        })?;
+        let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).map_err(|e| {
+            EsperError::CaptureError {
+                reason: format!("Failed to extract JUMBF manifest: {e}"),
+            }
+        })?;
+        let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).map_err(|e| {
+            EsperError::CaptureError {
+                reason: format!("Failed to deserialize JPEG manifest: {e}"),
+            }
+        })?;
+
+        manifest.t_max_receipt = Some(esper_types::TMaxReceipt::new(
+            esper_types::T_MAX_RECEIPT_RFC3161,
+            receipt,
+        ));
+
+        let cbor_bytes = esper_manifest::serialize_manifest(&manifest).map_err(|e| {
+            EsperError::CaptureError {
+                reason: e.to_string(),
+            }
+        })?;
+        let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&cbor_bytes);
+        let updated_jpeg =
+            esper_jpeg::inject_app11_jumbf(&media_bytes, &new_jumbf, 1).map_err(|e| {
+                EsperError::CaptureError {
+                    reason: format!("Failed to inject APP11 JUMBF: {e}"),
+                }
+            })?;
+
+        std::fs::write(&path, updated_jpeg).map_err(|e| EsperError::IoError {
+            reason: e.to_string(),
+        })?;
+
+        return Ok(());
+    }
+
+    let mut manifest = esper_manifest::extract_manifest_from_fmp4(&media_bytes).map_err(|e| {
+        EsperError::CaptureError {
+            reason: e.to_string(),
+        }
+    })?;
+
+    manifest.t_max_receipt = Some(esper_types::TMaxReceipt::new(
+        esper_types::T_MAX_RECEIPT_RFC3161,
+        receipt,
+    ));
+
+    let cbor_bytes =
+        esper_manifest::serialize_manifest(&manifest).map_err(|e| EsperError::CaptureError {
+            reason: e.to_string(),
+        })?;
+    let jumbf_payload = esper_jumbf::wrap_jumbf_manifest(&cbor_bytes);
+
+    let updated_mp4 =
+        esper_bmff::replace_esper_uuid(&media_bytes, &jumbf_payload).map_err(|e| {
+            EsperError::CaptureError {
+                reason: e.to_string(),
+            }
+        })?;
+
+    std::fs::write(&path, updated_mp4).map_err(|e| EsperError::IoError {
+        reason: e.to_string(),
+    })?;
+
+    Ok(())
+}
+
+// ==============================================================================
+// 7. Unit Tests
+// ==============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c_abi::{
+        esper_l1_evaluate_leaf0, esper_l1_process_front_photo, esper_l1_process_rear_photo,
+        EsperEvalResult, EsperExtrinsics, EsperFrontPhotoInput, EsperIntrinsics,
+        EsperRearPhotoInput, ERR_BUF_TOO_SMALL, ERR_NULL_PTR,
+    };
+    use p256::ecdsa::signature::Signer as _;
+    use p256::ecdsa::SigningKey;
+
+    struct TestSigner {
+        sk: SigningKey,
+        mldsa_seed: [u8; 32],
+        cert_bytes: Vec<u8>,
+    }
+
+    impl TestSigner {
+        fn new() -> Self {
+            let sk = SigningKey::random(&mut rand_core::OsRng);
+            let mldsa_seed = [0x31u8; 32];
+            let cert_bytes = b"ESPER-MOCK-APP-ATTEST-CERTIFICATE".to_vec();
+            Self {
+                sk,
+                mldsa_seed,
+                cert_bytes,
+            }
+        }
+    }
+
+    impl HardwareSigner for TestSigner {
+        fn public_keys(&self) -> HardwarePublicKeys {
+            let vk = p256::ecdsa::VerifyingKey::from(&self.sk);
+            HardwarePublicKeys {
+                p256_compressed: vk.to_encoded_point(true).as_bytes().to_vec(),
+                mldsa65: Some(esper_crypto::mldsa65_pubkey_from_seed(&self.mldsa_seed)),
+            }
+        }
+
+        fn signer_certificate(&self) -> SignerCertificate {
+            SignerCertificate {
+                cert_type: 0x01,
+                bytes: self.cert_bytes.clone(),
+            }
+        }
+
+        fn sign_p256(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError> {
+            let sig: p256::ecdsa::Signature = self.sk.sign(&message);
+            Ok(sig.to_bytes().to_vec())
+        }
+
+        fn sign_mldsa65(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError> {
+            Ok(esper_crypto::mldsa65_sign_with_seed(
+                &self.mldsa_seed,
+                &message,
+            ))
+        }
+
+        fn destroy(&self) -> Result<(), SignerError> {
+            Ok(())
+        }
+    }
+
+    fn make_test_synthetic_jpeg() -> Vec<u8> {
+        esper_jpeg::build_synthetic_baseline_jpeg(64, 64)
+    }
+
+    fn make_test_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut b = Vec::with_capacity(size as usize);
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(fourcc);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    #[test]
+    fn test_version() {
+        assert_eq!(esper_version(), esper_types::SPEC_VERSION);
+    }
+
+    #[test]
+    // JUSTIFICATION: Exercises the C-ABI raw-pointer entrypoints with explicit // SAFETY: invariants per block.
+    #[allow(unsafe_code)]
+    fn test_c_abi_safety_and_roundtrip() {
+        let mut buf = [0u8; 128];
+        let mut eval = EsperEvalResult::default();
+
+        // Null pointers & undersized buffer rejected safely.
+        // SAFETY: Intentional null/undersized pointer checks verified by C-ABI guards.
+        unsafe {
+            assert_eq!(
+                esper_l1_process_rear_photo(std::ptr::null(), buf.as_mut_ptr(), 128),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                esper_l1_process_front_photo(std::ptr::null(), buf.as_mut_ptr(), 128),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                esper_l1_evaluate_leaf0(std::ptr::null(), 10, &mut eval),
+                ERR_NULL_PTR
+            );
+        }
+
+        // Front filtered flag -> CalibrationViolation (status 6), zero geometry, INCONCLUSIVE.
+        let front_in = EsperFrontPhotoInput {
+            capture_us: 1000,
+            truedepth_available: true,
+            truedepth_supported_mode: true,
+            truedepth_dropped: false,
+            imu_hardware_available: true,
+            imu_samples_present: true,
+            td_is_filtered: true,
+            td_accuracy_abs: true,
+            td_quality_high: true,
+            depth_skew_us: 200,
+            imu_excess_skew_us: 200,
+            depth_f16: std::ptr::null(),
+            depth_w: 0,
+            depth_h: 0,
+            depth_stride_elems: 0,
+            k_td: EsperIntrinsics {
+                fx: 220.0,
+                fy: 220.0,
+                cx: 120.0,
+                cy: 90.0,
+            },
+            inverse_lens_distortion_lut: std::ptr::null(),
+            inverse_lens_distortion_lut_len: 0,
+            distortion_center_x: 0.0,
+            distortion_center_y: 0.0,
+        };
+        // SAFETY: `front_in` and `buf` are valid stack-allocated values; `depth_f16` is null.
+        unsafe {
+            assert_eq!(
+                esper_l1_process_front_photo(&front_in, buf.as_mut_ptr(), 10),
+                ERR_BUF_TOO_SMALL
+            );
+            let n = esper_l1_process_front_photo(&front_in, buf.as_mut_ptr(), 128);
+            assert!(n > 0 && (n as usize) <= LEAF0_MAX_BYTES);
+            let rc = esper_l1_evaluate_leaf0(buf.as_ptr(), n as usize, &mut eval);
+            assert_eq!(rc, 0);
+            assert_eq!(eval.facing_code, 1);
+            assert_eq!(eval.verdict_code, Verdict::Inconclusive.code());
+        }
+
+        let rear_in = EsperRearPhotoInput {
+            capture_us: 2000,
+            lens_pair_id: esper_types::LENS_PAIR_NONE,
+            zoom_d10: 10,
+            hardware_multi_cam_available: false,
+            multi_cam_supported_mode: false,
+            shadow_sensor_dropped: false,
+            primary_gdc_enabled: false,
+            shadow_gdc_enabled: false,
+            imu_hardware_available: false,
+            imu_samples_present: false,
+            pair_skew_us: 0,
+            imu_excess_skew_us: 0,
+            primary_y: std::ptr::null(),
+            primary_w: 0,
+            primary_h: 0,
+            primary_stride: 0,
+            shadow_y: std::ptr::null(),
+            shadow_w: 0,
+            shadow_h: 0,
+            shadow_stride: 0,
+            k_p: EsperIntrinsics {
+                fx: 600.0,
+                fy: 600.0,
+                cx: 320.0,
+                cy: 240.0,
+            },
+            k_s: EsperIntrinsics {
+                fx: 600.0,
+                fy: 600.0,
+                cx: 320.0,
+                cy: 240.0,
+            },
+            extrinsics: EsperExtrinsics {
+                r_row_major: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                t_meters: [0.02, 0.0, 0.0],
+            },
+            wide_inverse_lut: std::ptr::null(),
+            wide_inverse_lut_len: 0,
+            wide_distortion_center_x: 0.0,
+            wide_distortion_center_y: 0.0,
+            wide_lut_ref_w: 0.0,
+            wide_lut_ref_h: 0.0,
+        };
+        // SAFETY: `rear_in` and `buf` are valid stack-allocated values; pointers are null.
+        unsafe {
+            let n = esper_l1_process_rear_photo(&rear_in, buf.as_mut_ptr(), 128);
+            assert!(n > 0 && (n as usize) <= LEAF0_MAX_BYTES);
+            let rc = esper_l1_evaluate_leaf0(buf.as_ptr(), n as usize, &mut eval);
+            assert_eq!(rc, 0);
+            assert_eq!(eval.facing_code, 0);
+            assert_eq!(eval.verdict_code, Verdict::Inconclusive.code());
+        }
+    }
+
+    #[test]
+    fn test_capture_session_telemetry_blind_and_device_model_persistence() {
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let journal_path = tmp_dir
+            .join(format!("test_l1_session_{pid}.esper"))
+            .to_string_lossy()
+            .to_string();
+        let media_path = tmp_dir
+            .join(format!("test_l1_session_{pid}.mp4"))
+            .to_string_lossy()
+            .to_string();
+
+        let config = SessionConfig {
+            profile_id: 0x01,
+            crypto_suite_id: 0x0001,
+            frame_width: 64,
+            frame_height: 64,
+            fps: 30,
+            device_model: "iPhone16,2".to_string(),
+        };
+        let signer = Arc::new(TestSigner::new());
+        let t_min = TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02, 0x03],
+        };
+        let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
+
+        session
+            .push_segment_frame(PlanarFrame {
+                width: 64,
+                height: 64,
+                y_plane: vec![128; 64 * 64],
+                cb_plane: vec![128; 32 * 32],
+                cr_plane: vec![128; 32 * 32],
+                y_stride: 64,
+                c_stride: 32,
+                pts_ns: 600_000_000,
+            })
+            .unwrap();
+
+        let moof = make_test_box(b"moof", b"moof_sample_content_1");
+        let mdat = make_test_box(b"mdat", b"mdat_sample_payload_1");
+        let mut fragment = Vec::new();
+        fragment.extend_from_slice(&moof);
+        fragment.extend_from_slice(&mdat);
+
+        let seg_status = session
+            .on_media_segment(
+                fragment.clone(),
+                SegmentReport {
+                    segment_index: 1,
+                    duration_ms: 1000,
+                    is_idr: true,
+                    start_pts_ns: 0,
+                    end_pts_ns: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(seg_status.segment_index, 1);
+
+        let summary = session.stop().unwrap();
+        assert!(summary.complete);
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&make_test_box(b"ftyp", b"isom\0\0\0\0"));
+        mp4.extend_from_slice(&make_test_box(b"moov", b"moov_content"));
+        mp4.extend_from_slice(&fragment);
+        std::fs::write(&media_path, &mp4).unwrap();
+
+        let rec = recover_session(journal_path.clone(), media_path.clone()).unwrap();
+        assert_eq!(rec.recovered_segments, 1);
+        assert!(rec.is_complete);
+
+        let rep = verify_file(
+            media_path.clone(),
+            VerifyOptions {
+                allow_test_roots: true,
+                verify_redacted: false,
+            },
+            None,
+        );
+        assert_eq!(rep.authenticity_status, "VERIFIED_EXACT");
+        assert_eq!(rep.overall_verdict, "TELEMETRY_ABSENT");
+        assert_eq!(rep.device_model, "iPhone16,2");
+        assert!(rep.latest_leaf0.is_some());
+
+        let _ = std::fs::remove_file(journal_path);
+        let _ = std::fs::remove_file(media_path);
+    }
+
+    #[test]
+    fn test_crash_recovery_incomplete() {
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let journal_path = tmp_dir
+            .join(format!("crash_test_{}.esper", pid))
+            .to_string_lossy()
+            .to_string();
+        let media_path = tmp_dir
+            .join(format!("crash_test_{}.mp4", pid))
+            .to_string_lossy()
+            .to_string();
+
+        let config = SessionConfig {
+            profile_id: 0x01,
+            crypto_suite_id: 0x0001,
+            frame_width: 64,
+            frame_height: 64,
+            fps: 30,
+            device_model: "iPhone16,2".to_string(),
+        };
+        let signer = Arc::new(TestSigner::new());
+        let t_min = TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02, 0x03],
+        };
+        let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
+
+        let moof = make_test_box(b"moof", b"moof_sample_content_1");
+        let mdat = make_test_box(b"mdat", b"mdat_sample_payload_1");
+        let mut fragment = Vec::new();
+        fragment.extend_from_slice(&moof);
+        fragment.extend_from_slice(&mdat);
+
+        let _ = session
+            .on_media_segment(
+                fragment.clone(),
+                SegmentReport {
+                    segment_index: 1,
+                    duration_ms: 1000,
+                    is_idr: true,
+                    start_pts_ns: 0,
+                    end_pts_ns: 0,
+                },
+            )
+            .unwrap();
+
+        drop(session);
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&make_test_box(b"ftyp", b"isom\0\0\0\0"));
+        mp4.extend_from_slice(&make_test_box(b"moov", b"moov_content"));
+        mp4.extend_from_slice(&fragment);
+        std::fs::write(&media_path, &mp4).unwrap();
+
+        let res = recover_session(journal_path.clone(), media_path.clone()).unwrap();
+        assert_eq!(res.recovered_segments, 1);
+        assert!(!res.is_complete);
+
+        let rep = verify_file(
+            media_path.clone(),
+            VerifyOptions {
+                allow_test_roots: true,
+                verify_redacted: false,
+            },
+            None,
+        );
+        assert_eq!(rep.authenticity_status, "VERIFIED_INCOMPLETE");
+        assert_eq!(rep.overall_verdict, "TELEMETRY_ABSENT");
+
+        let _ = std::fs::remove_file(journal_path);
+        let _ = std::fs::remove_file(media_path);
+    }
+
+    #[test]
+    fn test_tsa_request_and_tmax_attachment() {
+        let digest = vec![0x33u8; 32];
+        let req = build_tsa_request(digest);
+        assert_eq!(req.len(), 59);
+
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let journal_path = tmp_dir
+            .join(format!("tmax_test_{}.esper", pid))
+            .to_string_lossy()
+            .to_string();
+        let media_path = tmp_dir
+            .join(format!("tmax_test_{}.mp4", pid))
+            .to_string_lossy()
+            .to_string();
+
+        let config = SessionConfig {
+            profile_id: 0x01,
+            crypto_suite_id: 0x0001,
+            frame_width: 64,
+            frame_height: 64,
+            fps: 30,
+            device_model: "iPhone16,2".to_string(),
+        };
+        let signer = Arc::new(TestSigner::new());
+        let t_min = TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02, 0x03],
+        };
+        let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
+        let _ = session.on_media_segment(
+            vec![0xaa],
+            SegmentReport {
+                segment_index: 1,
+                duration_ms: 1000,
+                is_idr: true,
+                start_pts_ns: 0,
+                end_pts_ns: 0,
+            },
+        );
+        let _ = session.stop().unwrap();
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&[0u8; 4]);
+        mp4.extend_from_slice(&8u32.to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        std::fs::write(&media_path, &mp4).unwrap();
+
+        let _ = recover_session(journal_path.clone(), media_path.clone()).unwrap();
+
+        let receipt = vec![0x55; 64];
+        let attach_res = attach_tmax_receipt(media_path.clone(), receipt);
+        assert!(attach_res.is_ok());
+
+        let _ = std::fs::remove_file(journal_path);
+        let _ = std::fs::remove_file(media_path);
+    }
+
+    #[test]
+    fn test_capture_photo_l1_leaf0_and_verification() {
+        let signer = Arc::new(TestSigner::new());
+        let t_min = TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02, 0x03],
+        };
+
+        // 1. Missing/empty Leaf 0 fails closed
+        let empty_input = PhotoInput {
+            jpeg_bytes: make_test_synthetic_jpeg(),
+            leaf0_cbor: Vec::new(),
+            device_model: "iPhone16,2".to_string(),
+            crypto_suite_id: 0,
+        };
+        assert!(capture_photo(empty_input, signer.clone(), t_min.clone()).is_err());
+
+        // 2. Valid Front TrueDepth Leaf 0 (<= 128B) signs JPEG and persists device_model
+        let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(555_000)
+            .to_cbor()
+            .unwrap();
+        let input = PhotoInput {
+            jpeg_bytes: make_test_synthetic_jpeg(),
+            leaf0_cbor: leaf0_bytes,
+            device_model: "iPhone16,2".to_string(),
+            crypto_suite_id: 0,
+        };
+        let signed_jpeg = capture_photo(input, signer, t_min).expect("capture_photo");
+
+        let report = esper_verify::verify_session(&signed_jpeg, true);
+        assert_eq!(
+            report.authenticity_status,
+            esper_verify::AuthenticityStatus::VerifiedExact
+        );
+        assert!(report.physical_context_summary.contains("3D_VERIFIED"));
+        assert_eq!(
+            report.scorecard_summary.as_ref().unwrap().device_model,
+            "iPhone16,2"
+        );
+        assert_eq!(
+            report
+                .telemetry_evaluation
+                .as_ref()
+                .unwrap()
+                .overall_verdict,
+            Verdict::Verified3D
+        );
+    }
+
+    #[test]
+    fn test_ffi_redact_jpeg_tiles_and_attach_tmax_receipt_jpeg() {
+        let signer = Arc::new(TestSigner::new());
+        let t_min = TimeToken {
+            token_type: 1,
+            bytes: vec![0x11; 16],
+        };
+        let leaf0_bytes = esper_telemetry::default_rear_3d_leaf0(777_000)
+            .to_cbor()
+            .unwrap();
+        let input = PhotoInput {
+            jpeg_bytes: make_test_synthetic_jpeg(),
+            leaf0_cbor: leaf0_bytes,
+            device_model: "iPhone16,2".to_string(),
+            crypto_suite_id: 0,
+        };
+        let signed = capture_photo(input, signer, t_min).expect("capture_photo");
+
+        let redacted = redact_jpeg_tiles(signed.clone(), vec![1]).expect("redact_jpeg_tiles");
+        let rep = esper_verify::verify_session(&redacted, true);
+        assert_eq!(
+            rep.authenticity_status,
+            esper_verify::AuthenticityStatus::VerifiedRedactedExact
+        );
+
+        let tmp_jpg = std::env::temp_dir().join(format!("esper_tmax_{}.jpg", std::process::id()));
+        std::fs::write(&tmp_jpg, &signed).unwrap();
+        let receipt = b"TEST_RFC3161_TMAX_RECEIPT".to_vec();
+        attach_tmax_receipt(tmp_jpg.to_string_lossy().to_string(), receipt.clone())
+            .expect("attach_tmax_receipt on JPEG");
+
+        let updated_bytes = std::fs::read(&tmp_jpg).unwrap();
+        let jumbf = esper_jpeg::extract_app11_jumbf(&updated_bytes).unwrap();
+        let cbor = esper_jumbf::extract_jumbf_manifest(&jumbf).unwrap();
+        let manifest = esper_manifest::deserialize_manifest(&cbor).unwrap();
+        assert_eq!(
+            manifest
+                .t_max_receipt
+                .as_ref()
+                .map(|r| r.receipt_bytes.as_slice()),
+            Some(receipt.as_slice())
+        );
+
+        let _ = std::fs::remove_file(tmp_jpg);
+    }
+
+    struct HybridTestSigner {
+        p256: TestSigner,
+        mldsa_seed: [u8; 32],
+    }
+
+    impl HybridTestSigner {
+        fn new() -> Self {
+            Self {
+                p256: TestSigner::new(),
+                mldsa_seed: [0x7Au8; 32],
+            }
+        }
+    }
+
+    impl HardwareSigner for HybridTestSigner {
+        fn public_keys(&self) -> HardwarePublicKeys {
+            let mut keys = self.p256.public_keys();
+            keys.mldsa65 = Some(mldsa65_pubkey_from_seed(self.mldsa_seed.to_vec()).unwrap());
+            keys
+        }
+
+        fn signer_certificate(&self) -> SignerCertificate {
+            self.p256.signer_certificate()
+        }
+
+        fn sign_p256(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError> {
+            self.p256.sign_p256(message)
+        }
+
+        fn sign_mldsa65(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError> {
+            mldsa65_sign_with_seed(self.mldsa_seed.to_vec(), message).map_err(|e| {
+                SignerError::SignatureFailed {
+                    reason: e.to_string(),
+                }
+            })
+        }
+
+        fn destroy(&self) -> Result<(), SignerError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_ffi_capture_photo_hybrid_mldsa65_suites_and_tamper_rejection() {
+        let signer = Arc::new(HybridTestSigner::new());
+        let t_min = TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02, 0x03],
+        };
+        let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(888_000)
+            .to_cbor()
+            .unwrap();
+
+        // Suite auto-resolved to 0x0001 (SOFTWARE PQ protection)
+        let sw_jpeg = capture_photo(
+            PhotoInput {
+                jpeg_bytes: make_test_synthetic_jpeg(),
+                leaf0_cbor: leaf0_bytes.clone(),
+                device_model: "iPhone16,2".to_string(),
+                crypto_suite_id: 0,
+            },
+            signer.clone(),
+            t_min.clone(),
+        )
+        .expect("hybrid suite 0x0001 capture_photo");
+        let rep_sw = esper_verify::verify_session(&sw_jpeg, true);
+        assert_eq!(
+            rep_sw.authenticity_status,
+            esper_verify::AuthenticityStatus::VerifiedExact
+        );
+        assert_eq!(rep_sw.crypto_suite, "0x0001");
+        assert_eq!(rep_sw.pq_protection, esper_attest::PqProtection::Software);
+
+        // Explicit Suite 0x0002 (HARDWARE PQ protection)
+        let hw_jpeg = capture_photo(
+            PhotoInput {
+                jpeg_bytes: make_test_synthetic_jpeg(),
+                leaf0_cbor: leaf0_bytes,
+                device_model: "iPhone17,2".to_string(),
+                crypto_suite_id: 0x0002,
+            },
+            signer,
+            t_min,
+        )
+        .expect("hybrid suite 0x0002 capture_photo");
+        let rep_hw = esper_verify::verify_session(&hw_jpeg, true);
+        assert_eq!(
+            rep_hw.authenticity_status,
+            esper_verify::AuthenticityStatus::VerifiedExact
+        );
+        assert_eq!(rep_hw.crypto_suite, "0x0002");
+        assert_eq!(rep_hw.pq_protection, esper_attest::PqProtection::Hardware);
+
+        // Tamper 1 bit in ML-DSA-65 anchor signature -> fail closed (TamperedInvalid)
+        let jumbf = esper_jpeg::extract_app11_jumbf(&hw_jpeg).unwrap();
+        let cbor = esper_jumbf::extract_jumbf_manifest(&jumbf).unwrap();
+        let mut manifest = esper_manifest::deserialize_manifest(&cbor).unwrap();
+        let mldsa_sig = manifest
+            .session_anchor
+            .anchor_hardware_sigs
+            .iter_mut()
+            .find(|s| s.sig_format == esper_types::SIG_FORMAT_ML_DSA_65)
+            .expect("ML-DSA-65 signature present");
+        mldsa_sig.signature_bytes[0] ^= 0x01;
+        let rep_tampered = esper_verify::verify_manifest_and_media(&manifest, &hw_jpeg, true);
+        assert_eq!(
+            rep_tampered.authenticity_status,
+            esper_verify::AuthenticityStatus::TamperedInvalid
+        );
+    }
+
+    #[test]
+    fn test_ffi_unsupported_suite_0x0003_rejected_fail_closed() {
+        let signer = Arc::new(HybridTestSigner::new());
+        let t_min = TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02, 0x03],
+        };
+        let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(999_000)
+            .to_cbor()
+            .unwrap();
+
+        let photo_res = capture_photo(
+            PhotoInput {
+                jpeg_bytes: make_test_synthetic_jpeg(),
+                leaf0_cbor: leaf0_bytes,
+                device_model: "iPhone16,2".to_string(),
+                crypto_suite_id: 0x0003,
+            },
+            signer.clone(),
+            t_min.clone(),
+        );
+        assert!(matches!(photo_res, Err(EsperError::CaptureError { .. })));
+
+        let tmp_journal = std::env::temp_dir()
+            .join(format!("suite3_reject_{}.esper", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let session_res = CaptureSession::start(
+            SessionConfig {
+                profile_id: 0x01,
+                crypto_suite_id: 0x0003,
+                frame_width: 64,
+                frame_height: 64,
+                fps: 30,
+                device_model: "iPhone16,2".to_string(),
+            },
+            signer,
+            t_min,
+            tmp_journal,
+        );
+        assert!(matches!(session_res, Err(EsperError::CaptureError { .. })));
+    }
+}

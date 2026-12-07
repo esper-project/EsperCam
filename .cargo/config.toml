@@ -1,0 +1,6 @@
+[build]
+# Workspace-wide cargo configuration
+# Warnings are denied in CI, warnings allowed for local dev
+
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-feature=-fma"]

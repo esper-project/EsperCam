@@ -1,0 +1,20 @@
+[package]
+name = "esper-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Deterministic Layer 1 physical telemetry core and stateless Leaf 0 evaluator"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+libm = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

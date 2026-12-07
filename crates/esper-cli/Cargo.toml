@@ -1,0 +1,33 @@
+[package]
+name = "esper-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Esper command-line interface"
+
+[[bin]]
+name = "esper"
+path = "src/main.rs"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+esper-telemetry = { path = "../esper-telemetry" }
+esper-crypto = { path = "../esper-crypto" }
+esper-l1 = { path = "../esper-l1" }
+esper-l2 = { path = "../esper-l2" }
+esper-bmff = { path = "../esper-bmff" }
+esper-jumbf = { path = "../esper-jumbf" }
+esper-manifest = { path = "../esper-manifest" }
+esper-jpeg = { path = "../esper-jpeg" }
+esper-verify = { path = "../esper-verify" }
+esper-redact = { path = "../esper-redact" }
+clap = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

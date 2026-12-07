@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/esper-types",
+    "crates/esper-crypto",
+    "crates/esper-l1",
+    "crates/esper-telemetry",
+    "crates/esper-l2",
+    "crates/esper-bmff",
+    "crates/esper-jpeg",
+    "crates/esper-jumbf",
+    "crates/esper-manifest",
+    "crates/esper-attest",
+    "crates/esper-redact",
+    "crates/esper-verify",
+    "crates/esper-net",
+    "crates/esper-ffi",
+    "crates/esper-cli",
+    "services/blind-ca",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0 OR MIT"
+authors = ["Esper Program Team"]
+repository = "https://github.com/StanWski/EsperCam"
+
+[workspace.dependencies]
+sha2 = "0.10"
+hmac = "0.12"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+ml-dsa = "0.1"
+minicbor = { version = "0.25", features = ["derive", "std"] }
+zeroize = { version = "1.8", features = ["derive"] }
+rand_core = "0.6"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "1.0"
+libm = "0.2"
+proptest = "1.5"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

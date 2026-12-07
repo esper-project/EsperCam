@@ -1,0 +1,1178 @@
+import SwiftUI
+import UIKit
+import AVFoundation
+import Photos
+import CryptoKit
+import EsperCore
+import EsperCapture
+import EsperSensors
+import EsperSecurity
+import EsperStorage
+import EsperEditing
+
+// MARK: - State Enums
+
+/// Camera and microphone runtime authorization states.
+public enum PermissionState: Equatable {
+    case checking
+    case notDetermined
+    case granted
+    case denied(camera: Bool, audio: Bool)
+}
+
+/// Recording lifecycle states.
+public enum CaptureState: Equatable {
+    case idle
+    case recording
+    case finalizing
+}
+
+// MARK: - CaptureViewModel
+
+/// Root coordinator wiring `EsperCaptureController`, `EsperSensorManager` (100 Hz),
+/// `EsperSecurityManager`, `EsperStorageManager`, and `EsperAlbumService`.
+@MainActor
+public final class CaptureViewModel: ObservableObject {
+    @Published public var permissionState: PermissionState = .checking
+    @Published public var captureState: CaptureState = .idle
+    @Published public var recordingSeconds: Int = 0
+    @Published public var segmentCount: Int = 0
+    @Published public var isSecureEnclave: Bool = false
+    @Published public var hasMultiCam: Bool = false
+
+    @Published public var showGallery: Bool = false
+    @Published public var showMediaPicker: Bool = false
+    @Published public var showInfoSheet: Bool = false
+    @Published public var showViewer: Bool = false
+    @Published public var isImporting: Bool = false
+    @Published public var errorMessage: String?
+    @Published public var activePipelineAlert: EsperPipelineAlert?
+    @Published public var isRecoveringPipeline: Bool = false
+    @Published public var recoveryStatusBanner: String?
+    @Published public var isThermalBannerActive: Bool = false
+
+    @Published public var viewerMediaURL: URL?
+    @Published public var viewerAssetLocalId: String?
+    @Published public var viewerReport: VerificationReport?
+    public var pendingImportedSelection: (url: URL, assetLocalId: String?)?
+    public var isMediaPickerDismissed: Bool = true
+    private var activeScreenFlashCount: Int = 0
+    private var savedPreFlashBrightness: CGFloat?
+
+    #if DEBUG
+    @Published public var allowDevTestRoots: Bool = true
+    #else
+    @Published public var allowDevTestRoots: Bool = false
+    #endif
+    @Published public var isAnonymousMode: Bool = false
+    @Published public var isDeveloperMode: Bool {
+        didSet {
+            UserDefaults.standard.set(isDeveloperMode, forKey: Self.developerModeDefaultsKey)
+            if isDeveloperMode {
+                startLiveTelemetryPollingIfNeeded()
+            } else {
+                stopLiveTelemetryPolling()
+            }
+        }
+    }
+
+    @Published public var liveTelemetry: EsperLiveTelemetrySnapshot?
+    @Published public var lastPhotoReport: VerificationReport?
+    @Published public var lastPhotoLeaf0: DecodedLeaf0Report?
+    @Published public var lastPhotoURL: URL?
+    @Published public private(set) var isCapturingPhoto: Bool = false
+
+    private static let developerModeDefaultsKey = "esperDeveloperModeEnabled"
+    private var liveTelemetryTask: Task<Void, Never>?
+    private var isEvaluatingLiveTelemetry: Bool = false
+
+    public let captureController = EsperCaptureController()
+    public let albumService = EsperAlbumService()
+    public let storageManager = EsperStorageManager()
+    public let securityManager = EsperSecurityManager()
+    public let sensorManager = EsperSensorManager()
+
+    private var activeSession: CaptureSession?
+    private var activeWriter: EsperFmp4SegmentWriter?
+    private var currentPaths: SessionPaths?
+    private var activeSigner: EsperHardwareSigner?
+    private var useSimulatedFeedOverride: Bool = false
+    private var recordingStartUptime: TimeInterval = 0
+    private var hudTimer: Timer?
+    private var isStartingRecording: Bool = false
+    private var pendingStopRecording: Bool = false
+    private var foregroundObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private let healthMonitor = EsperPipelineHealthMonitor()
+    private var recoveryTask: Task<Void, Never>?
+    private var healthWatchdogTask: Task<Void, Never>?
+    private var lastAutoRebootTriggeredAt: TimeInterval = 0
+
+    public var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        if useSimulatedFeedOverride {
+            return true
+        }
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) == nil
+        #endif
+    }
+
+    public init() {
+        #if DEBUG
+        let defaultDevMode = true
+        #else
+        let defaultDevMode = false
+        #endif
+        if UserDefaults.standard.object(forKey: Self.developerModeDefaultsKey) != nil {
+            self.isDeveloperMode = UserDefaults.standard.bool(forKey: Self.developerModeDefaultsKey)
+        } else {
+            self.isDeveloperMode = defaultDevMode
+        }
+
+        checkHardwareSecurity()
+
+        // Wire 100 Hz unified host-clock IMU window providers into Layer 1 CaptureController.
+        let mgr = sensorManager
+        captureController.imuWindowStatsProvider = { startUs, endUs in
+            mgr.windowStats(startUs: startUs, endUs: endUs)
+        }
+        captureController.imuSettledWindowStatsProvider = { startUs, endUs, queue, completion in
+            mgr.settledWindowStats(startUs: startUs, endUs: endUs, deliverOn: queue, completion: completion)
+        }
+        captureController.imuPeekStatsProvider = { startUs, endUs in
+            mgr.peekWindowStats(startUs: startUs, endUs: endUs)
+        }
+        sensorManager.onClockSkewUpdate = { [weak captureController] skewNs in
+            captureController?.engine.latestClockSkewNs = skewNs
+        }
+        sensorManager.onUnavailable = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.sensorManager.isAvailable else { return }
+                self.handlePipelineFault(.imuStreamUnavailable)
+            }
+        }
+        captureController.onWindowHealthSample = { [weak self] sample in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncThermalStateBanner(isCritical: sample.isThermalCritical)
+                let action = self.healthMonitor.evaluateWindowHealth(sample)
+                self.executeRecoveryAction(action)
+            }
+        }
+        captureController.onPipelineFault = { [weak self] fault in
+            Task { @MainActor [weak self] in
+                self?.handlePipelineFault(fault)
+            }
+        }
+        captureController.onInterruptionStateChanged = { [weak self] interrupted in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.healthMonitor.setSessionInterrupted(interrupted)
+                if interrupted {
+                    self.recoveryTask?.cancel()
+                    self.isRecoveringPipeline = false
+                    if !self.isThermalBannerActive {
+                        self.recoveryStatusBanner = "Camera paused by iOS interruption"
+                    }
+                } else if !self.isRecoveringPipeline && !self.isThermalBannerActive {
+                    self.recoveryStatusBanner = nil
+                }
+            }
+        }
+        captureController.onSessionTransitionCompleted = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.healthMonitor.markRebootCompleted()
+                self.isRecoveringPipeline = false
+                if !self.isThermalBannerActive {
+                    self.recoveryStatusBanner = nil
+                }
+            }
+        }
+        sensorManager.startGyroscopeStreaming(frequencyHz: 100.0)
+
+        #if canImport(UIKit)
+        let sensor = sensorManager
+        let controller = captureController
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            sensor.handleForegroundResume()
+            controller.handleForegroundResume()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncThermalStateBanner(isCritical: ProcessInfo.processInfo.thermalState == .critical)
+                self.startHealthWatchdogIfNeeded()
+            }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stopHealthWatchdog()
+            }
+        }
+        #endif
+
+        let sentinel = EsperRecoverySentinel(storageManager: storageManager)
+        _ = sentinel.processInterruptedSessions()
+    }
+
+    deinit {
+        if let observer = foregroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        healthWatchdogTask?.cancel()
+        recoveryTask?.cancel()
+    }
+
+    private func checkHardwareSecurity() {
+        #if !targetEnvironment(simulator) && !os(macOS)
+        self.isSecureEnclave = SecureEnclave.isAvailable
+        self.hasMultiCam = AVCaptureMultiCamSession.isMultiCamSupported
+        #else
+        self.isSecureEnclave = false
+        self.hasMultiCam = false
+        #endif
+    }
+
+    // MARK: - Permissions
+
+    public func checkPermissions() async {
+        #if targetEnvironment(simulator)
+        self.permissionState = .granted
+        await albumService.refreshAlbum()
+        #else
+        let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+
+        if videoStatus == .authorized && audioStatus == .authorized {
+            self.permissionState = .granted
+            captureController.configureSession(position: captureController.activePosition, startRunning: true)
+            startLiveTelemetryPollingIfNeeded()
+            startHealthWatchdogIfNeeded()
+            await albumService.refreshAlbum()
+        } else if videoStatus == .denied || videoStatus == .restricted
+                    || audioStatus == .denied || audioStatus == .restricted {
+            self.permissionState = .denied(
+                camera: videoStatus == .denied || videoStatus == .restricted,
+                audio: audioStatus == .denied || audioStatus == .restricted
+            )
+        } else {
+            self.permissionState = .notDetermined
+        }
+        #endif
+    }
+
+    public func requestPermissions() async {
+        #if targetEnvironment(simulator)
+        self.permissionState = .granted
+        await albumService.refreshAlbum()
+        #else
+        let videoGranted = await AVCaptureDevice.requestAccess(for: .video)
+        let audioGranted = await AVCaptureDevice.requestAccess(for: .audio)
+
+        if videoGranted && audioGranted {
+            self.permissionState = .granted
+            captureController.configureSession(position: captureController.activePosition, startRunning: true)
+            startLiveTelemetryPollingIfNeeded()
+            startHealthWatchdogIfNeeded()
+            await albumService.refreshAlbum()
+        } else {
+            let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            self.permissionState = .denied(
+                camera: videoStatus != .authorized,
+                audio: audioStatus != .authorized
+            )
+        }
+        #endif
+    }
+
+    public func openSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString),
+              UIApplication.shared.canOpenURL(url) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    public func continueWithSimulatorMode() {
+        self.useSimulatedFeedOverride = true
+        self.permissionState = .granted
+        startLiveTelemetryPollingIfNeeded()
+    }
+
+    public func startLiveTelemetryPollingIfNeeded() {
+        guard isDeveloperMode, permissionState == .granted, liveTelemetryTask == nil else { return }
+        liveTelemetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self = self, self.isDeveloperMode else { break }
+                if !self.showViewer && !self.showGallery && !self.isEvaluatingLiveTelemetry {
+                    self.isEvaluatingLiveTelemetry = true
+                    let controller = self.captureController
+                    let snapshot = await Task.detached(priority: .utility) {
+                        controller.evaluateCurrentLiveTelemetry()
+                    }.value
+                    self.liveTelemetry = snapshot
+                    self.isEvaluatingLiveTelemetry = false
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            self?.liveTelemetryTask = nil
+        }
+    }
+
+    public func stopLiveTelemetryPolling() {
+        liveTelemetryTask?.cancel()
+        liveTelemetryTask = nil
+        isEvaluatingLiveTelemetry = false
+    }
+
+    public func dismissLastPhotoTelemetry() {
+        lastPhotoReport = nil
+        lastPhotoLeaf0 = nil
+        lastPhotoURL = nil
+    }
+
+    // MARK: - Video Recording (1.0 s Segments, Telemetry-Blind ext_id = 0, 1.5s T_max Wait)
+
+    public func startRecording() async {
+        guard captureState == .idle, !isStartingRecording else { return }
+        isStartingRecording = true
+        pendingStopRecording = false
+        errorMessage = nil
+        healthMonitor.setRecording(true)
+
+        do {
+            let paths = try storageManager.createSessionPaths(isProfile2: isAnonymousMode)
+            self.currentPaths = paths
+            self.segmentCount = 0
+            self.recordingSeconds = 0
+            self.lastPhotoReport = nil
+            self.lastPhotoLeaf0 = nil
+            self.lastPhotoURL = nil
+
+            captureController.engine.latestClockSkewNs = sensorManager.currentClockSkewNs
+
+            #if DEBUG
+            let isDev = true
+            #else
+            let isDev = isSimulator || allowDevTestRoots
+            #endif
+
+            let signer = securityManager.createSigner(testMode: isSimulator, ephemeral: isAnonymousMode)
+            self.activeSigner = signer
+
+            let tMin: TimeToken
+            if let cached = securityManager.cachedTMinToken(maxAge: 86_400) {
+                tMin = cached
+            } else {
+                tMin = try await securityManager.fetchTMinToken(isTestMode: isDev)
+            }
+
+            let analysisWidth: UInt32 = 64
+            let analysisHeight: UInt32 = 64
+            let deviceModel = EsperDeviceModel.currentIdentifier()
+            let config = isAnonymousMode
+                ? SessionConfig.anonymousAnalysis(fps: 30, analysisWidth: analysisWidth, analysisHeight: analysisHeight, deviceModel: deviceModel, cryptoSuiteId: signer.cryptoSuiteId)
+                : SessionConfig.standardAnalysis(fps: 30, analysisWidth: analysisWidth, analysisHeight: analysisHeight, deviceModel: deviceModel, cryptoSuiteId: signer.cryptoSuiteId)
+            let session = try CaptureSession.create(
+                config: config,
+                signer: signer,
+                tMin: tMin,
+                journalURL: paths.journalURL
+            )
+            self.activeSession = session
+
+            let sessionKey = isAnonymousMode ? EsperEphemeralKeyStore.generateAndStoreKey(sessionId: paths.sessionId) : nil
+            let audioCfg = captureController.currentAudioWriterConfig()
+            let writer = EsperFmp4SegmentWriter(
+                captureURL: paths.captureURL,
+                session: session,
+                encryptedCaptureURL: isAnonymousMode ? paths.encryptedCaptureURL : nil,
+                sessionKey: sessionKey,
+                analysisWidth: analysisWidth,
+                analysisHeight: analysisHeight,
+                fps: 30,
+                onSegmentSealed: { [weak self] count in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.captureState == .recording else { return }
+                        self.segmentCount = count
+                    }
+                },
+                audioChannelCount: audioCfg.channels,
+                audioSampleRate: audioCfg.sampleRate
+            )
+            self.activeWriter = writer
+            captureController.attachRecording(session: session, writer: writer)
+
+            #if targetEnvironment(simulator) || os(macOS)
+            if isSimulator {
+                writer.startSyntheticFeed(width: 640, height: 360)
+            }
+            #endif
+
+            self.captureState = .recording
+            self.isStartingRecording = false
+            startWallClockTimer()
+
+            if pendingStopRecording {
+                pendingStopRecording = false
+                await stopRecording()
+            }
+        } catch {
+            self.isStartingRecording = false
+            self.pendingStopRecording = false
+            self.healthMonitor.setRecording(false)
+            self.errorMessage = "Failed to start recording: \(error.localizedDescription)"
+            self.captureState = .idle
+            if let fault = EsperPipelineHealthMonitor.classifyError(error, context: .videoRecordingStart) {
+                self.handlePipelineFault(fault)
+            }
+        }
+    }
+
+    public func stopRecording() async {
+        if isStartingRecording {
+            pendingStopRecording = true
+            return
+        }
+        guard captureState == .recording,
+              let session = activeSession,
+              let paths = currentPaths else { return }
+
+        captureState = .finalizing
+        hudTimer?.invalidate()
+        hudTimer = nil
+        recordingSeconds = max(1, Int((ProcessInfo.processInfo.systemUptime - recordingStartUptime).rounded()))
+
+        captureController.detachRecording()
+        let writer = activeWriter
+        activeWriter = nil
+
+        do {
+            if let writer = writer {
+                let total = await writer.finish()
+                self.segmentCount = max(self.segmentCount, total)
+                if let captureErr = writer.captureError {
+                    _ = try? session.stop()
+                    self.activeSession = nil
+                    if paths.isProfile2 {
+                        try? activeSigner?.destroy()
+                    }
+                    throw captureErr
+                }
+            }
+
+            let summary = try session.stop()
+            self.activeSession = nil
+
+            _ = try storageManager.finalizeSession(paths: paths)
+            if paths.isProfile2 {
+                try? activeSigner?.destroy()
+            }
+
+            let photosURL = await storageManager.preparePhotosExport(paths: paths)
+
+            let receipt = await securityManager.fetchTMaxReceipt(
+                forDigest: summary.finalChainHash,
+                timeout: 1.5
+            )
+            if let receipt = receipt {
+                try? EsperCore.attachTmaxReceipt(at: paths.finalizedURL, receipt: receipt)
+                if photosURL != paths.finalizedURL {
+                    try? EsperCore.attachTmaxReceipt(at: photosURL, receipt: receipt)
+                }
+            }
+
+            var savedAssetId: String? = nil
+            do {
+                savedAssetId = try await albumService.saveVideo(
+                    fileURL: paths.finalizedURL,
+                    fallbackPassthroughURL: photosURL
+                )
+            } catch EsperAlbumError.permissionDenied {
+                self.handlePipelineFault(.permissionDenied(resource: "Photos"))
+            } catch {
+                // Capture remains preserved in private Esper storage even if Photos export fails.
+            }
+            storageManager.registerMaster(
+                masterURL: paths.finalizedURL,
+                sessionId: paths.sessionId.uuidString,
+                assetLocalId: savedAssetId
+            )
+
+            if receipt == nil {
+                storageManager.enqueuePendingTMax(
+                    assetLocalId: savedAssetId,
+                    masterURL: paths.finalizedURL,
+                    manifestDigest: summary.finalChainHash
+                )
+            }
+
+            let report = await EsperCore.verify(
+                at: paths.finalizedURL,
+                allowTestRoots: isSimulator || allowDevTestRoots,
+                verifyRedacted: true,
+                decoder: EsperVideoFrameDecoder()
+            )
+            self.viewerMediaURL = paths.finalizedURL
+            self.viewerAssetLocalId = savedAssetId
+            self.viewerReport = report
+            self.captureState = .idle
+            self.healthMonitor.setRecording(false)
+            self.showViewer = true
+        } catch {
+            self.errorMessage = "Recording finalization failed: \(error.localizedDescription)"
+            self.captureState = .idle
+            self.healthMonitor.setRecording(false)
+            if let fault = EsperPipelineHealthMonitor.classifyError(error, context: .videoFinalization) {
+                self.handlePipelineFault(fault)
+            }
+        }
+    }
+
+    // MARK: - Still Photo Capture
+
+    public func capturePhoto() async {
+        guard captureState == .idle, !isCapturingPhoto else { return }
+        isCapturingPhoto = true
+        defer { isCapturingPhoto = false }
+        errorMessage = nil
+
+        let useSoftwareScreenFlash = captureController.shouldUseSoftwareScreenFlash(for: captureController.activePosition)
+        if useSoftwareScreenFlash {
+            captureController.engine.recordPreFlashShutterTimestampNs(EsperCaptureController.currentHostTimeNs())
+            if activeScreenFlashCount == 0 {
+                savedPreFlashBrightness = UIScreen.main.brightness
+                captureController.setScreenFlashActive(true)
+                UIScreen.main.brightness = 1.0
+            }
+            activeScreenFlashCount += 1
+            try? await Task.sleep(nanoseconds: 140_000_000)
+        }
+        defer {
+            captureController.engine.recordPreFlashShutterTimestampNs(nil)
+            if useSoftwareScreenFlash {
+                activeScreenFlashCount = max(0, activeScreenFlashCount - 1)
+                if activeScreenFlashCount == 0 {
+                    captureController.setScreenFlashActive(false)
+                    if let prev = savedPreFlashBrightness {
+                        UIScreen.main.brightness = prev
+                        savedPreFlashBrightness = nil
+                    }
+                }
+            }
+        }
+
+        do {
+            let paths = try storageManager.createSessionPaths()
+            self.currentPaths = paths
+            let photoURL = paths.sessionDirectory.appendingPathComponent("capture.jpg")
+
+            #if DEBUG
+            let isDev = true
+            #else
+            let isDev = isSimulator || allowDevTestRoots
+            #endif
+
+            let signer = securityManager.createSigner(testMode: isSimulator, ephemeral: isAnonymousMode)
+            defer {
+                if isAnonymousMode {
+                    try? signer.destroy()
+                }
+            }
+            let tMin: TimeToken
+            if let cached = securityManager.cachedTMinToken(maxAge: 86_400) {
+                tMin = cached
+            } else {
+                tMin = try await securityManager.fetchTMinToken(isTestMode: isDev)
+            }
+
+            let engine = captureController.engine
+            engine.latestClockSkewNs = sensorManager.currentClockSkewNs
+            let deviceModel = EsperDeviceModel.currentIdentifier()
+
+            let signedJpeg: Data
+            #if !targetEnvironment(simulator) && os(iOS)
+            if !useSimulatedFeedOverride {
+                let still = try await captureController.captureHardwareStillJpeg(
+                    flashMode: captureController.flashMode
+                )
+                signedJpeg = try engine.capturePhoto(
+                    signer: signer,
+                    tMin: tMin,
+                    outputURL: photoURL,
+                    rawJpegBytes: still.data,
+                    deviceModel: deviceModel,
+                    aspectRatio: captureController.aspectRatio,
+                    shutterPtsNs: useSoftwareScreenFlash ? nil : still.shutterPtsNs,
+                    cryptoSuiteId: signer.cryptoSuiteId
+                )
+            } else {
+                let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
+                signedJpeg = try engine.capturePhoto(
+                    signer: signer,
+                    tMin: tMin,
+                    outputURL: photoURL,
+                    rawJpegBytes: rawJpeg,
+                    deviceModel: deviceModel,
+                    aspectRatio: captureController.aspectRatio,
+                    cryptoSuiteId: signer.cryptoSuiteId
+                )
+            }
+            #else
+            let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
+            signedJpeg = try engine.capturePhoto(
+                signer: signer,
+                tMin: tMin,
+                outputURL: photoURL,
+                rawJpegBytes: rawJpeg,
+                deviceModel: deviceModel,
+                aspectRatio: captureController.aspectRatio,
+                cryptoSuiteId: signer.cryptoSuiteId
+            )
+            #endif
+
+            let allowTestRootsForVerify = isSimulator || allowDevTestRoots
+            if isDeveloperMode {
+                let immediateReport = await EsperCore.verify(
+                    at: photoURL,
+                    allowTestRoots: allowTestRootsForVerify,
+                    verifyRedacted: false,
+                    decoder: nil
+                )
+                self.lastPhotoReport = immediateReport
+                self.lastPhotoLeaf0 = immediateReport.latestLeaf0
+                self.lastPhotoURL = photoURL
+            }
+
+            let capturedSessionId = paths.sessionId
+            let capturedAlbumService = self.albumService
+            let capturedStorageManager = self.storageManager
+            let capturedSecurityManager = self.securityManager
+            Task { @MainActor in
+                var finalJpeg = signedJpeg
+                let manifestDigest = Data(SHA256.hash(data: finalJpeg))
+                let receipt = await capturedSecurityManager.fetchTMaxReceipt(forDigest: manifestDigest, timeout: 1.5)
+                if let receipt = receipt {
+                    try? EsperCore.attachTmaxReceipt(at: photoURL, receipt: receipt)
+                    if let updated = try? Data(contentsOf: photoURL) {
+                        finalJpeg = updated
+                    }
+                }
+
+                var savedAssetId: String? = nil
+                do {
+                    savedAssetId = try await capturedAlbumService.savePhoto(signedData: finalJpeg)
+                } catch EsperAlbumError.permissionDenied {
+                    self.handlePipelineFault(.permissionDenied(resource: "Photos"))
+                } catch {
+                    // Photo remains preserved in private Esper storage even if Photos export fails.
+                }
+
+                if let masterURL = try? capturedStorageManager.storePhotoMaster(data: finalJpeg, id: capturedSessionId) {
+                    capturedStorageManager.registerMaster(
+                        masterURL: masterURL,
+                        sessionId: capturedSessionId.uuidString,
+                        assetLocalId: savedAssetId
+                    )
+                    if receipt == nil {
+                        capturedStorageManager.enqueuePendingTMax(
+                            assetLocalId: savedAssetId,
+                            masterURL: masterURL,
+                            manifestDigest: manifestDigest
+                        )
+                    }
+                }
+            }
+        } catch {
+            self.errorMessage = "Photo capture failed: \(error.localizedDescription)"
+            if let fault = EsperPipelineHealthMonitor.classifyError(error, context: .photoCapture) {
+                self.handlePipelineFault(fault)
+            }
+        }
+    }
+
+    // MARK: - Import / Verify
+
+    public func presentMediaPicker() {
+        pendingImportedSelection = nil
+        isMediaPickerDismissed = false
+        showMediaPicker = true
+    }
+
+    public func handleMediaPickerDismissed() {
+        isMediaPickerDismissed = true
+        processPendingImportIfNeeded()
+    }
+
+    public func handlePickedMedia(url: URL, assetLocalId: String?) {
+        pendingImportedSelection = (url, assetLocalId)
+        if isMediaPickerDismissed {
+            processPendingImportIfNeeded()
+        }
+    }
+
+    public func processPendingImportIfNeeded() {
+        guard isMediaPickerDismissed, let pending = pendingImportedSelection else { return }
+        pendingImportedSelection = nil
+        Task {
+            await evaluateImportedMedia(at: pending.url, assetLocalId: pending.assetLocalId)
+        }
+    }
+
+    public func evaluateImportedMedia(at url: URL, assetLocalId: String? = nil) async {
+        isImporting = true
+        errorMessage = nil
+
+        let targetURL = storageManager.resolveMasterURL(for: url, assetLocalId: assetLocalId) ?? url
+        let report = await EsperCore.verify(
+            at: targetURL,
+            allowTestRoots: isSimulator || allowDevTestRoots,
+            verifyRedacted: true,
+            decoder: EsperVideoFrameDecoder()
+        )
+        self.viewerMediaURL = targetURL
+        self.viewerAssetLocalId = assetLocalId
+        self.viewerReport = report
+        self.isImporting = false
+        self.showViewer = true
+    }
+
+    // MARK: - Self-Healing Pipeline Recovery & Alert Escalation
+
+    public func startHealthWatchdogIfNeeded() {
+        guard !isSimulator, permissionState == .granted, healthWatchdogTask == nil else { return }
+        healthWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.permissionState == .granted else { break }
+                let isAppActive: Bool = {
+                    #if canImport(UIKit)
+                    return UIApplication.shared.applicationState == .active
+                    #else
+                    return true
+                    #endif
+                }()
+                let isCritical = (ProcessInfo.processInfo.thermalState == .critical)
+                self.syncThermalStateBanner(isCritical: isCritical)
+                self.healthMonitor.setTransitioning(self.captureController.isFlippingCamera)
+
+                if isAppActive,
+                   !self.showViewer,
+                   !self.showGallery,
+                   !self.showMediaPicker,
+                   self.captureState == .idle,
+                   !self.isRecoveringPipeline,
+                   let stalledSec = self.captureController.checkFrameStarvation(stallThresholdSeconds: 4.0) {
+                    self.handlePipelineFault(.frameStreamStalled(secondsWithoutFrames: stalledSec))
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            self?.healthWatchdogTask = nil
+        }
+    }
+
+    public func stopHealthWatchdog() {
+        healthWatchdogTask?.cancel()
+        healthWatchdogTask = nil
+    }
+
+    private func syncThermalStateBanner(isCritical: Bool) {
+        healthMonitor.setThermalCritical(isCritical)
+        if isCritical {
+            if !isThermalBannerActive {
+                isThermalBannerActive = true
+            }
+            if !isRecoveringPipeline {
+                recoveryStatusBanner = "iPhone Too Hot — 3D Verification Paused"
+            }
+        } else if isThermalBannerActive {
+            isThermalBannerActive = false
+            if !isRecoveringPipeline && !captureController.isSessionInterrupted {
+                recoveryStatusBanner = nil
+            }
+        }
+    }
+
+    public func handlePipelineFault(_ fault: EsperPipelineFault) {
+        if case .sessionRuntimeError = fault, captureState == .recording {
+            // Fail closed: stop and finalize completed segments before alerting and recovering preview.
+            Task { @MainActor [weak self] in
+                await self?.stopRecording()
+            }
+        }
+        let action = healthMonitor.handleFault(fault)
+        executeRecoveryAction(action)
+    }
+
+    private func executeRecoveryAction(_ action: EsperRecoveryAction) {
+        switch action {
+        case .none:
+            return
+
+        case .rebootSensorsOnly(let attempt, let maxAttempts, let delaySeconds, _):
+            recoveryTask?.cancel()
+            isRecoveringPipeline = true
+            recoveryStatusBanner = "Re-syncing motion sensor (\(attempt)/\(maxAttempts))…"
+            recoveryTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if delaySeconds > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000.0))
+                }
+                guard !Task.isCancelled else {
+                    self.healthMonitor.markRebootCompleted()
+                    self.isRecoveringPipeline = false
+                    return
+                }
+                _ = self.sensorManager.restartGyroscopeStreaming()
+                self.healthMonitor.markRebootCompleted()
+                self.isRecoveringPipeline = false
+                if !self.isThermalBannerActive {
+                    self.recoveryStatusBanner = nil
+                }
+            }
+
+        case .rebootCameraPipeline(let attempt, let maxAttempts, let delaySeconds, let alsoRestartSensors, _):
+            recoveryTask?.cancel()
+            isRecoveringPipeline = true
+            lastAutoRebootTriggeredAt = ProcessInfo.processInfo.systemUptime
+            recoveryStatusBanner = "Re-syncing camera (\(attempt)/\(maxAttempts))…"
+            recoveryTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if delaySeconds > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000.0))
+                }
+                guard !Task.isCancelled, self.captureState == .idle else {
+                    self.healthMonitor.markRebootCompleted()
+                    self.isRecoveringPipeline = false
+                    return
+                }
+                if alsoRestartSensors {
+                    _ = self.sensorManager.restartGyroscopeStreaming()
+                }
+                self.captureController.rebootPipeline()
+
+                // Safety timeout in case session transition completion does not fire (e.g., simulator/no-op).
+                let startToken = self.lastAutoRebootTriggeredAt
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if !Task.isCancelled, self.lastAutoRebootTriggeredAt == startToken, self.isRecoveringPipeline {
+                    self.healthMonitor.markRebootCompleted()
+                    self.isRecoveringPipeline = false
+                    if !self.isThermalBannerActive {
+                        self.recoveryStatusBanner = nil
+                    }
+                }
+            }
+
+        case .escalateToUser(let alert):
+            recoveryTask?.cancel()
+            isRecoveringPipeline = false
+            if !isThermalBannerActive && !captureController.isSessionInterrupted {
+                recoveryStatusBanner = nil
+            }
+            if activePipelineAlert?.fault != alert.fault {
+                activePipelineAlert = alert
+            }
+        }
+    }
+
+    public func handleAlertPrimaryAction(_ alert: EsperPipelineAlert) {
+        activePipelineAlert = nil
+        errorMessage = nil
+
+        switch alert.primaryAction {
+        case .retryPipelineReboot:
+            healthMonitor.resetBudgetForManualRetry()
+            isRecoveringPipeline = true
+            recoveryStatusBanner = "Restarting camera…"
+            _ = sensorManager.restartGyroscopeStreaming()
+            captureController.rebootPipeline()
+            recoveryTask?.cancel()
+            recoveryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.healthMonitor.markRebootCompleted()
+                self.isRecoveringPipeline = false
+                if !self.isThermalBannerActive {
+                    self.recoveryStatusBanner = nil
+                }
+            }
+
+        case .retryOperation:
+            if case .timestampServerUnreachable = alert.fault {
+                #if DEBUG
+                let isDev = true
+                #else
+                let isDev = isSimulator || allowDevTestRoots
+                #endif
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let token = await self.securityManager.prefetchTMinIfNeeded(isTestMode: isDev)
+                    if token == nil {
+                        self.handlePipelineFault(.timestampServerUnreachable(reason: "Still offline or TSA server unreachable"))
+                    }
+                }
+            }
+
+        case .openSettings:
+            openSettings()
+
+        case .dismissOnly:
+            break
+        }
+    }
+
+    private func startWallClockTimer() {
+        hudTimer?.invalidate()
+        recordingStartUptime = ProcessInfo.processInfo.systemUptime
+        hudTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.captureState == .recording else { return }
+                let elapsed = max(0, Int(ProcessInfo.processInfo.systemUptime - self.recordingStartUptime))
+                if elapsed != self.recordingSeconds {
+                    self.recordingSeconds = elapsed
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Share Sheet Helpers
+
+final class EsperMediaActivityItemSource: NSObject, UIActivityItemSource {
+    private let url: URL
+
+    init(url: URL) {
+        self.url = url
+        super.init()
+    }
+
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        url
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        url
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        "Esper Verified Media"
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Permission Views
+
+private struct PermissionsPromptView: View {
+    let onRequest: () -> Void
+    let onSimulatorBypass: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 20) {
+                Image(systemName: "camera.aperture")
+                    .font(.system(size: 56))
+                    .foregroundColor(.white)
+                Text("Esper Camera Access")
+                    .font(.title2.bold())
+                    .foregroundColor(.white)
+                Text("Esper needs Camera and Microphone access to cryptographically sign your photos and videos at capture.")
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                Button("Enable Camera & Microphone", action: onRequest)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                #if DEBUG
+                Button("Use Simulator Mode", action: onSimulatorBypass)
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.6))
+                #endif
+            }
+        }
+    }
+}
+
+private struct PermissionDeniedView: View {
+    let cameraDenied: Bool
+    let audioDenied: Bool
+    let onOpenSettings: () -> Void
+    let onSimulatorBypass: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 18) {
+                Image(systemName: "lock.slash.fill")
+                    .font(.system(size: 52))
+                    .foregroundColor(.orange)
+                Text("Permissions Required")
+                    .font(.title2.bold())
+                    .foregroundColor(.white)
+                Text("Please enable \(cameraDenied ? "Camera" : "")\(cameraDenied && audioDenied ? " and " : "")\(audioDenied ? "Microphone" : "") access for Esper in iPhone Settings.")
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                Button("Open Settings", action: onOpenSettings)
+                    .buttonStyle(.borderedProminent)
+                #if DEBUG
+                Button("Use Simulator Mode", action: onSimulatorBypass)
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.6))
+                #endif
+            }
+        }
+    }
+}
+
+// MARK: - Root ContentView
+
+struct ContentView: View {
+    @StateObject private var viewModel = CaptureViewModel()
+
+    var body: some View {
+        Group {
+            switch viewModel.permissionState {
+            case .checking:
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    ProgressView("Initializing Esper...")
+                        .tint(.white)
+                        .foregroundColor(.white)
+                }
+            case .notDetermined:
+                PermissionsPromptView(
+                    onRequest: { Task { await viewModel.requestPermissions() } },
+                    onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                )
+            case .denied(let camera, let audio):
+                PermissionDeniedView(
+                    cameraDenied: camera,
+                    audioDenied: audio,
+                    onOpenSettings: { viewModel.openSettings() },
+                    onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                )
+            case .granted:
+                CameraViewfinderView(
+                    viewModel: viewModel,
+                    captureController: viewModel.captureController,
+                    albumService: viewModel.albumService
+                )
+            }
+        }
+        .task {
+            await viewModel.checkPermissions()
+        }
+        .sheet(isPresented: $viewModel.showInfoSheet) {
+            EsperInfoSheet(
+                isDeveloperMode: $viewModel.isDeveloperMode
+            ) {
+                viewModel.showInfoSheet = false
+            }
+        }
+        .sheet(
+            isPresented: $viewModel.showMediaPicker,
+            onDismiss: {
+                viewModel.handleMediaPickerDismissed()
+            }
+        ) {
+            MediaPickerView(
+                isPresented: $viewModel.showMediaPicker,
+                onMediaSelected: { url, assetId in
+                    viewModel.handlePickedMedia(url: url, assetLocalId: assetId)
+                },
+                onError: { err in
+                    viewModel.errorMessage = "Import failed: \(err.localizedDescription)"
+                }
+            )
+        }
+        .fullScreenCover(isPresented: $viewModel.showGallery) {
+            GalleryViewerView(
+                albumService: viewModel.albumService,
+                storageManager: viewModel.storageManager,
+                allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
+                isDeveloperMode: viewModel.isDeveloperMode,
+                onDismiss: { viewModel.showGallery = false }
+            )
+        }
+        .fullScreenCover(isPresented: $viewModel.showViewer) {
+            if let url = viewModel.viewerMediaURL {
+                AssetFullScreenViewer(
+                    initialURL: url,
+                    initialAssetLocalId: viewModel.viewerAssetLocalId,
+                    initialReport: viewModel.viewerReport,
+                    albumService: viewModel.albumService,
+                    storageManager: viewModel.storageManager,
+                    allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
+                    isDeveloperMode: viewModel.isDeveloperMode,
+                    onDismiss: { viewModel.showViewer = false }
+                )
+            }
+        }
+        .alert(
+            viewModel.activePipelineAlert?.title ?? "",
+            isPresented: Binding(
+                get: { viewModel.activePipelineAlert != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        viewModel.activePipelineAlert = nil
+                    }
+                }
+            ),
+            presenting: viewModel.activePipelineAlert
+        ) { alert in
+            switch alert.primaryAction {
+            case .retryPipelineReboot:
+                Button("Restart Camera") {
+                    viewModel.handleAlertPrimaryAction(alert)
+                }
+                Button("OK", role: .cancel) {}
+            case .retryOperation:
+                Button("Retry") {
+                    viewModel.handleAlertPrimaryAction(alert)
+                }
+                Button("OK", role: .cancel) {}
+            case .openSettings:
+                Button("Open Settings") {
+                    viewModel.handleAlertPrimaryAction(alert)
+                }
+                Button("OK", role: .cancel) {}
+            case .dismissOnly:
+                Button("OK", role: .cancel) {}
+            }
+        } message: { alert in
+            if let detail = alert.technicalDetail, !detail.isEmpty, viewModel.isDeveloperMode {
+                Text("\(alert.message)\n\n[\(detail)]")
+            } else {
+                Text(alert.message)
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "esper-attest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "App Attest verification, RFC 3161, blind certs, trust store, time bounds"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+esper-crypto = { path = "../esper-crypto" }
+sha2 = { workspace = true }
+minicbor = { workspace = true }
+thiserror.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

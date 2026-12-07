@@ -1,0 +1,17 @@
+[package]
+name = "esper-jumbf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "JUMBF (ISO/IEC 19566-5) read/write"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+thiserror = { workspace = true }
+hex = { workspace = true }
+
+[lints]
+workspace = true

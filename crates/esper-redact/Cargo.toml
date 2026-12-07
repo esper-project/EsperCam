@@ -1,0 +1,22 @@
+[package]
+name = "esper-redact"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Seed-tree puncturing, audio mute, JPEG wipe, segment replacement"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+esper-crypto = { path = "../esper-crypto" }
+esper-l1 = { path = "../esper-l1" }
+esper-bmff = { path = "../esper-bmff" }
+esper-jpeg = { path = "../esper-jpeg" }
+esper-jumbf = { path = "../esper-jumbf" }
+esper-manifest = { path = "../esper-manifest" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

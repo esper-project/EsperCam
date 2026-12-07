@@ -1,0 +1,12 @@
+[project]
+name = "esper-lab"
+version = "0.1.0"
+description = "Offline scientific oracle and visual forensics harness for Esper Layer 1 feasibility"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python-headless>=4.10",
+    "scipy>=1.13",
+    "matplotlib>=3.9",
+    "pillow>=10.4",
+]

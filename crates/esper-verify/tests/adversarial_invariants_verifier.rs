@@ -1,0 +1,281 @@
+use esper_jpeg::{
+    build_synthetic_baseline_jpeg, extract_app11_jumbf, inject_app11_jumbf, strip_app11_markers,
+};
+use esper_types::CanonicalCbor;
+use esper_verify::{verify_session, AuthenticityStatus};
+
+struct MockPhotoSigner(esper_l2::signer::MockHardwareSigner);
+
+impl MockPhotoSigner {
+    fn new() -> Self {
+        Self(esper_l2::signer::MockHardwareSigner::new_hybrid())
+    }
+}
+
+impl esper_l2::signer::HardwareSigner for MockPhotoSigner {
+    fn public_key(&self, format: u32) -> Result<Vec<u8>, esper_l2::error::SignerError> {
+        self.0.public_key(format)
+    }
+
+    fn sign(&self, format: u32, payload: &[u8]) -> Result<Vec<u8>, esper_l2::error::SignerError> {
+        self.0.sign(format, payload)
+    }
+
+    fn certificate(&self) -> Result<(u32, Vec<u8>), esper_l2::error::SignerError> {
+        self.0.certificate()
+    }
+
+    fn destroy(&mut self) -> Result<(), esper_l2::error::SignerError> {
+        self.0.destroy()
+    }
+}
+
+fn create_valid_signed_photo() -> (Vec<u8>, MockPhotoSigner) {
+    let raw_jpeg = build_synthetic_baseline_jpeg(64, 64);
+    let signer = MockPhotoSigner::new();
+    let stripped_jpeg = strip_app11_markers(&raw_jpeg).unwrap();
+    let scorecard = esper_telemetry::default_rear_3d_leaf0(1_700_000_000_000)
+        .to_cbor()
+        .unwrap();
+    let tile_digests = esper_jpeg::extract_tile_digests_from_jpeg(&stripped_jpeg).unwrap();
+
+    let seed = [0x55u8; 16];
+    let commitment = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_scorecard(scorecard)
+        .with_stripped_jpeg(&stripped_jpeg)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+
+    let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let anchor = esper_l2::anchor::build_anchor(
+        esper_types::PROFILE_STANDARD,
+        esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
+        1700000000000,
+        1,
+        vec![1, 2, 3],
+        ephemeral_signer.pubkey(),
+        [0u8; 32],
+        &signer,
+    )
+    .unwrap();
+
+    let mut engine =
+        esper_l2::chain::L2SessionEngine::new(anchor.clone(), ephemeral_signer).unwrap();
+    let chain_record = engine
+        .step_segment(&commitment.segment_root(), 0, true, Some(&signer))
+        .unwrap();
+
+    let manifest = esper_types::EsperManifest {
+        spec_version: esper_types::SPEC_VERSION_U8,
+        session_id: [0x33u8; 16],
+        session_anchor: anchor,
+        chain_records: vec![chain_record],
+        segment_disclosures: vec![commitment.disclosure],
+        redacted_leaves: None,
+        t_max_receipt: None,
+        diagnostics: None,
+    };
+
+    let manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf = esper_jumbf::wrap_jumbf_manifest(&manifest_cbor);
+    let signed_jpeg = inject_app11_jumbf(&stripped_jpeg, &jumbf, 1).unwrap();
+    (signed_jpeg, signer)
+}
+
+#[test]
+fn test_adversarial_missing_scorecard_cannot_produce_verified_exact() {
+    let (signed_jpeg, _) = create_valid_signed_photo();
+
+    // Adversarial mutations on scorecard payload
+    let test_mutations: Vec<(&'static str, Vec<u8>)> = vec![
+        ("empty byte vector", Vec::new()),
+        ("non-cbor corrupt bytes", vec![0xFF, 0xAA, 0x55, 0x00]),
+        ("truncated cbor header", vec![0xA1]), // Map of 1 item with missing key-value
+        ("cbor null value", vec![0xF6]),       // CBOR null
+        ("cbor integer instead of map", vec![0x18, 0x2A]), // integer 42
+        ("cbor text string", vec![0x64, 0x74, 0x65, 0x73, 0x74]), // "test"
+    ];
+
+    for (name, mutant_scorecard) in test_mutations {
+        let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+        let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+        let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+        manifest.segment_disclosures[0].scorecard = mutant_scorecard;
+
+        let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+        let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+        let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+        let tampered_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+
+        let report = verify_session(&tampered_jpeg, true);
+
+        // Invariant 1: Missing / invalid scorecard MUST fail closed and CANNOT produce VerifiedExact
+        assert_ne!(
+            report.authenticity_status,
+            AuthenticityStatus::VerifiedExact,
+            "Adversarial mutation '{}' produced VerifiedExact!",
+            name
+        );
+        assert_eq!(
+            report.authenticity_status,
+            AuthenticityStatus::TamperedInvalid,
+            "Adversarial mutation '{}' did not fail closed with TamperedInvalid",
+            name
+        );
+        if name == "empty byte vector" {
+            assert_eq!(
+                report.failure_reason,
+                Some("No Layer 1 telemetry Leaf 0 payloads found in media container".to_string()),
+                "Adversarial mutation '{}' produced wrong failure reason",
+                name
+            );
+        } else {
+            let reason = report.failure_reason.as_deref().unwrap_or("");
+            assert!(
+                reason.starts_with("Invalid Leaf 0 CBOR in photo segment: "),
+                "Adversarial mutation '{}' produced wrong failure reason: {:?}",
+                name,
+                report.failure_reason
+            );
+        }
+        assert!(
+            report.scorecard_summary.is_none(),
+            "Adversarial mutation '{}' produced non-null scorecard summary",
+            name
+        );
+    }
+}
+
+#[test]
+fn test_adversarial_empty_segment_disclosures_fails_closed() {
+    let (signed_jpeg, _) = create_valid_signed_photo();
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    // Adversarially delete disclosures array
+    manifest.segment_disclosures = Vec::new();
+
+    let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let tampered_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&tampered_jpeg, true);
+
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(
+        report.authenticity_status != AuthenticityStatus::VerifiedExact,
+        "Empty segment disclosures must not verify exact"
+    );
+}
+
+#[test]
+fn test_adversarial_scorecard_summary_empty_scorecards_text() {
+    let summary_obj = esper_telemetry::summarize_reports(&[], "iPhone16,2");
+    assert_eq!(summary_obj.schema_ver, 0);
+    assert_eq!(summary_obj.n_matches, None);
+    assert_eq!(summary_obj.td_median_mm, None);
+}
+
+#[test]
+fn test_adversarial_zero_assurance_scorecard_summary() {
+    let blind = esper_telemetry::telemetry_blind_leaf0(0);
+    assert_eq!(blind.schema_ver, 1);
+
+    let eval_blind = esper_telemetry::evaluate_leaf0_payload(&blind).unwrap();
+    assert_eq!(
+        eval_blind.verdict,
+        esper_telemetry::Verdict::TelemetryAbsent
+    );
+
+    let summary_blind = esper_telemetry::generate_physical_context_summary(&blind);
+    assert!(
+        summary_blind.contains("telemetry-blind"),
+        "Unexpected telemetry-blind summary: {summary_blind}"
+    );
+
+    let low_sig = esper_types::Leaf0Payload::from_rear(
+        1_000,
+        500,
+        esper_types::Leaf0Flags {
+            facing: esper_types::CameraFacing::Rear,
+            capture_status: esper_types::CaptureStatus::UnobservableLowSignal,
+            flag_bit4: false,
+            flag_bit5: true,
+            lens_pair_id: esper_types::LENS_PAIR_W_UW,
+        },
+        esper_types::RearExtV1 {
+            zoom_d10: 10,
+            n_matches: 8,
+            epi_ok_pct: 50,
+            sigma_perp_urad: 600,
+            tau_epi_urad: 1_350,
+            p_nonplanar_bp: 0,
+            center_p_nonplanar_bp: 0,
+            tile_map_6x4: esper_types::TileMap6x4::default(),
+        },
+    )
+    .unwrap();
+    let eval_inc = esper_telemetry::evaluate_leaf0_payload(&low_sig).unwrap();
+    assert_eq!(eval_inc.verdict, esper_telemetry::Verdict::Inconclusive);
+}
+
+#[test]
+fn test_adversarial_time_bounds_u64_max_overflow_fails_closed() {
+    let (signed_jpeg, _) = create_valid_signed_photo();
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let base_manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    for cert_type in [2u32, 3u32, 16u32] {
+        let mut manifest = base_manifest.clone();
+        manifest.session_anchor.capture_start_unix_ms = u64::MAX;
+        manifest.session_anchor.signer_certificate_type = cert_type;
+        manifest.session_anchor.signer_certificate = vec![0x30, 0x03, 0x01, 0x01, 0xff];
+        manifest.t_max_receipt = Some(esper_types::TMaxReceipt::new(1, vec![0x01, 0x02, 0x03]));
+
+        let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+        let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+        let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+        let crafted_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+
+        let report_jpeg = verify_session(&crafted_jpeg, false);
+        assert_eq!(
+            report_jpeg.authenticity_status,
+            AuthenticityStatus::TamperedInvalid,
+            "cert_type={cert_type} JPEG must fail closed without panic"
+        );
+        assert!(
+            report_jpeg
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Time bounds validation failed"),
+            "Unexpected failure reason for cert_type={cert_type}: {:?}",
+            report_jpeg.failure_reason
+        );
+
+        let report_mp4 = esper_verify::verify_manifest_and_media(&manifest, &[], false);
+        assert_eq!(
+            report_mp4.authenticity_status,
+            AuthenticityStatus::TamperedInvalid,
+            "cert_type={cert_type} MP4 manifest must fail closed without panic"
+        );
+        assert!(
+            report_mp4
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Time bounds validation failed"),
+            "Unexpected MP4 failure reason for cert_type={cert_type}: {:?}",
+            report_mp4.failure_reason
+        );
+    }
+}

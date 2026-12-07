@@ -1,0 +1,839 @@
+import XCTest
+import AVFoundation
+import CoreMedia
+import CoreVideo
+import CryptoKit
+import simd
+@testable import EsperCore
+@testable import EsperCapture
+@testable import EsperSensors
+@testable import EsperSecurity
+@testable import EsperStorage
+@testable import EsperEditing
+
+final class EsperKitTests: XCTestCase {
+    func testModuleInstantiation() {
+        _ = EsperCaptureEngine()
+        _ = EsperSensorManager()
+        _ = EsperSecurityManager()
+        _ = EsperStorageManager()
+        _ = EsperEditingManager()
+        XCTAssertEqual(EsperCore.version, "1.0")
+    }
+
+    func testEndToEndRecordingINT01() async throws {
+        let storage = EsperStorageManager()
+        let paths = try storage.createSessionPaths()
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+
+        let config = SessionConfig.synthetic(width: 64, height: 64, fps: 30)
+        let session = try CaptureSession.create(
+            config: config,
+            signer: signer,
+            tMin: tMin,
+            journalURL: paths.journalURL
+        )
+
+        let driver = SyntheticCaptureDriver()
+        try driver.driveSession(
+            session: session,
+            segmentCount: 5,
+            mediaOutputURL: paths.captureURL,
+            width: config.frameWidth,
+            height: config.frameHeight,
+            fps: config.fps
+        )
+
+        let summary = try session.stop()
+        XCTAssertTrue(summary.complete)
+        XCTAssertEqual(summary.totalSegments, 5)
+
+        // Finalize MP4: embed manifest reconstructed from journal
+        let recoveryRes = try storage.finalizeSession(paths: paths)
+        XCTAssertTrue(recoveryRes.isComplete)
+        XCTAssertEqual(recoveryRes.recoveredSegments, 5)
+
+        // Verify the finalized MP4
+        let options = VerifyOptions(allowTestRoots: true, verifyRedacted: true)
+        let report = verifyFile(path: paths.finalizedURL.path, options: options, decoder: nil)
+
+        XCTAssertEqual(report.authenticityStatus, "VERIFIED_EXACT")
+        XCTAssertTrue(report.isVerifiedExact)
+        XCTAssertEqual(report.hardwareTrustRoot, "SOFTWARE_MOCK_ROOT")
+    }
+
+    func testCrashRecoveryINT02() async throws {
+        let storage = EsperStorageManager()
+        let paths = try storage.createSessionPaths()
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+
+        let config = SessionConfig.synthetic(width: 64, height: 64, fps: 30)
+        var session: CaptureSession? = try CaptureSession.create(
+            config: config,
+            signer: signer,
+            tMin: tMin,
+            journalURL: paths.journalURL
+        )
+
+        let driver = SyntheticCaptureDriver()
+        try driver.driveSession(
+            session: session!,
+            segmentCount: 3,
+            mediaOutputURL: paths.captureURL,
+            width: config.frameWidth,
+            height: config.frameHeight,
+            fps: config.fps
+        )
+
+        // Simulate sudden process termination / crash without calling session.stop()
+        session = nil
+
+        // Recover session from journal
+        let recoveryRes = try storage.recoverSession(
+            journalURL: paths.journalURL,
+            mediaURL: paths.captureURL
+        )
+        XCTAssertEqual(recoveryRes.recoveredSegments, 3)
+        XCTAssertFalse(recoveryRes.isComplete)
+
+        // Verify recovered media
+        let options = VerifyOptions(allowTestRoots: true, verifyRedacted: true)
+        let report = verifyFile(path: paths.captureURL.path, options: options, decoder: nil)
+
+        XCTAssertEqual(report.authenticityStatus, "VERIFIED_INCOMPLETE")
+        XCTAssertTrue(report.isVerifiedIncomplete)
+    }
+
+    func testHardwareSignerP256Roundtrip() throws {
+        let signer = EsperHardwareSigner(testMode: true)
+        let message = Data("Test signing message".utf8)
+        let signatureBytes = try signer.signP256(message: message)
+        XCTAssertEqual(signatureBytes.count, 64)
+
+        let pubKeys = signer.publicKeys()
+        let pubKey = try P256.Signing.PublicKey(compressedRepresentation: pubKeys.p256Compressed)
+        let ecdsaSig = try P256.Signing.ECDSASignature(rawRepresentation: signatureBytes)
+        XCTAssertTrue(pubKey.isValidSignature(ecdsaSig, for: message))
+    }
+
+    func testRealAVAssetWriterFmp4PlayabilityAndVerification() async throws {
+        let storage = EsperStorageManager()
+        let paths = try storage.createSessionPaths()
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+
+        let config = SessionConfig.synthetic(width: 64, height: 64, fps: 30)
+        let session = try CaptureSession.create(
+            config: config,
+            signer: signer,
+            tMin: tMin,
+            journalURL: paths.journalURL
+        )
+
+        var sealedSegments = 0
+        let writer = EsperFmp4SegmentWriter(
+            captureURL: paths.captureURL,
+            session: session,
+            analysisWidth: 64,
+            analysisHeight: 64,
+            fps: 30,
+            onSegmentSealed: { count in
+                sealedSegments = count
+            }
+        )
+
+        writer.startSyntheticFeed(width: 640, height: 360)
+        try await Task.sleep(nanoseconds: 2_300_000_000)
+
+        let totalSegments = await writer.finish()
+        XCTAssertGreaterThanOrEqual(totalSegments, 2)
+        XCTAssertGreaterThanOrEqual(sealedSegments, 2)
+
+        let summary = try session.stop()
+        XCTAssertTrue(summary.complete)
+        XCTAssertEqual(Int(summary.totalSegments), totalSegments)
+
+        let recoveryRes = try storage.finalizeSession(paths: paths)
+        XCTAssertTrue(recoveryRes.isComplete)
+        XCTAssertEqual(Int(recoveryRes.recoveredSegments), totalSegments)
+
+        // 1. Cryptographic verification of finalized.mp4 must return VERIFIED_EXACT
+        let report = await EsperCore.verify(
+            at: paths.finalizedURL,
+            allowTestRoots: true,
+            verifyRedacted: true
+        )
+        XCTAssertEqual(report.authenticityStatus, "VERIFIED_EXACT")
+        XCTAssertTrue(report.isVerifiedExact)
+
+        // 2. QuickTime / AVFoundation playability verification on finalized.mp4
+        let asset = AVURLAsset(url: paths.finalizedURL)
+        let isPlayable = try await asset.load(.isPlayable)
+        let tracks = try await asset.load(.tracks)
+        let duration = try await asset.load(.duration)
+        XCTAssertTrue(isPlayable, "finalized.mp4 must be playable in QuickTime / AVFoundation")
+        XCTAssertGreaterThanOrEqual(tracks.count, 1)
+        XCTAssertGreaterThan(duration.seconds, 1.5)
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        let cgImage = try generator.copyCGImage(at: CMTime(seconds: 0.5, preferredTimescale: 600), actualTime: nil)
+        XCTAssertEqual(cgImage.width, 640)
+        XCTAssertEqual(cgImage.height, 360)
+
+        // 3. Photos-compatible passthrough export verification
+        let photosURL = await storage.preparePhotosExport(paths: paths)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: photosURL.path))
+        let photosAsset = AVURLAsset(url: photosURL)
+        let photosPlayable = try await photosAsset.load(.isPlayable)
+        XCTAssertTrue(photosPlayable, "photos_export.mp4 must be playable for iOS Photos import")
+    }
+
+    func test1080pDownscaledPlanarFramePerformance() throws {
+        guard let pb = EsperFmp4SegmentWriter.makeSyntheticPixelBuffer(width: 1920, height: 1080, frameIndex: 1) else {
+            XCTFail("Failed to allocate 1080p pixel buffer")
+            return
+        }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        for i in 0..<30 {
+            guard let frame = EsperCaptureEngine.downscaledPlanarFrame(
+                from: pb,
+                targetWidth: 64,
+                targetHeight: 64,
+                ptsNs: UInt64(i) * 33_333_333
+            ) else {
+                XCTFail("Failed to downscale 1080p frame")
+                return
+            }
+            XCTAssertEqual(frame.width, 64)
+            XCTAssertEqual(frame.height, 64)
+            XCTAssertEqual(frame.yPlane.count, 64 * 64)
+            XCTAssertEqual(frame.cbPlane.count, 32 * 32)
+            XCTAssertEqual(frame.crPlane.count, 32 * 32)
+        }
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+        // 30 frames of 1080p downscaling should complete well under 100ms even in Debug mode
+        XCTAssertLessThan(elapsedMs, 100.0, "30 frames of 1080p analysis downscaling took \(elapsedMs)ms")
+    }
+
+    func testCapturePhotoAndVerify() async throws {
+        let storage = EsperStorageManager()
+        let paths = try storage.createSessionPaths()
+        let photoURL = paths.sessionDirectory.appendingPathComponent("capture.jpg")
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+
+        let engine = EsperCaptureEngine()
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+        let leaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: 1_000_000)
+        let signedJpegData = try engine.capturePhoto(
+            signer: signer,
+            tMin: tMin,
+            outputURL: photoURL,
+            leaf0Cbor: leaf0,
+            rawJpegBytes: rawJpeg
+        )
+
+        XCTAssertFalse(signedJpegData.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: photoURL.path))
+
+        let report = await EsperCore.verify(at: photoURL, allowTestRoots: true)
+        XCTAssertTrue(report.isVerifiedExact, "Expected VERIFIED_EXACT for signed JPEG photo, got \(report.authenticityStatus)")
+        XCTAssertFalse(report.physicalContextSummary.isEmpty, "Expected non-empty physical context summary")
+        XCTAssertEqual(report.overallVerdict, "INCONCLUSIVE")
+        XCTAssertEqual(report.ruleSetId, "esper-l1-v1")
+    }
+
+    func testPhotoCaptureWithRollingLeaf0RingBuffer() async throws {
+        let engine = EsperCaptureEngine()
+        let imu = EsperImuWindowMetrics(
+            hardwareAvailable: true,
+            samplesPresent: true,
+            sampleCount: 100,
+            meanRotUrps: 25_000,
+            maxExcessSkewUs: 0
+        )
+        let w = 80
+        let h = 60
+        var relief = [UInt16](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let inFg = (x >= 18 && x < 62 && y >= 12 && y < 48)
+                relief[y * w + x] = Float16(inFg ? 0.45 : 1.25).bitPattern
+            }
+        }
+        let leaf0 = try XCTUnwrap(
+            EsperL1Bridge.processFrontPhoto(
+                captureUs: 1_000_000,
+                trueDepthAvailable: true,
+                trueDepthSupportedMode: true,
+                trueDepthDropped: false,
+                imuMetrics: imu,
+                tdIsFiltered: false,
+                tdAccuracyAbs: true,
+                tdQualityHigh: true,
+                depthSkewUs: 100,
+                depthF16: relief,
+                depthWidth: w,
+                depthHeight: h,
+                depthStrideElems: w,
+                kDepth: EsperL1Intrinsics(fx: 100.0, fy: 100.0, cx: 40.0, cy: 30.0)
+            )
+        )
+        engine.activeCameraPosition = .front
+        let decoded = try XCTUnwrap(engine.pushFinalizedLeaf0(leaf0, hostEndUs: 2_000_000))
+        XCTAssertLessThanOrEqual(decoded.cborLen, UInt32(EsperL1Bridge.maxLeaf0Bytes))
+        XCTAssertEqual(decoded.eval.verdict, "3D_VERIFIED")
+        XCTAssertEqual(decoded.tileMap6x4.count, 24)
+
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EsperKitTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+        let storage = EsperStorageManager(baseURL: tempBase)
+        let paths = try storage.createSessionPaths()
+        let photoURL = paths.sessionDirectory.appendingPathComponent("capture_telemetry.jpg")
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+
+        let signedData = try engine.capturePhoto(
+            signer: signer,
+            tMin: tMin,
+            outputURL: photoURL,
+            rawJpegBytes: rawJpeg
+        )
+        XCTAssertFalse(signedData.isEmpty)
+        let report = await EsperCore.verify(at: photoURL, allowTestRoots: true)
+        XCTAssertTrue(report.isVerifiedExact)
+        XCTAssertEqual(report.overallVerdict, "3D_VERIFIED")
+        XCTAssertEqual(report.latestLeaf0?.eval.verdict, "3D_VERIFIED")
+    }
+
+    func testSensorManagerHostClockAlignmentAndSkewReanchoring() {
+        final class SkewBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func append(_ v: Int64) { lock.withLock { values.append(v) } }
+            func last() -> Int64? { lock.withLock { values.last } }
+        }
+        let manager = EsperSensorManager()
+        let reportedSkews = SkewBox()
+        manager.onClockSkewUpdate = { skew in
+            reportedSkews.append(skew)
+        }
+
+        let s1 = manager.ingestGyroReading(
+            timestampSeconds: 100.0,
+            x: 0.1,
+            y: -0.05,
+            z: 0.02,
+            referenceHostTimeNs: 150_000_000_000
+        )
+        XCTAssertNotNil(s1)
+        XCTAssertEqual(s1?.timestampNs, 150_000_000_000)
+        XCTAssertEqual(manager.clockReanchorCount, 0)
+
+        let s2 = manager.ingestGyroReading(
+            timestampSeconds: 100.02,
+            x: 0.1,
+            y: -0.05,
+            z: 0.02,
+            referenceHostTimeNs: 150_021_000_000
+        )
+        XCTAssertNotNil(s2)
+        XCTAssertEqual(manager.clockReanchorCount, 0)
+        XCTAssertEqual(manager.currentClockSkewNs, 1_000_000)
+
+        let s3 = manager.ingestGyroReading(
+            timestampSeconds: 100.04,
+            x: 0.1,
+            y: -0.05,
+            z: 0.02,
+            referenceHostTimeNs: 150_065_000_000
+        )
+        XCTAssertNotNil(s3)
+        XCTAssertEqual(manager.clockReanchorCount, 1)
+        XCTAssertEqual(s3?.timestampNs, 150_065_000_000)
+        XCTAssertEqual(reportedSkews.last(), 25_000_000)
+    }
+
+    func testZeroShutterFailClosed() async throws {
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+        let engine = EsperCaptureEngine()
+
+        // Zero shutterPtsNs or preFlashShutterPtsNs == 0 must fail closed.
+        engine.recordPreFlashShutterTimestampNs(999_999_999)
+        do {
+            _ = try engine.capturePhoto(
+                signer: signer,
+                tMin: tMin,
+                rawJpegBytes: rawJpeg,
+                shutterPtsNs: 0
+            )
+            XCTFail("capturePhoto(shutterPtsNs: 0) must fail closed")
+        } catch EsperError.CaptureError(let reason) {
+            XCTAssertTrue(reason.contains("zero shutter"))
+        }
+        XCTAssertNil(engine.currentPreFlashShutterTimestampNs())
+
+        engine.recordPreFlashShutterTimestampNs(0)
+        do {
+            _ = try engine.capturePhoto(
+                signer: signer,
+                tMin: tMin,
+                rawJpegBytes: rawJpeg
+            )
+            XCTFail("capturePhoto(preFlash=0) must fail closed")
+        } catch EsperError.CaptureError(let reason) {
+            XCTAssertTrue(reason.contains("zero shutter"))
+        }
+        XCTAssertNil(engine.currentPreFlashShutterTimestampNs())
+    }
+
+    func testSensorManagerAvailabilityAndFailClosedStreaming() {
+        let manager = EsperSensorManager()
+        let available = manager.isAvailable
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+        let unavailableCalled = FlagBox()
+        manager.onUnavailable = {
+            unavailableCalled.set()
+        }
+
+        let started = manager.startGyroscopeStreaming(frequencyHz: 100.0)
+        if available {
+            XCTAssertTrue(started, "Available sensor manager should successfully start streaming")
+            manager.stopGyroscopeStreaming()
+        } else {
+            XCTAssertFalse(started, "Unavailable sensor manager must fail-closed and return false")
+            XCTAssertTrue(unavailableCalled.get(), "onUnavailable handler must be invoked when hardware sensors are unavailable")
+            XCTAssertTrue(manager.getRecentGyroSamples().isEmpty, "No synthetic motion samples should be generated when sensors are unavailable")
+        }
+    }
+
+    // MARK: - Profile 2 Ephemeral Disk Encryption & Crash-Recovery Key Burn Tests
+
+    func testProfile2EphemeralKeyStoreGenerationAndShred() throws {
+        let sessionId = UUID()
+        let key = try EsperEphemeralKeyStore.generateAndSaveKey(sessionId: sessionId)
+        XCTAssertTrue(EsperEphemeralKeyStore.hasKey(sessionId: sessionId))
+
+        let loaded = EsperEphemeralKeyStore.loadKey(sessionId: sessionId)
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(key.withUnsafeBytes { Data($0) }, loaded?.withUnsafeBytes { Data($0) })
+
+        // Destroy key (crypto-shred)
+        EsperEphemeralKeyStore.destroyKey(sessionId: sessionId)
+        XCTAssertFalse(EsperEphemeralKeyStore.hasKey(sessionId: sessionId))
+        XCTAssertNil(EsperEphemeralKeyStore.loadKey(sessionId: sessionId))
+    }
+
+    func testProfile2StreamChunkEncryptionRoundtrip() throws {
+        let storage = EsperStorageManager()
+        let sessionId = UUID()
+        let paths = try storage.createSessionPaths(sessionId: sessionId, isProfile2: true)
+        let key = try EsperEphemeralKeyStore.generateAndSaveKey(sessionId: sessionId)
+
+        // Generate 3 synthetic fMP4 chunk buffers
+        let chunk1 = Data("FRAGMENT_001_HEADER_MOOF_MDAT_BYTES".utf8)
+        let chunk2 = Data("FRAGMENT_002_SECOND_1_KEYFRAME_PIXELS".utf8)
+        let chunk3 = Data("FRAGMENT_003_FINAL_TRAILING_GOP_PAYLOAD".utf8)
+        let expectedStream = chunk1 + chunk2 + chunk3
+
+        // Encrypt and append chunks sequentially
+        try EsperStorageManager.encryptAndAppendChunk(data: chunk1, key: key, to: paths.encryptedCaptureURL)
+        try EsperStorageManager.encryptAndAppendChunk(data: chunk2, key: key, to: paths.encryptedCaptureURL)
+        try EsperStorageManager.encryptAndAppendChunk(data: chunk3, key: key, to: paths.encryptedCaptureURL)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.encryptedCaptureURL.path))
+
+        // Decrypt stream back to captureURL
+        let decryptedURL = paths.sessionDirectory.appendingPathComponent("decrypted_test.mp4")
+        try EsperStorageManager.decryptStream(from: paths.encryptedCaptureURL, key: key, to: decryptedURL)
+
+        let decryptedData = try Data(contentsOf: decryptedURL)
+        XCTAssertEqual(decryptedData, expectedStream, "Decrypted stream must match original plaintext chunks bit-for-bit")
+
+        // Clean up
+        EsperEphemeralKeyStore.destroyKey(sessionId: sessionId)
+        try? FileManager.default.removeItem(at: paths.sessionDirectory)
+    }
+
+    func testProfile2CrashRecoverySentinelAndKeyBurn() throws {
+        let storage = EsperStorageManager()
+        let sessionId = UUID()
+        let paths = try storage.createSessionPaths(sessionId: sessionId, isProfile2: true)
+        let key = try EsperEphemeralKeyStore.generateAndSaveKey(sessionId: sessionId)
+
+        // Simulate an interrupted session by writing encrypted capture and mock journal
+        let chunk = Data("SIMULATED_INTERRUPTED_CRASH_SEGMENT_001".utf8)
+        try EsperStorageManager.encryptAndAppendChunk(data: chunk, key: key, to: paths.encryptedCaptureURL)
+
+        // Create a mock signer representing the single-use Secure Enclave key
+        let mockSigner = EsperHardwareSigner(testMode: true)
+
+        let sentinel = EsperRecoverySentinel(storageManager: storage)
+        let report = sentinel.processInterruptedSessions(hardwareSigner: mockSigner, autoFinalize: true)
+
+        // Verify keys were burned
+        XCTAssertFalse(EsperEphemeralKeyStore.hasKey(sessionId: sessionId), "Ephemeral session key must be destroyed from store")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.encryptedCaptureURL.path), "Encrypted capture must be purged after recovery")
+        XCTAssertGreaterThanOrEqual(report.keysBurnedCount, 1, "At least 1 key should be burned")
+
+        // Clean up
+        try? FileManager.default.removeItem(at: paths.sessionDirectory)
+    }
+
+    func testProfile1ZeroRegression() throws {
+        let storage = EsperStorageManager()
+        let sessionId = UUID()
+        let paths = try storage.createSessionPaths(sessionId: sessionId, isProfile2: false)
+
+        XCTAssertFalse(paths.isProfile2, "Profile 1 paths must have isProfile2 == false")
+        XCTAssertFalse(EsperEphemeralKeyStore.hasKey(sessionId: sessionId), "Profile 1 must not create ephemeral Keychain key")
+
+        // Clean up
+        try? FileManager.default.removeItem(at: paths.sessionDirectory)
+    }
+
+    // MARK: - Audio Telemetry & Stereo Provenance Tests
+
+    func testAudioPcmBlockExtractionFullFrameNoDecimationInterleavedAndNonInterleaved() throws {
+        let frameCount = 1024
+        let sampleRate: Double = 48_000
+
+        // 1. Interleaved Float32 Stereo CMSampleBuffer (1024 frames = 2048 samples)
+        var interleavedAsbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var interleavedDesc: CMAudioFormatDescription?
+        XCTAssertEqual(
+            CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &interleavedAsbd,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &interleavedDesc
+            ),
+            noErr
+        )
+        let iDesc = try XCTUnwrap(interleavedDesc)
+
+        var interleavedFloats = [Float32](repeating: 0, count: frameCount * 2)
+        for i in 0..<frameCount {
+            interleavedFloats[i * 2] = 0.25
+            interleavedFloats[i * 2 + 1] = -0.50
+        }
+        let byteLen = interleavedFloats.count * MemoryLayout<Float32>.size
+        var blockBufOpt: CMBlockBuffer?
+        XCTAssertEqual(
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteLen,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteLen,
+                flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &blockBufOpt
+            ),
+            noErr
+        )
+        let blockBuf = try XCTUnwrap(blockBufOpt)
+        _ = interleavedFloats.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(
+                with: raw.baseAddress!,
+                blockBuffer: blockBuf,
+                offsetIntoDestination: 0,
+                dataLength: byteLen
+            )
+        }
+        var interleavedSbOpt: CMSampleBuffer?
+        XCTAssertEqual(
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: blockBuf,
+                formatDescription: iDesc,
+                sampleCount: frameCount,
+                presentationTimeStamp: CMTime(value: 1, timescale: 1),
+                packetDescriptions: nil,
+                sampleBufferOut: &interleavedSbOpt
+            ),
+            noErr
+        )
+        let interleavedSb = try XCTUnwrap(interleavedSbOpt)
+        let extractedInterleaved = try XCTUnwrap(
+            EsperCaptureEngine.pcmBlock(from: interleavedSb, ptsNs: 1_000_000_000)
+        )
+        XCTAssertEqual(extractedInterleaved.sampleRate, 48_000)
+        XCTAssertEqual(extractedInterleaved.channels, 2)
+        XCTAssertEqual(extractedInterleaved.samples.count, frameCount * 2)
+        XCTAssertEqual(extractedInterleaved.samples[0], 0.25, accuracy: 1e-5)
+        XCTAssertEqual(extractedInterleaved.samples[1], -0.50, accuracy: 1e-5)
+        XCTAssertEqual(extractedInterleaved.samples[frameCount * 2 - 2], 0.25, accuracy: 1e-5)
+        XCTAssertEqual(extractedInterleaved.samples[frameCount * 2 - 1], -0.50, accuracy: 1e-5)
+
+        // 2. Non-interleaved 2-buffer Float32 Stereo CMSampleBuffer (1024 frames across 2 AudioBuffers)
+        var nonInterleavedAsbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var nonInterleavedDesc: CMAudioFormatDescription?
+        XCTAssertEqual(
+            CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &nonInterleavedAsbd,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &nonInterleavedDesc
+            ),
+            noErr
+        )
+        let niDesc = try XCTUnwrap(nonInterleavedDesc)
+
+        var leftChannel = [Float32](repeating: 0.40, count: frameCount)
+        var rightChannel = [Float32](repeating: -0.75, count: frameCount)
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 48_000),
+            presentationTimeStamp: CMTime(value: 2, timescale: 1),
+            decodeTimeStamp: .invalid
+        )
+        var niSbOpt: CMSampleBuffer?
+        XCTAssertEqual(
+            CMSampleBufferCreate(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: nil,
+                dataReady: false,
+                makeDataReadyCallback: nil,
+                refcon: nil,
+                formatDescription: niDesc,
+                sampleCount: frameCount,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timing,
+                sampleSizeEntryCount: 0,
+                sampleSizeArray: nil,
+                sampleBufferOut: &niSbOpt
+            ),
+            noErr
+        )
+        let niSb = try XCTUnwrap(niSbOpt)
+
+        let ablByteCount = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size
+        let ablRaw = UnsafeMutableRawPointer.allocate(
+            byteCount: ablByteCount,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { ablRaw.deallocate() }
+        let ablPtr = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+        ablPtr.pointee.mNumberBuffers = 2
+        let ablWrapper = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let chByteSize = UInt32(frameCount * MemoryLayout<Float32>.size)
+
+        leftChannel.withUnsafeMutableBytes { lBuf in
+            rightChannel.withUnsafeMutableBytes { rBuf in
+                ablWrapper[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: chByteSize, mData: lBuf.baseAddress)
+                ablWrapper[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: chByteSize, mData: rBuf.baseAddress)
+                XCTAssertEqual(
+                    CMSampleBufferSetDataBufferFromAudioBufferList(
+                        niSb,
+                        blockBufferAllocator: kCFAllocatorDefault,
+                        blockBufferMemoryAllocator: kCFAllocatorDefault,
+                        flags: 0,
+                        bufferList: ablPtr
+                    ),
+                    noErr
+                )
+            }
+        }
+
+        let extractedNonInterleaved = try XCTUnwrap(
+            EsperCaptureEngine.pcmBlock(from: niSb, ptsNs: 2_000_000_000)
+        )
+        XCTAssertEqual(extractedNonInterleaved.channels, 2)
+        XCTAssertEqual(extractedNonInterleaved.samples.count, frameCount * 2)
+        XCTAssertEqual(extractedNonInterleaved.samples[0], 0.40, accuracy: 1e-5)
+        XCTAssertEqual(extractedNonInterleaved.samples[1], -0.75, accuracy: 1e-5)
+        XCTAssertEqual(extractedNonInterleaved.samples[frameCount * 2 - 2], 0.40, accuracy: 1e-5)
+        XCTAssertEqual(extractedNonInterleaved.samples[frameCount * 2 - 1], -0.75, accuracy: 1e-5)
+    }
+
+    func testAudioTransientBlankingPreservesTimestampAndZerosTransientWindow() {
+        let frames = 480 // 10ms at 48kHz
+        var samples = [Float](repeating: 0.35, count: frames * 2)
+        for i in 0..<samples.count {
+            if i % 2 == 1 { samples[i] = -0.25 }
+        }
+        let block = PcmBlock(
+            timestampNs: 1_000_000_000,
+            sampleRate: 48_000,
+            channels: 2,
+            samples: samples
+        )
+        // Blank first 5ms (240 frames = 480 interleaved floats)
+        let blanked = EsperCaptureController.applyAudioTransientBlanking(
+            block: block,
+            blankUntilNs: 1_005_000_000
+        )
+        XCTAssertEqual(blanked.timestampNs, block.timestampNs)
+        XCTAssertEqual(blanked.sampleRate, 48_000)
+        XCTAssertEqual(blanked.channels, 2)
+        XCTAssertEqual(blanked.samples.count, samples.count)
+        XCTAssertEqual(blanked.samples[0], 0.0)
+        XCTAssertEqual(blanked.samples[479], 0.0)
+        XCTAssertEqual(blanked.samples[480], 0.35, accuracy: 1e-5)
+        XCTAssertEqual(blanked.samples[481], -0.25, accuracy: 1e-5)
+    }
+
+    func testSensorManagerClockAlignmentIgnoresCallbackDeliveryLatency() throws {
+        let manager = EsperSensorManager()
+        let s1 = manager.ingestGyroReading(
+            timestampSeconds: 100.000,
+            x: 0.1,
+            y: -0.05,
+            z: 0.02,
+            referenceHostTimeNs: 150_015_000_000,
+            referenceSystemUptimeNs: 100_015_000_000
+        )
+        XCTAssertNotNil(s1)
+        XCTAssertEqual(s1?.timestampNs, 150_000_000_000)
+        XCTAssertEqual(manager.clockReanchorCount, 0)
+        XCTAssertEqual(manager.currentClockSkewNs, 0)
+
+        let s2 = manager.ingestGyroReading(
+            timestampSeconds: 100.020,
+            x: 0.1,
+            y: -0.05,
+            z: 0.02,
+            referenceHostTimeNs: 150_045_000_000,
+            referenceSystemUptimeNs: 100_045_000_000
+        )
+        XCTAssertNotNil(s2)
+        XCTAssertEqual(s2?.timestampNs, 150_020_000_000)
+        XCTAssertEqual(manager.clockReanchorCount, 0)
+        XCTAssertEqual(manager.currentClockSkewNs, 0)
+    }
+
+    func testLiveLayer1TelemetrySnapshotFallbackReportsExplicitStatus() throws {
+        let controller = EsperCaptureController()
+        controller.captureMode = .video
+        let videoSnap = controller.evaluateCurrentLiveTelemetry()
+        XCTAssertEqual(videoSnap.position, .back)
+        XCTAssertEqual(videoSnap.decodedLeaf0.extId, 0)
+        XCTAssertEqual(videoSnap.decodedLeaf0.eval.ruleSetId, "esper-l1-v1")
+        XCTAssertEqual(videoSnap.decodedLeaf0.eval.verdict, "TELEMETRY_ABSENT")
+
+        controller.captureMode = .photo
+        let photoSnap = controller.evaluateCurrentLiveTelemetry()
+        XCTAssertEqual(photoSnap.decodedLeaf0.eval.ruleSetId, "esper-l1-v1")
+        XCTAssertEqual(photoSnap.decodedLeaf0.eval.verdict, "INCONCLUSIVE")
+        XCTAssertLessThanOrEqual(photoSnap.decodedLeaf0.cborLen, UInt32(EsperL1Bridge.maxLeaf0Bytes))
+        XCTAssertEqual(photoSnap.decodedLeaf0.captureStatus, "UNAVAILABLE_HARDWARE")
+    }
+
+    func testWideInverseLutUserDefaultsCacheRoundtrip() throws {
+        let model = "TestDevice-\(UUID().uuidString)"
+        XCTAssertFalse(EsperWideInverseLut.wasProbed(deviceModel: model))
+        XCTAssertNil(EsperWideInverseLut.loadCached(deviceModel: model))
+
+        let lut = EsperWideInverseLut(
+            deviceModel: model,
+            lut: [0.0, -0.01, -0.02, -0.03],
+            centerX: 2016.0,
+            centerY: 1512.0,
+            refW: 4032.0,
+            refH: 3024.0
+        )
+        EsperWideInverseLut.save(lut)
+        XCTAssertTrue(EsperWideInverseLut.wasProbed(deviceModel: model))
+        let loaded = try XCTUnwrap(EsperWideInverseLut.loadCached(deviceModel: model))
+        XCTAssertEqual(loaded, lut)
+    }
+
+    func testSecurityNonTestModeFailsClosedAcrossConfigurations() async throws {
+        let security = EsperSecurityManager()
+        security.clearCachedTMinToken()
+        defer { security.clearCachedTMinToken() }
+
+        // 1. Non-test signer without App Attest enrollment must fail closed with empty cert bytes.
+        let prodSigner = EsperHardwareSigner(testMode: false, ephemeral: true)
+        let prodCert = prodSigner.signerCertificate()
+        XCTAssertEqual(prodCert.certType, 0x01)
+        XCTAssertTrue(prodCert.bytes.isEmpty, "Non-test signer must never emit ESPER-MOCK-CERT")
+
+        // 2. Offline T_min fetch with isTestMode: false must throw EsperError (never return test token).
+        let unreachableTSA = URL(string: "http://127.0.0.1:1")!
+        do {
+            _ = try await security.fetchTMinToken(tsaURL: unreachableTSA, timeout: 0.2, isTestMode: false)
+            XCTFail("fetchTMinToken(isTestMode: false) must throw when TSA is unreachable and uncached")
+        } catch is EsperError {
+            // Expected fail-closed error
+        }
+
+        // 3. Offline T_min prefetch with isTestMode: false must return nil (never return test token).
+        let prefetched = await security.prefetchTMinIfNeeded(
+            tsaURL: unreachableTSA,
+            timeout: 0.2,
+            isTestMode: false
+        )
+        XCTAssertNil(prefetched, "prefetchTMinIfNeeded(isTestMode: false) must return nil when offline and uncached")
+
+        // 4. Positive counterpart: explicit testMode: true / isTestMode: true emits isolated test artifacts.
+        let testSigner = EsperHardwareSigner(testMode: true, ephemeral: true)
+        let testCert = testSigner.signerCertificate()
+        XCTAssertEqual(testCert.certType, 0x01)
+        XCTAssertTrue(
+            String(data: testCert.bytes, encoding: .utf8)?.hasPrefix("ESPER-MOCK-CERT:") == true,
+            "Explicit testMode: true signer must emit ESPER-MOCK-CERT"
+        )
+
+        let testToken = try await security.fetchTMinToken(
+            tsaURL: unreachableTSA,
+            timeout: 0.2,
+            isTestMode: true
+        )
+        XCTAssertEqual(testToken.tokenType, 0x00)
+        XCTAssertEqual(testToken.bytes, Data("ESPER-TEST-TSA-TOKEN".utf8))
+    }
+}

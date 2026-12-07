@@ -1,0 +1,42 @@
+[package]
+name = "esper-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "UniFFI façade (the only crate the iOS app links)"
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "esper_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+esper-crypto = { path = "../esper-crypto" }
+esper-l1 = { path = "../esper-l1" }
+esper-telemetry = { path = "../esper-telemetry" }
+esper-l2 = { path = "../esper-l2" }
+esper-manifest = { path = "../esper-manifest" }
+esper-attest = { path = "../esper-attest" }
+esper-redact = { path = "../esper-redact" }
+esper-verify = { path = "../esper-verify" }
+esper-bmff = { path = "../esper-bmff" }
+esper-jumbf = { path = "../esper-jumbf" }
+esper-jpeg = { path = "../esper-jpeg" }
+rand_core = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+uniffi = { version = "0.28", features = ["cli"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+p256 = { workspace = true }
+
+[lints]
+workspace = true

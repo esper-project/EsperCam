@@ -1,0 +1,85 @@
+; Normative Layer 1 Leaf 0 Physical Telemetry Wire Format (Esper v1 / esper-l1-v1)
+; Strict RFC 8949 Section 4.2 Common Deterministic Encoding (CDE):
+; - Definite-length maps and arrays only; smallest CBOR integer encoding.
+; - Integer map keys sorted strictly in ascending order.
+; - Zero floating-point numbers anywhere on the wire.
+; - Maximum serialized Leaf0Payload size MUST NOT exceed 128 bytes.
+;
+; Matches crates/esper-types/src/leaf0.rs and docs/format/cddl/esper-v1.cddl (`Segment_L1_Disclosure` key 2).
+
+capture_status = 0..6
+;   0 = Valid                  (all optical/depth preconditions satisfied)
+;   1 = UnavailableHardware    (required second lens or TrueDepth module absent)
+;   2 = UnsupportedCaptureMode (user mode blocks co-capture)
+;   3 = SensorBlockedOrDropped (dropped buffer or zero-filled sensor plane)
+;   4 = ClockSkewExceeded      (pair timestamp skew > 5 ms or TrueDepth skew > 10 ms)
+;   5 = UnobservableLowSignal  (insufficient matches/quads/tiles, < 70% epi_ok, or < 25% TrueDepth valid)
+;   6 = CalibrationViolation   (shadowGdc == false, invalid intrinsics, or TrueDepth isDepthDataFiltered == true)
+
+ext_id_enum =
+    0 ; EXT_ID_NONE      (telemetry-blind segment, e.g. video; ext_payload MUST be h'')
+  / 1 ; EXT_ID_REAR_V1   (camera_facing == Rear; ext_payload encodes rear_ext_v1)
+  / 2 ; EXT_ID_FRONT_V1  (camera_facing == Front; ext_payload encodes front_ext_v1)
+  ; 3..255 reserved for future extensions (verifiers report TelemetryAbsent without rejecting Layer 0)
+
+lens_pair_enum =
+    0 ; LENS_PAIR_UW_W   (UltraWide primary + Wide shadow)
+  / 1 ; LENS_PAIR_W_UW   (Wide primary + UltraWide shadow)
+  / 2 ; LENS_PAIR_TELE_W (Telephoto primary + Wide shadow)
+  / 7 ; LENS_PAIR_NONE   (no Rear MultiCam pair active)
+
+; Top-level Leaf0Payload CBOR map (keys 0..5, <= 128 bytes).
+leaf0_payload = {
+  ; Normative schema version (1)
+  0 => 1,
+
+  ; Capture timestamp on unified monotonic host clock (microseconds)
+  1 => uint,
+
+  ; Worst-case observed clock/pair skew in microseconds (saturated at 65535)
+  2 => uint .le 65535,
+
+  ; Packed explicit status & capability bitfield (u16):
+  ;   bit 0      : camera_facing (0 = Rear, 1 = Front; 0 when ext_id == 0)
+  ;   bits 1..3  : capture_status (0..6)
+  ;   bit 4      : Rear = wide_lut_applied | Front = td_accuracy_abs
+  ;   bit 5      : Rear = ultrawide_gdc_on | Front = td_quality_high
+  ;   bits 6..8  : Rear = lens_pair_id (0, 1, 2, or 7) | Front/Blind = 0
+  ;   bits 9..15 : reserved (0 on encode; ignored on decode for forward compatibility)
+  3 => uint .le 65535,
+
+  ; Extension selector
+  4 => uint .le 255,
+
+  ; Deterministic CBOR extension map bytes (h'' when ext_id == 0)
+  5 => bstr,
+
+  ; Forward-compatible optional higher keys
+  * (uint .ge 6) => any
+}
+
+; Integer-keyed CBOR map carried as bstr in key 5 when ext_id == 1.
+; tile_map_6x4 packs 24 tiles (6 cols x 4 rows, row-major) at 2 bits/tile LSB-first:
+;   00 = Unobservable, 01 = Planar, 10 = DepthStep, 11 = Reserved.
+rear_ext_v1 = {
+  0 => uint .le 255,    ; zoom_d10 (5 = 0.5x, 10 = 1.0x, 20 = 2.0x)
+  1 => uint .le 65535,  ; n_matches (bidirectional ZNCC matches)
+  2 => 0..100,          ; epi_ok_pct (orthogonal inlier percentage)
+  3 => uint .le 65535,  ; sigma_perp_urad (unbiased MAD orthogonal noise floor, urad)
+  4 => uint .le 65535,  ; tau_epi_urad (2.25 * max(sigma_perp, 300 urad), urad)
+  5 => 0..10000,        ; p_nonplanar_bp (global non-planar fraction in basis points)
+  6 => 0..10000,        ; center_p_nonplanar_bp (center-8-tile non-planar fraction in basis points)
+  7 => bstr .size 6,    ; tile_map_6x4 (6x4 spatial planarity map)
+  * (uint .ge 8) => any ; forward-compatible optional keys
+}
+
+; Integer-keyed CBOR map carried as bstr in key 5 when ext_id == 2.
+front_ext_v1 = {
+  0 => 0..100,          ; td_valid_pct (unfiltered finite pixels in 150..3500 mm)
+  1 => uint .le 65535,  ; td_median_mm (median valid surface depth, mm)
+  2 => uint .le 65535,  ; tau_mm_x10 (2.25 * sigma_td threshold in 0.1 mm units)
+  3 => 0..10000,        ; p_nonplanar_bp (global non-planar fraction in basis points)
+  4 => 0..10000,        ; center_p_nonplanar_bp (center-8-tile non-planar fraction in basis points)
+  5 => bstr .size 6,    ; tile_map_6x4 (6x4 spatial planarity map)
+  * (uint .ge 6) => any ; forward-compatible optional keys
+}

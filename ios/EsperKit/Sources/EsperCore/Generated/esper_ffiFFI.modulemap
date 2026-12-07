@@ -1,0 +1,4 @@
+module esper_ffiFFI {
+    header "esper_ffiFFI.h"
+    export *
+}

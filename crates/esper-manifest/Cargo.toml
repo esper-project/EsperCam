@@ -1,0 +1,18 @@
+[package]
+name = "esper-manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Layer 3 manifest model, sidecar journal, finalizer, compact/full export"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+esper-bmff = { path = "../esper-bmff" }
+esper-jumbf = { path = "../esper-jumbf" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

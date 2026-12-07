@@ -1,0 +1,26 @@
+[package]
+name = "esper-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Hashing, Merkle trees, seed tree, Ed25519 ephemeral key, signature verification"
+
+[dependencies]
+esper-types = { path = "../esper-types" }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+p256 = { workspace = true }
+ml-dsa = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+hmac = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

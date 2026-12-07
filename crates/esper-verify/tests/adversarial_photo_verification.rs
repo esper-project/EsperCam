@@ -1,0 +1,824 @@
+use esper_jpeg::{
+    build_synthetic_baseline_jpeg, extract_app11_jumbf, inject_app11_jumbf, parse_marker_stream,
+    strip_app11_markers, wipe_tiles_lossless, MARKER_APP0, MARKER_APP1, MARKER_APP11, MARKER_SOI,
+    MARKER_SOS,
+};
+use esper_types::{CanonicalCbor, EsperManifest, RedactedLeafEntry, SPEC_VERSION_U8};
+use esper_verify::{verify_session, AuthenticityStatus, CompletenessStatus};
+
+struct MockPhotoSigner(esper_l2::signer::MockHardwareSigner);
+
+impl MockPhotoSigner {
+    fn new() -> Self {
+        Self(esper_l2::signer::MockHardwareSigner::new_hybrid())
+    }
+}
+
+impl esper_l2::signer::HardwareSigner for MockPhotoSigner {
+    fn public_key(&self, format: u32) -> Result<Vec<u8>, esper_l2::error::SignerError> {
+        self.0.public_key(format)
+    }
+
+    fn sign(&self, format: u32, payload: &[u8]) -> Result<Vec<u8>, esper_l2::error::SignerError> {
+        self.0.sign(format, payload)
+    }
+
+    fn certificate(&self) -> Result<(u32, Vec<u8>), esper_l2::error::SignerError> {
+        self.0.certificate()
+    }
+
+    fn destroy(&mut self) -> Result<(), esper_l2::error::SignerError> {
+        self.0.destroy()
+    }
+}
+
+fn sign_test_photo(
+    jpeg_bytes: &[u8],
+    signer: &MockPhotoSigner,
+    segment_index: u32,
+    is_final: bool,
+) -> Vec<u8> {
+    let stripped_jpeg = strip_app11_markers(jpeg_bytes).unwrap();
+    let scorecard = esper_telemetry::default_rear_3d_leaf0(1_700_000_000_000)
+        .to_cbor()
+        .unwrap();
+    let tile_digests = esper_jpeg::extract_tile_digests_from_jpeg(&stripped_jpeg).unwrap();
+
+    let seed = [0x77u8; 16];
+    let commitment = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_segment_index(segment_index)
+        .with_scorecard(scorecard)
+        .with_stripped_jpeg(&stripped_jpeg)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+
+    let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let anchor = esper_l2::anchor::build_anchor(
+        esper_types::PROFILE_STANDARD,
+        esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
+        1700000000000,
+        1,
+        vec![1, 2, 3],
+        ephemeral_signer.pubkey(),
+        [0u8; 32],
+        signer,
+    )
+    .unwrap();
+
+    let mut engine =
+        esper_l2::chain::L2SessionEngine::new(anchor.clone(), ephemeral_signer).unwrap();
+    let chain_record = engine
+        .step_segment(&commitment.segment_root(), 0, is_final, Some(signer))
+        .unwrap();
+
+    let manifest = EsperManifest {
+        spec_version: SPEC_VERSION_U8,
+        session_id: [0x42u8; 16],
+        session_anchor: anchor,
+        chain_records: vec![chain_record],
+        segment_disclosures: vec![commitment.disclosure],
+        redacted_leaves: None,
+        t_max_receipt: None,
+        diagnostics: None,
+    };
+
+    let manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf = esper_jumbf::wrap_jumbf_manifest(&manifest_cbor);
+    inject_app11_jumbf(&stripped_jpeg, &jumbf, 1).unwrap()
+}
+
+// ============================================================================
+// 1. JPEG Photo Verification State Machine Tests
+// ============================================================================
+
+#[test]
+fn test_1_valid_signed_jpeg_exact_verification() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let report = verify_session(&signed_jpeg, true);
+
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::VerifiedExact
+    );
+    assert_eq!(report.completeness, CompletenessStatus::CompleteSession);
+    assert_eq!(report.segment_count, Some(1));
+    assert_eq!(report.checkpoints_verified, Some(1));
+    assert_eq!(report.duration_seconds, Some(0.0));
+
+    // Verify plain-language physical context summary
+    assert!(report.physical_context_summary.contains("3D_VERIFIED"));
+
+    // Verify telemetry evaluation and ScorecardSummary readouts
+    let tel = report
+        .telemetry_evaluation
+        .as_ref()
+        .expect("telemetry_evaluation must be present");
+    assert_eq!(tel.rule_set_id, esper_telemetry::RULE_SET_ID);
+    assert_eq!(tel.overall_verdict, esper_telemetry::Verdict::Verified3D);
+
+    assert!(report.scorecard_summary.is_some());
+    let sc = report.scorecard_summary.unwrap();
+    assert_eq!(sc.schema_ver, 1);
+    assert!(sc.p_nonplanar_bp > 1_800);
+    assert!(sc.tiles_depth_step > 0);
+}
+
+#[test]
+fn test_8c_arbitrary_tampering_of_unredacted_tile_masquerading_as_redaction() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+
+    // ATTACK:
+    // Only Tile 1 was wiped.
+    let wiped_stripped = wipe_tiles_lossless(&pre_redaction_stripped, &[1]).unwrap();
+
+    // Now tamper inside the SOS entropy scan payload (after the SOS header and before EOI),
+    // avoiding 0xFF marker/byte-stuffing boundaries so the JPEG remains parseable.
+    let segments = parse_marker_stream(&wiped_stripped).unwrap();
+    let sos = segments
+        .iter()
+        .find(|s| s.marker == MARKER_SOS)
+        .expect("SOS marker must exist");
+    let scan_start = sos.offset + sos.length;
+    let scan_end = wiped_stripped.len().saturating_sub(2);
+    assert!(scan_end > scan_start + 4);
+    let tamper_idx = (scan_start..scan_end)
+        .skip((scan_end - scan_start) / 2)
+        .find(|&i| {
+            wiped_stripped[i] != 0xFF
+                && wiped_stripped[i - 1] != 0xFF
+                && (wiped_stripped[i] ^ 0x01) != 0xFF
+        })
+        .expect("must find non-0xFF entropy payload byte to tamper");
+
+    let mut maliciously_tampered_stripped = wiped_stripped.clone();
+    maliciously_tampered_stripped[tamper_idx] ^= 0x01;
+
+    // The attacker claims only Tile 1 was redacted (disclosing both leaf 1 and leaf 2):
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let attack_jpeg = inject_app11_jumbf(&maliciously_tampered_stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&attack_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    let reason = report
+        .failure_reason
+        .as_deref()
+        .expect("failure_reason must explain unredacted tile tampering");
+    assert!(
+        !reason.contains("missing leaf 2"),
+        "expected tile/digest failure rather than missing leaf 2: {reason}"
+    );
+}
+
+#[test]
+fn test_2_stripped_jpeg_bit_flip_tampered_invalid() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    // Tamper single bit in scan data (near the end of file before EOI)
+    let mut tampered_jpeg = signed_jpeg.clone();
+    let len = tampered_jpeg.len();
+    assert!(len > 10);
+    tampered_jpeg[len - 10] ^= 0x01; // single bit flip
+
+    let report = verify_session(&tampered_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report
+        .failure_reason
+        .as_ref()
+        .unwrap()
+        .contains("Leaf 1 hash mismatch"));
+}
+
+#[test]
+fn test_3_manifest_bit_flip_tampered_invalid() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    // Locate APP11 segment in JPEG
+    let parsed = parse_marker_stream(&signed_jpeg).unwrap();
+    let app11_seg = parsed
+        .iter()
+        .find(|s| s.marker == MARKER_APP11)
+        .expect("Must have APP11 marker");
+
+    // Corrupt a byte in the middle of APP11 payload
+    let mut tampered_jpeg = signed_jpeg.clone();
+    let corrupt_offset = app11_seg.offset + 20;
+    tampered_jpeg[corrupt_offset] ^= 0x40; // bit flip inside CBOR/JUMBF
+
+    let report = verify_session(&tampered_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+}
+
+#[test]
+fn test_4_scorecard_cbor_corruption_leaf_0_mismatch() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    // Extract manifest
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    // Corrupt Leaf 0 scorecard bytes
+    let sc_len = manifest.segment_disclosures[0].scorecard.len();
+    manifest.segment_disclosures[0].scorecard[sc_len - 1] ^= 0xFF;
+
+    let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let corrupted_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&corrupted_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    let reason = report.failure_reason.as_ref().unwrap();
+    assert!(
+        reason.contains("Invalid Leaf 0 CBOR in photo segment:")
+            || reason.contains("Leaf 1 hash mismatch"),
+        "Unexpected failure reason: {}",
+        reason
+    );
+}
+
+#[test]
+fn test_4b_scorecard_substituted_valid_cbor_leaf_0_root_mismatch() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    // Extract manifest
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    // Substitute Leaf 0 with a DIFFERENT valid Leaf 0 CBOR (not corrupted CBOR)
+    let alt_scorecard = esper_telemetry::default_front_3d_leaf0(1_700_000_000_999)
+        .to_cbor()
+        .unwrap();
+    manifest.segment_disclosures[0].scorecard = alt_scorecard;
+
+    let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let substituted_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&substituted_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report
+        .failure_reason
+        .as_ref()
+        .unwrap()
+        .contains("Leaf 1 hash mismatch"));
+}
+
+#[test]
+fn test_5_missing_app11_unverifiable_no_manifest() {
+    let plain_jpeg = build_synthetic_baseline_jpeg(64, 64);
+    let report = verify_session(&plain_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::UnverifiableNoManifest
+    );
+    assert_eq!(
+        report.failure_reason,
+        Some("No Esper manifest found in JPEG APP11 segments".to_string())
+    );
+}
+
+#[test]
+fn test_6a_single_segment_chain_constraint_segment_index_2_rejected() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    // Extract manifest and corrupt segment_index to 2
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    manifest.chain_records[0].segment_index = 2;
+
+    let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let corrupted_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&corrupted_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report
+        .failure_reason
+        .as_ref()
+        .unwrap()
+        .contains("Discontinuous segment index at index 0: expected 1, got 2"));
+}
+
+#[test]
+fn test_6b_single_segment_chain_constraint_missing_flag_final() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    // Intentionally construct photo segment with is_final = false (FLAG_FINAL missing)
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, false);
+
+    let report = verify_session(&signed_jpeg, true);
+    // Missing FLAG_FINAL rejects VERIFIED_EXACT
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::VerifiedIncomplete
+    );
+    assert_eq!(report.completeness, CompletenessStatus::TruncatedSession);
+}
+
+#[test]
+fn test_6c_multi_segment_chain_in_photo_manifest() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+
+    let stripped_jpeg = strip_app11_markers(&raw_jpeg).unwrap();
+    let scorecard = esper_telemetry::default_rear_3d_leaf0(1_700_000_000_000)
+        .to_cbor()
+        .unwrap();
+    let tile_digests = esper_jpeg::extract_tile_digests_from_jpeg(&stripped_jpeg).unwrap();
+
+    let seed = [0x77u8; 16];
+    let commitment_1 = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_segment_index(1)
+        .with_scorecard(scorecard.clone())
+        .with_stripped_jpeg(&stripped_jpeg)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+
+    let commitment_2 = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_segment_index(2)
+        .with_scorecard(scorecard)
+        .with_stripped_jpeg(&stripped_jpeg)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+
+    let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let anchor = esper_l2::anchor::build_anchor(
+        esper_types::PROFILE_STANDARD,
+        esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
+        1700000000000,
+        1,
+        vec![1, 2, 3],
+        ephemeral_signer.pubkey(),
+        [0u8; 32],
+        &signer,
+    )
+    .unwrap();
+
+    let mut engine =
+        esper_l2::chain::L2SessionEngine::new(anchor.clone(), ephemeral_signer).unwrap();
+    let chain_record_1 = engine
+        .step_segment(&commitment_1.segment_root(), 0, false, Some(&signer))
+        .unwrap();
+    let chain_record_2 = engine
+        .step_segment(&commitment_2.segment_root(), 0, true, Some(&signer))
+        .unwrap();
+
+    let manifest = EsperManifest {
+        spec_version: SPEC_VERSION_U8,
+        session_id: [0x42u8; 16],
+        session_anchor: anchor,
+        chain_records: vec![chain_record_1, chain_record_2],
+        segment_disclosures: vec![commitment_1.disclosure, commitment_2.disclosure],
+        redacted_leaves: None,
+        t_max_receipt: None,
+        diagnostics: None,
+    };
+
+    let manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf = esper_jumbf::wrap_jumbf_manifest(&manifest_cbor);
+    let multi_seg_jpeg = inject_app11_jumbf(&stripped_jpeg, &jumbf, 1).unwrap();
+
+    let report = verify_session(&multi_seg_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid,
+        "Photo manifest with multiple segments (count: 2) must be rejected with TAMPERED_INVALID, but verifier returned {:?}",
+        report.authenticity_status
+    );
+}
+
+#[test]
+fn test_8b_malicious_redaction_alter_unredacted_tile_coefficients_in_jpeg() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+
+    // ATTACK SCENARIO:
+    // Redaction was authorized ONLY for Tile 1 (e.g. Leaf 1 recorded in redacted_leaves).
+    // But the attacker modifies an UNREDACTED tile (Tile 2) in the JPEG data.
+    // For example, both Tile 1 and Tile 2 are modified/wiped in the JPEG image bytes:
+    let tampered_wiped_stripped = wipe_tiles_lossless(&pre_redaction_stripped, &[1, 2]).unwrap();
+
+    // Manifest only registers pre-redaction Leaf 1 and Leaf 2 (Tile 1 authorized):
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    // DkTable remains the authentic signed DkTable from capture:
+    // (Tile 2's expected digest is the authentic un-wiped digest)
+
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let attack_jpeg = inject_app11_jumbf(&tampered_wiped_stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&attack_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid,
+        "Altering unredacted tile coefficients in the JPEG must be rejected with TAMPERED_INVALID, but verifier returned {:?}",
+        report.authenticity_status
+    );
+}
+
+// ============================================================================
+// 2. Redacted Photo Verification Tests
+// ============================================================================
+
+#[test]
+fn test_7_lossless_wiped_photo_verified_redacted_exact() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+
+    // Wipe Tile 1 losslessly
+    let wiped_stripped = wipe_tiles_lossless(&pre_redaction_stripped, &[1]).unwrap();
+
+    // Register pre-redaction Leaf 1 and Leaf 2 in redacted_leaves
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let redacted_signed_jpeg = inject_app11_jumbf(&wiped_stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&redacted_signed_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::VerifiedRedactedExact
+    );
+    assert_eq!(report.completeness, CompletenessStatus::CompleteSession);
+    assert_eq!(report.redaction_map.len(), 1);
+    assert_eq!(report.redaction_map[0].redacted_tiles, vec![1]);
+    assert!(report.redaction_map[0].raw_bytes_redacted);
+}
+
+#[test]
+fn test_8_malicious_redaction_tampered_unredacted_tile_in_dk_table_fails() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+
+    let wiped_stripped = wipe_tiles_lossless(&pre_redaction_stripped, &[1]).unwrap();
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+
+    // Maliciously tamper with tile 2 digest in the disclosed D_k table
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[1][0] ^= 0xFF;
+
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let redacted_signed_jpeg = inject_app11_jumbf(&wiped_stripped, &new_jumbf, 1).unwrap();
+
+    let report = verify_session(&redacted_signed_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    let reason = report.failure_reason.as_ref().unwrap();
+    assert!(
+        reason.contains("Branch B does not match DkTable digests")
+            || reason.contains("was altered without authorized redaction disclosure"),
+        "Unexpected failure reason: {}",
+        reason
+    );
+}
+
+// ============================================================================
+// 3. Apple Preview & Photos Viewer Interoperability Tests
+// ============================================================================
+
+#[test]
+fn test_9_apple_preview_marker_placement_and_length_invariants() {
+    // Construct JPEG with SOI, APP0, APP1 (Exif), DQT, SOF0, DHT, SOS
+    let mut jpeg = Vec::new();
+    jpeg.extend_from_slice(&[0xFF, MARKER_SOI]);
+    // APP0 (JFIF)
+    jpeg.extend_from_slice(&[0xFF, MARKER_APP0, 0x00, 0x07, 0x4A, 0x46, 0x49, 0x46, 0x00]);
+    // APP1 (Exif mock)
+    jpeg.extend_from_slice(&[
+        0xFF,
+        MARKER_APP1,
+        0x00,
+        0x08,
+        0x45,
+        0x78,
+        0x69,
+        0x66,
+        0x00,
+        0x00,
+    ]);
+    // DQT
+    jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x00, 0x01]);
+    // SOS + EOI
+    jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x03, 0x00, 0xFF, 0xD9]);
+
+    let large_jumbf = vec![0x42u8; 150_000]; // 150 KB requires 3 APP11 segments
+    let signed_output = inject_app11_jumbf(&jpeg, &large_jumbf, 1).unwrap();
+
+    let parsed = parse_marker_stream(&signed_output).unwrap();
+
+    // Verify ordering: SOI -> APP0 -> APP1 -> APP11 -> DQT
+    assert_eq!(parsed[0].marker, MARKER_SOI);
+    assert_eq!(parsed[1].marker, MARKER_APP0);
+    assert_eq!(parsed[2].marker, MARKER_APP1);
+    assert_eq!(parsed[3].marker, MARKER_APP11);
+    assert_eq!(parsed[4].marker, MARKER_APP11);
+    assert_eq!(parsed[5].marker, MARKER_APP11);
+    assert_eq!(parsed[6].marker, 0xDB); // DQT
+
+    // Verify marker lengths <= 65,535
+    for seg in &parsed {
+        assert!(
+            seg.length <= 65535,
+            "Marker 0x{:02X} length {} exceeds 65535",
+            seg.marker,
+            seg.length
+        );
+    }
+}
+
+#[test]
+fn test_10_signed_and_redacted_256x256_jpegs_in_memory_verification() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(256, 256);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    // Verify signed 256x256 JPEG marker layout and full cryptographic session
+    let signed_segments = parse_marker_stream(&signed_jpeg).unwrap();
+    assert!(signed_segments.len() >= 3);
+    assert_eq!(signed_segments[0].marker, MARKER_SOI);
+    assert_eq!(signed_segments[1].marker, MARKER_APP0);
+    assert_eq!(signed_segments[2].marker, MARKER_APP11);
+    for seg in &signed_segments {
+        assert!(
+            seg.length <= 65535,
+            "Marker 0x{:02X} length {} exceeds 65535",
+            seg.marker,
+            seg.length
+        );
+    }
+
+    let signed_report = verify_session(&signed_jpeg, true);
+    assert_eq!(
+        signed_report.authenticity_status,
+        AuthenticityStatus::VerifiedExact
+    );
+    assert_eq!(
+        signed_report.completeness,
+        CompletenessStatus::CompleteSession
+    );
+    assert_eq!(signed_report.segment_count, Some(1));
+    assert_eq!(signed_report.checkpoints_verified, Some(1));
+
+    // Create redacted 256x256 JPEG in memory (wiping tile 1: 4 MCUs per tile)
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+
+    let wiped_stripped = wipe_tiles_lossless(&pre_redaction_stripped, &[1]).unwrap();
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let redacted_signed_jpeg = inject_app11_jumbf(&wiped_stripped, &new_jumbf, 1).unwrap();
+
+    // Verify redacted 256x256 JPEG marker layout and cryptographic redaction state
+    let redacted_segments = parse_marker_stream(&redacted_signed_jpeg).unwrap();
+    assert!(redacted_segments.len() >= 3);
+    assert_eq!(redacted_segments[0].marker, MARKER_SOI);
+    assert_eq!(redacted_segments[1].marker, MARKER_APP0);
+    assert_eq!(redacted_segments[2].marker, MARKER_APP11);
+    for seg in &redacted_segments {
+        assert!(
+            seg.length <= 65535,
+            "Marker 0x{:02X} length {} exceeds 65535",
+            seg.marker,
+            seg.length
+        );
+    }
+
+    let redacted_report = verify_session(&redacted_signed_jpeg, true);
+    assert_eq!(
+        redacted_report.authenticity_status,
+        AuthenticityStatus::VerifiedRedactedExact
+    );
+    assert_eq!(
+        redacted_report.completeness,
+        CompletenessStatus::CompleteSession
+    );
+    assert_eq!(redacted_report.redaction_map.len(), 1);
+    assert_eq!(redacted_report.redaction_map[0].redacted_tiles, vec![1]);
+    assert!(redacted_report.redaction_map[0].raw_bytes_redacted);
+}
+
+#[test]
+fn test_11_crafted_app11_uuid_large_size_fails_closed() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(64, 64);
+
+    // 1. Crafted APP11 JUMBF payload: uuid box with size=1 (header_size=16) and large_size=24
+    let mut uuid_24 = Vec::new();
+    uuid_24.extend_from_slice(&1u32.to_be_bytes());
+    uuid_24.extend_from_slice(b"uuid");
+    uuid_24.extend_from_slice(&24u64.to_be_bytes());
+    uuid_24.extend_from_slice(&[0xAAu8; 8]);
+
+    let jpeg_24 = inject_app11_jumbf(&raw_jpeg, &uuid_24, 1).unwrap();
+    let report_24 = verify_session(&jpeg_24, true);
+    assert_eq!(
+        report_24.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report_24.failure_reason.is_some());
+
+    // 2. Crafted APP11 JUMBF payload: uuid box with size=1, large_size=32, and ESPER_JUMBF_UUID
+    let mut uuid_32 = Vec::new();
+    uuid_32.extend_from_slice(&1u32.to_be_bytes());
+    uuid_32.extend_from_slice(b"uuid");
+    uuid_32.extend_from_slice(&32u64.to_be_bytes());
+    uuid_32.extend_from_slice(&esper_types::ESPER_JUMBF_UUID);
+
+    let jpeg_32 = inject_app11_jumbf(&raw_jpeg, &uuid_32, 1).unwrap();
+    let report_32 = verify_session(&jpeg_32, true);
+    assert_eq!(
+        report_32.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report_32.failure_reason.is_some());
+}
+
+#[test]
+fn test_12_crafted_app11_deep_cbor_fails_closed() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(64, 64);
+
+    // Crafted APP11 JUMBF payload wrapping 50,000-deep nested CBOR arrays (0x81 * 50_000 + 0x00).
+    let mut deep_cbor = vec![0x81u8; 50_000];
+    deep_cbor.push(0x00);
+    let jumbf = esper_jumbf::wrap_jumbf_manifest(&deep_cbor);
+    let crafted_jpeg = inject_app11_jumbf(&raw_jpeg, &jumbf, 1).unwrap();
+
+    let report = verify_session(&crafted_jpeg, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report
+        .failure_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("nesting depth")));
+}

@@ -1,0 +1,451 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://esper.dev/schema/v1/verification-report.json",
+  "title": "Esper Verification Report",
+  "description": "Normative JSON Schema for the EsperCam (Esper v1 / Layer 1 esper-l1-v1) verifier output report.",
+  "type": "object",
+  "definitions": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "3D_VERIFIED",
+        "PLANAR_CONSISTENT",
+        "INCONCLUSIVE",
+        "TELEMETRY_ABSENT"
+      ],
+      "description": "Stateless clean-slate Layer 1 scene geometry verdict from esper-l1-v1."
+    },
+    "camera_facing_title": {
+      "type": "string",
+      "enum": ["Rear", "Front"],
+      "description": "Camera facing serialized by esper_types::CameraFacing."
+    },
+    "capture_status_title": {
+      "type": "string",
+      "enum": [
+        "Valid",
+        "UnavailableHardware",
+        "UnsupportedCaptureMode",
+        "SensorBlockedOrDropped",
+        "ClockSkewExceeded",
+        "UnobservableLowSignal",
+        "CalibrationViolation"
+      ],
+      "description": "Explicit 3-bit CaptureStatus enum (0..=6) serialized by esper_types::CaptureStatus."
+    },
+    "capture_status_upper": {
+      "type": "string",
+      "enum": [
+        "VALID",
+        "UNAVAILABLE_HARDWARE",
+        "UNSUPPORTED_CAPTURE_MODE",
+        "SENSOR_BLOCKED_OR_DROPPED",
+        "CLOCK_SKEW_EXCEEDED",
+        "UNOBSERVABLE_LOW_SIGNAL",
+        "CALIBRATION_VIOLATION",
+        ""
+      ],
+      "description": "Uppercase CaptureStatus string returned in ScorecardSummary."
+    },
+    "tile_map_array": {
+      "type": "array",
+      "minItems": 24,
+      "maxItems": 24,
+      "items": { "type": "integer", "minimum": 0, "maximum": 2 },
+      "description": "Signed 6x4 spatial tile planarity map (0=UNOBSERVABLE, 1=PLANAR, 2=DEPTH_STEP)."
+    },
+    "eval_result": {
+      "type": "object",
+      "required": [
+        "verdict",
+        "rule_set_id",
+        "facing",
+        "capture_status",
+        "p_nonplanar_bp",
+        "center_p_nonplanar_bp",
+        "epi_ok_pct",
+        "tiles_planar",
+        "tiles_depth_step",
+        "tiles_unobservable",
+        "tile_map_6x4",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "verdict": { "$ref": "#/definitions/verdict" },
+        "rule_set_id": { "type": "string", "minLength": 1 },
+        "facing": { "$ref": "#/definitions/camera_facing_title" },
+        "capture_status": { "$ref": "#/definitions/capture_status_title" },
+        "p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "center_p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "epi_ok_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "tiles_planar": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "tiles_depth_step": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "tiles_unobservable": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "tile_map_6x4": { "$ref": "#/definitions/tile_map_array" },
+        "reason": { "type": "string" }
+      }
+    },
+    "rear_segment_fields": {
+      "type": "object",
+      "required": [
+        "lens_pair",
+        "zoom_d10",
+        "wide_lut_applied",
+        "ultrawide_gdc_on",
+        "n_matches",
+        "epi_ok_pct",
+        "sigma_perp_urad",
+        "tau_epi_urad",
+        "p_nonplanar_bp",
+        "center_p_nonplanar_bp",
+        "tile_map_6x4"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "lens_pair": {
+          "type": "string",
+          "enum": ["UW_W", "W_UW", "TELE_W", "NONE"]
+        },
+        "zoom_d10": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "wide_lut_applied": { "type": "boolean" },
+        "ultrawide_gdc_on": { "type": "boolean" },
+        "n_matches": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "epi_ok_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "sigma_perp_urad": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "tau_epi_urad": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "center_p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "tile_map_6x4": { "$ref": "#/definitions/tile_map_array" }
+      }
+    },
+    "front_segment_fields": {
+      "type": "object",
+      "required": [
+        "td_accuracy_abs",
+        "td_quality_high",
+        "td_valid_pct",
+        "td_median_mm",
+        "tau_mm_x10",
+        "p_nonplanar_bp",
+        "center_p_nonplanar_bp",
+        "tile_map_6x4"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "td_accuracy_abs": { "type": "boolean" },
+        "td_quality_high": { "type": "boolean" },
+        "td_valid_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "td_median_mm": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "tau_mm_x10": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "center_p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "tile_map_6x4": { "$ref": "#/definitions/tile_map_array" }
+      }
+    }
+  },
+  "required": [
+    "spec_version",
+    "authenticity_status",
+    "hardware_trust_root",
+    "identity_mode",
+    "crypto_suite",
+    "pq_protection",
+    "time_bounds",
+    "completeness",
+    "redaction_map",
+    "physical_context_summary"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "spec_version": {
+      "type": "string",
+      "enum": ["1.0", "1"],
+      "description": "Esper specification version (1.0)."
+    },
+    "authenticity_status": {
+      "type": "string",
+      "enum": [
+        "VERIFIED_EXACT",
+        "VERIFIED_REDACTED_EXACT",
+        "VERIFIED_INCOMPLETE",
+        "TAMPERED_INVALID",
+        "UNVERIFIABLE_NO_MANIFEST",
+        "VERIFIED_SOCIAL_REENCODE"
+      ],
+      "description": "Final cryptographic and structural authenticity status."
+    },
+    "hardware_trust_root": {
+      "type": "string",
+      "enum": [
+        "APPLE_SEP_ATTESTED",
+        "ANDROID_STRONGBOX_ATTESTED",
+        "ANDROID_TEE_ATTESTED",
+        "DEDICATED_TPM_ATTESTED",
+        "SOFTWARE_MOCK_ROOT",
+        "UNKNOWN_UNTRUSTED"
+      ],
+      "description": "Hardware root of trust validated by the attestation certificate chain."
+    },
+    "identity_mode": {
+      "type": "string",
+      "enum": [
+        "DEVICE_CERT_VERIFIED",
+        "BLIND_HARDWARE_BATCH_VERIFIED"
+      ],
+      "description": "Profile 1 permanent device certificate vs Profile 2 anonymous RFC 9474 blind certificate."
+    },
+    "crypto_suite": {
+      "type": "string",
+      "enum": ["0x0001", "0x0002", "UNKNOWN"],
+      "description": "Crypto suite ID: 0x0001 (P-256 + software ML-DSA-65), 0x0002 (P-256 + SE ML-DSA-65), or UNKNOWN for unverified captures."
+    },
+    "pq_protection": {
+      "type": "string",
+      "enum": ["HARDWARE", "SOFTWARE", "NONE"],
+      "description": "Post-quantum lattice protection level achieved for Anchor and Checkpoint signatures."
+    },
+    "time_bounds": {
+      "type": "object",
+      "required": ["t_min", "t_min_source", "t_max", "t_max_source", "verified_offline"],
+      "additionalProperties": false,
+      "properties": {
+        "t_min": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Unix timestamp in milliseconds for lower time bound."
+        },
+        "t_min_iso": {
+          "type": ["string", "null"],
+          "description": "Optional ISO 8601 string representation of t_min."
+        },
+        "t_min_source": {
+          "type": "string",
+          "description": "Protocol supplying the lower bound token (e.g. RFC3161_TSA, ROUGHTIME)."
+        },
+        "t_max": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Unix timestamp in milliseconds for upper bound (null until receipt is attached)."
+        },
+        "t_max_iso": {
+          "type": ["string", "null"],
+          "description": "Optional ISO 8601 string representation of t_max."
+        },
+        "t_max_source": {
+          "type": ["string", "null"],
+          "description": "Service supplying the upper bound receipt."
+        },
+        "verified_offline": {
+          "type": "boolean",
+          "description": "True if time bounds were verified offline against embedded certificate chains."
+        }
+      }
+    },
+    "completeness": {
+      "type": "string",
+      "enum": ["COMPLETE_SESSION", "TRUNCATED_SESSION", "MISSING_SEGMENTS"],
+      "description": "Session completeness status emitted by esper-verify."
+    },
+    "redaction_map": {
+      "type": "array",
+      "description": "Author-redacted spatial tiles, muted audio slices, and raw-byte redaction flags per segment.",
+      "items": {
+        "type": "object",
+        "required": ["segment_index", "redacted_tiles", "redacted_audio_slices", "raw_bytes_redacted"],
+        "additionalProperties": false,
+        "properties": {
+          "segment_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "redacted_tiles": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 63 }
+          },
+          "redacted_audio_slices": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 20 }
+          },
+          "raw_bytes_redacted": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "physical_context_summary": {
+      "type": "string",
+      "description": "Plain-language summary derived from decoded Leaf 0 payloads and esper-l1-v1 evaluations."
+    },
+    "telemetry_evaluation": {
+      "type": "object",
+      "description": "Optional Layer 1 esper-l1-v1 session evaluation separating REE physical telemetry from Layer 0/Layer 2 cryptographic proofs.",
+      "required": [
+        "rule_set_id",
+        "trust_note",
+        "overall_verdict",
+        "total_segments",
+        "verified_3d_segments",
+        "planar_consistent_segments",
+        "inconclusive_segments",
+        "telemetry_absent_segments",
+        "segments"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "rule_set_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Versioned rule evaluator identifier (esper-l1-v1)."
+        },
+        "trust_note": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Explicit disclosure that Layer 1 physical telemetry is computed in the app REE and not recomputed from raw sensor streams."
+        },
+        "overall_verdict": { "$ref": "#/definitions/verdict" },
+        "total_segments": { "type": "integer", "minimum": 0 },
+        "verified_3d_segments": { "type": "integer", "minimum": 0 },
+        "planar_consistent_segments": { "type": "integer", "minimum": 0 },
+        "inconclusive_segments": { "type": "integer", "minimum": 0 },
+        "telemetry_absent_segments": { "type": "integer", "minimum": 0 },
+        "segments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "segment_index",
+              "verdict",
+              "facing",
+              "capture_status",
+              "p_nonplanar_bp",
+              "center_p_nonplanar_bp",
+              "tiles_planar",
+              "tiles_depth_step",
+              "tiles_unobservable",
+              "reason"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "segment_index": { "type": "integer", "minimum": 0 },
+              "verdict": { "$ref": "#/definitions/verdict" },
+              "facing": { "$ref": "#/definitions/camera_facing_title" },
+              "capture_status": { "$ref": "#/definitions/capture_status_title" },
+              "p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+              "center_p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+              "tiles_planar": { "type": "integer", "minimum": 0, "maximum": 24 },
+              "tiles_depth_step": { "type": "integer", "minimum": 0, "maximum": 24 },
+              "tiles_unobservable": { "type": "integer", "minimum": 0, "maximum": 24 },
+              "reason": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "scorecard_summary": {
+      "type": "object",
+      "description": "Optional aggregated Layer 1 Leaf 0 physical telemetry summary across session segments (schema_ver = 1).",
+      "required": [
+        "schema_ver",
+        "facing",
+        "device_model",
+        "max_skew_us",
+        "capture_status",
+        "ext_id",
+        "p_nonplanar_bp",
+        "center_p_nonplanar_bp",
+        "tiles_planar",
+        "tiles_depth_step",
+        "tiles_unobservable",
+        "tile_map_6x4"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_ver": { "type": "integer", "enum": [0, 1] },
+        "facing": { "type": "string", "enum": ["REAR", "FRONT", "NONE", ""] },
+        "device_model": { "type": "string" },
+        "max_skew_us": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "capture_status": { "$ref": "#/definitions/capture_status_upper" },
+        "ext_id": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "lens_pair": { "type": "string", "enum": ["UW_W", "W_UW", "TELE_W", "NONE"] },
+        "zoom_d10": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "wide_lut_applied": { "type": "boolean" },
+        "ultrawide_gdc_on": { "type": "boolean" },
+        "n_matches": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "epi_ok_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "sigma_perp_urad": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "tau_epi_urad": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "td_accuracy_abs": { "type": "boolean" },
+        "td_quality_high": { "type": "boolean" },
+        "td_valid_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "td_median_mm": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "tau_mm_x10": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "center_p_nonplanar_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "tiles_planar": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "tiles_depth_step": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "tiles_unobservable": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "tile_map_6x4": { "$ref": "#/definitions/tile_map_array" }
+      }
+    },
+    "segment_scorecards": {
+      "type": "array",
+      "description": "Optional per-segment decoded Leaf0Payload objects and stateless esper-l1-v1 evaluations.",
+      "items": {
+        "type": "object",
+        "required": [
+          "segment_index",
+          "cbor_len",
+          "cbor_hex",
+          "schema_ver",
+          "capture_us",
+          "max_skew_us",
+          "facing",
+          "capture_status",
+          "flags",
+          "ext_id",
+          "evaluation"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "segment_index": { "type": "integer", "minimum": 0 },
+          "cbor_len": { "type": "integer", "minimum": 0, "maximum": 128 },
+          "cbor_hex": { "type": "string", "pattern": "^[0-9a-f]{2,256}$" },
+          "schema_ver": { "type": "integer", "enum": [1] },
+          "capture_us": { "type": "integer", "minimum": 0 },
+          "max_skew_us": { "type": "integer", "minimum": 0, "maximum": 65535 },
+          "facing": { "$ref": "#/definitions/camera_facing_title" },
+          "capture_status": { "$ref": "#/definitions/capture_status_title" },
+          "flags": { "type": "integer", "minimum": 0, "maximum": 65535 },
+          "ext_id": { "type": "integer", "minimum": 0, "maximum": 255 },
+          "rear": { "$ref": "#/definitions/rear_segment_fields" },
+          "front": { "$ref": "#/definitions/front_segment_fields" },
+          "evaluation": { "$ref": "#/definitions/eval_result" }
+        }
+      }
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Hex-encoded SHA-256 Anchor_TBS session identifier."
+    },
+    "segment_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "duration_seconds": {
+      "type": "number",
+      "minimum": 0
+    },
+    "failure_reason": {
+      "type": "string"
+    },
+    "tampered_segments": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "checkpoints_verified": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

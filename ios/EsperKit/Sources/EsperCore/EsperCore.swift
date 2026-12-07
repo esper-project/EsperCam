@@ -1,0 +1,316 @@
+import Foundation
+
+private final class SendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
+/// EsperCore Swift ergonomics and typed wrappers.
+public enum EsperCore {
+    /// Returns the current specification version of the core engine.
+    public static var version: String {
+        esperVersion()
+    }
+
+    /// Verifies an Esper-protected media file asynchronously off the main thread.
+    public static func verify(
+        at url: URL,
+        allowTestRoots: Bool = false,
+        verifyRedacted: Bool = true,
+        decoder: FrameDecoder? = nil
+    ) async -> VerificationReport {
+        let options = VerifyOptions(allowTestRoots: allowTestRoots, verifyRedacted: verifyRedacted)
+        let path = url.path
+        let boxedDecoder = SendableBox(decoder)
+        return await Task.detached(priority: .userInitiated) {
+            verifyFile(path: path, options: options, decoder: boxedDecoder.value)
+        }.value
+    }
+
+    /// Verifies in-memory Esper media bytes (`fMP4` or `JPEG`) off the main thread.
+    public static func verifyBytes(
+        _ data: Data,
+        allowTestRoots: Bool = false,
+        verifyRedacted: Bool = true,
+        decoder: FrameDecoder? = nil
+    ) async -> VerificationReport {
+        let options = VerifyOptions(allowTestRoots: allowTestRoots, verifyRedacted: verifyRedacted)
+        let boxedDecoder = SendableBox(decoder)
+        return await Task.detached(priority: .userInitiated) {
+            verifyMediaBytes(bytes: data, options: options, decoder: boxedDecoder.value)
+        }.value
+    }
+
+    /// Evaluates a canonical Leaf 0 CBOR slice (`<= 128` bytes) using the shared stateless `esper-l1-v1` evaluator.
+    public static func evaluateLeaf0(_ cbor: Data) throws -> Leaf0EvalReport {
+        try evaluateLeaf0Cbor(leaf0Cbor: cbor)
+    }
+
+    /// Decodes a canonical Leaf 0 CBOR slice (`<= 128` bytes) including raw fields, `6x4` tile map, and its `esper-l1-v1` verdict.
+    public static func decodeLeaf0(_ cbor: Data) throws -> DecodedLeaf0Report {
+        try decodeLeaf0Cbor(leaf0Cbor: cbor)
+    }
+
+    /// Recovers an interrupted capture session from its sidecar journal.
+    public static func recover(
+        journalURL: URL,
+        mediaURL: URL
+    ) throws -> RecoveryResult {
+        try recoverSession(journalPath: journalURL.path, mediaPath: mediaURL.path)
+    }
+
+    /// Builds a deterministic RFC 3161 TSA request for a 32-byte digest.
+    public static func buildTsaRequest(digest: Data) -> Data {
+        esper_ffiFFI_buildTsaRequest(digest: digest)
+    }
+
+    /// Captures a signed still photo bound to its `<= 128`-byte Layer 1 Leaf 0 payload.
+    public static func capturePhoto(
+        input: PhotoInput,
+        signer: HardwareSigner,
+        tMin: TimeToken
+    ) throws -> Data {
+        try _capturePhotoCore(input: input, signer: signer, tMin: tMin)
+    }
+
+    /// Attaches a delayed RFC 3161 `T_max` receipt to a finalized fMP4 (`uuid`) or JPEG (`APP11`) file.
+    public static func attachTmaxReceipt(at url: URL, receipt: Data) throws {
+        try _attachTmaxReceiptCore(path: url.path, receipt: receipt)
+    }
+
+    /// Derives a 1,952-byte FIPS 204 ML-DSA-65 public key from a 32-byte seed.
+    public static func mldsa65Pubkey(fromSeed seed: Data) throws -> Data {
+        try _mldsa65PubkeyFromSeedCore(seed)
+    }
+
+    /// Signs `message` with a 32-byte FIPS 204 ML-DSA-65 seed (empty context `""`),
+    /// returning the 3,309-byte encoded signature.
+    public static func mldsa65Sign(seed: Data, message: Data) throws -> Data {
+        try _mldsa65SignWithSeedCore(seed, message: message)
+    }
+}
+
+private func _capturePhotoCore(
+    input: PhotoInput,
+    signer: HardwareSigner,
+    tMin: TimeToken
+) throws -> Data {
+    try capturePhoto(input: input, signer: signer, tMin: tMin)
+}
+
+private func _attachTmaxReceiptCore(path: String, receipt: Data) throws {
+    try attachTmaxReceipt(path: path, receipt: receipt)
+}
+
+private func _mldsa65PubkeyFromSeedCore(_ seed: Data) throws -> Data {
+    try mldsa65PubkeyFromSeed(seed: seed)
+}
+
+private func _mldsa65SignWithSeedCore(_ seed: Data, message: Data) throws -> Data {
+    try mldsa65SignWithSeed(seed: seed, message: message)
+}
+
+// MARK: - Media Classification & Report Ergonomics
+
+/// Three-state cryptographic authenticity classification for imported or captured media.
+public enum EsperMediaClassification: String, CaseIterable, Equatable, Sendable {
+    case authentic = "Authentic Esper"
+    case altered = "Altered Esper"
+    case incompatible = "Incompatible (Non-Esper)"
+
+    public var badgeColor: String {
+        switch self {
+        case .authentic: return "green"
+        case .altered: return "red"
+        case .incompatible: return "gray"
+        }
+    }
+
+    public var statusDescription: String {
+        switch self {
+        case .authentic:
+            return "Original, unedited capture with valid hardware signatures and verified Leaf 0 physical telemetry."
+        case .altered:
+            return "Esper manifest detected, but media content, signatures, or Leaf 0 commitments were tampered with."
+        case .incompatible:
+            return "Standard photo or video. No Esper authenticity manifest or Layer 1 telemetry was found."
+        }
+    }
+}
+
+extension VerificationReport {
+    public var isVerifiedExact: Bool {
+        authenticityStatus == "VERIFIED_EXACT"
+    }
+
+    public var isVerifiedIncomplete: Bool {
+        authenticityStatus == "VERIFIED_INCOMPLETE"
+    }
+
+    public var isVerifiedRedactedExact: Bool {
+        authenticityStatus == "VERIFIED_REDACTED_EXACT"
+    }
+
+    public var isTampered: Bool {
+        authenticityStatus == "TAMPERED_INVALID"
+    }
+
+    public var isUnverifiable: Bool {
+        authenticityStatus == "UNVERIFIABLE_NO_MANIFEST"
+    }
+
+    public var isVerified3D: Bool {
+        overallVerdict == "3D_VERIFIED"
+    }
+
+    public var isPlanarConsistent: Bool {
+        overallVerdict == "PLANAR_CONSISTENT"
+    }
+
+    public var isInconclusiveTelemetry: Bool {
+        overallVerdict == "INCONCLUSIVE"
+    }
+
+    public var isTelemetryAbsent: Bool {
+        overallVerdict == "TELEMETRY_ABSENT"
+    }
+
+    public var mediaClassification: EsperMediaClassification {
+        if isVerifiedExact || isVerifiedRedactedExact || isVerifiedIncomplete {
+            return .authentic
+        } else if isUnverifiable {
+            return .incompatible
+        } else {
+            return .altered
+        }
+    }
+}
+
+extension CaptureSession {
+    public static func create(
+        config: SessionConfig,
+        signer: HardwareSigner,
+        tMin: TimeToken,
+        journalURL: URL
+    ) throws -> CaptureSession {
+        try CaptureSession.start(
+            config: config,
+            signer: signer,
+            tMin: tMin,
+            journalPath: journalURL.path
+        )
+    }
+}
+
+extension SessionConfig {
+    public static func standard1080p(
+        fps: UInt32 = 30,
+        deviceModel: String = EsperDeviceModel.currentIdentifier(),
+        cryptoSuiteId: UInt16 = 0x0001
+    ) -> SessionConfig {
+        SessionConfig(
+            profileId: 0x01,
+            cryptoSuiteId: cryptoSuiteId,
+            frameWidth: 1920,
+            frameHeight: 1080,
+            fps: fps,
+            deviceModel: deviceModel
+        )
+    }
+
+    public static func anonymous1080p(
+        fps: UInt32 = 30,
+        deviceModel: String = EsperDeviceModel.currentIdentifier(),
+        cryptoSuiteId: UInt16 = 0x0001
+    ) -> SessionConfig {
+        SessionConfig(
+            profileId: 0x02,
+            cryptoSuiteId: cryptoSuiteId,
+            frameWidth: 1920,
+            frameHeight: 1080,
+            fps: fps,
+            deviceModel: deviceModel
+        )
+    }
+
+    public static func portrait1080p(
+        fps: UInt32 = 30,
+        deviceModel: String = EsperDeviceModel.currentIdentifier(),
+        cryptoSuiteId: UInt16 = 0x0001
+    ) -> SessionConfig {
+        SessionConfig(
+            profileId: 0x01,
+            cryptoSuiteId: cryptoSuiteId,
+            frameWidth: 1080,
+            frameHeight: 1920,
+            fps: fps,
+            deviceModel: deviceModel
+        )
+    }
+
+    public static func synthetic(
+        width: UInt32 = 64,
+        height: UInt32 = 64,
+        fps: UInt32 = 30,
+        deviceModel: String = EsperDeviceModel.currentIdentifier(),
+        cryptoSuiteId: UInt16 = 0x0001
+    ) -> SessionConfig {
+        SessionConfig(
+            profileId: 0x01,
+            cryptoSuiteId: cryptoSuiteId,
+            frameWidth: width,
+            frameHeight: height,
+            fps: fps,
+            deviceModel: deviceModel
+        )
+    }
+
+    /// Standard Profile 0x01 session configured for Esper's 64×64 downscaled planar tile-digest stream.
+    public static func standardAnalysis(
+        fps: UInt32 = 30,
+        analysisWidth: UInt32 = 64,
+        analysisHeight: UInt32 = 64,
+        deviceModel: String = EsperDeviceModel.currentIdentifier(),
+        cryptoSuiteId: UInt16 = 0x0001
+    ) -> SessionConfig {
+        SessionConfig(
+            profileId: 0x01,
+            cryptoSuiteId: cryptoSuiteId,
+            frameWidth: analysisWidth,
+            frameHeight: analysisHeight,
+            fps: fps,
+            deviceModel: deviceModel
+        )
+    }
+
+    /// Anonymous Profile 0x02 session configured for Esper's 64×64 downscaled planar tile-digest stream.
+    public static func anonymousAnalysis(
+        fps: UInt32 = 30,
+        analysisWidth: UInt32 = 64,
+        analysisHeight: UInt32 = 64,
+        deviceModel: String = EsperDeviceModel.currentIdentifier(),
+        cryptoSuiteId: UInt16 = 0x0001
+    ) -> SessionConfig {
+        SessionConfig(
+            profileId: 0x02,
+            cryptoSuiteId: cryptoSuiteId,
+            frameWidth: analysisWidth,
+            frameHeight: analysisHeight,
+            fps: fps,
+            deviceModel: deviceModel
+        )
+    }
+}
+
+private func esper_ffiFFI_buildTsaRequest(digest: Data) -> Data {
+    buildTsaRequest(digest: digest)
+}
+
+extension Leaf0EvalReport: @unchecked Sendable {}
+extension DecodedLeaf0Report: @unchecked Sendable {}
+extension VerificationReport: @unchecked Sendable {}
+extension SessionConfig: @unchecked Sendable {}
+extension PhotoInput: @unchecked Sendable {}
+extension PlanarFrame: @unchecked Sendable {}
+extension PcmBlock: @unchecked Sendable {}
+extension SegmentReport: @unchecked Sendable {}

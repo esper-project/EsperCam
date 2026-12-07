@@ -1,0 +1,187 @@
+; ==============================================================================
+; EsperCam (Esper v1) — Normative CDDL Schema
+; ==============================================================================
+; Companion to docs/adr/ADR-004-deterministic-cbor-minicbor-cddl.md and docs/format/cddl/scorecard.cddl.
+; Wire serialization: Deterministic CBOR (RFC 8949 §4.2.1) everywhere.
+; CDDL specification: RFC 8610 compliant.
+
+start = Esper_Package
+
+; Top-level container can be either a finalized manifest, a sidecar journal entry,
+; or an individual Layer 2 / Layer 3 structure.
+Esper_Package = Esper_Manifest / Sidecar_Journal_Entry / L2_Session_Anchor / L2_Segment_Chain_Record
+
+; ==============================================================================
+; 1. DOMAIN SEPARATION TAG CONSTANTS
+; ==============================================================================
+; All hashing operations are strictly domain-separated with standard prefixes:
+; TAG_SALT      = "ESPER-SALT"        (HMAC seed tree derivation: HMAC(k, "ESPER-SALT" || b))
+; TAG_CHAIN     = "ESPER-v1-CHAIN"   (Chain_0 = SHA256("ESPER-v1-CHAIN" || SHA256(Anchor_TBS)))
+; TAG_SEG       = "ESPER-v1-SEG"     (Ephemeral signature over "ESPER-v1-SEG" || Chain_i)
+; TAG_CKPT      = "ESPER-v1-CKPT"    (Hardware signature over "ESPER-v1-CKPT" || Chain_i || i || flags)
+; TAG_ANCHOR    = "ESPER-v1-ANCHOR"  (Hardware signature over "ESPER-v1-ANCHOR" || SHA256(Anchor_TBS))
+; TAG_DSK_BIND  = "ESPER-v1-DSK-BIND"(App Attest clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256 || [dsk_mldsa]))
+; TAG_BLINDCERT = "ESPER-v1-BLINDCERT"(RFC 9474 blinded message = "ESPER-v1-BLINDCERT" || pubkey_bundle)
+
+; ==============================================================================
+; 2. LAYER 2 WIRE STRUCTURES (ARRAYS IN FIELD ORDER)
+; ==============================================================================
+
+; Signature container: [ sig_format, signature_bytes ]
+; sig_format values:
+;   0x01 = ECDSA P-256 / SHA-256, raw r || s (64 bytes)
+;   0x02 = Ed25519 (64 bytes)
+;   0x03 = ML-DSA-65 / FIPS 204 (3,309 bytes)
+;   0x10..0x1F = Platform envelope (e.g. App Attest assertion, TPM2 quote)
+Signature = [
+  sig_format: uint,
+  signature_bytes: bstr
+]
+
+; L2_Session_Anchor (Encoded as deterministic CBOR array in exact field order)
+; Binding ephemeral Ed25519 key, Segment 0 root, hardware public keys,
+; T_min time token, and attestation certificates.
+L2_Session_Anchor = [
+  spec_version: 1,                        ; 0x01 (Esper v1)
+  profile_id: 1 / 2,                      ; 1 = Profile 1 (Standard), 2 = Profile 2 (Whistleblower Anonymous)
+  crypto_suite_id: 1 / 2,                 ; 1 = P-256 SE + software ML-DSA-65, 2 = P-256 SE + SE ML-DSA-65
+  capture_start_unix_ms: uint,            ; Hardware monotonic clock anchored to T_min
+  t_min_token_type: 1 / 2,                ; 1 = RFC 3161 TimeStampToken, 2 = Roughtime response
+  t_min_time_token: bstr,                 ; DER-encoded token or Roughtime packet
+  ephemeral_pubkey: bstr .size 32,        ; Ed25519 public key (32 bytes)
+  segment_0_root: bstr .size 32,          ; Opaque 32-byte root from Layer 1 Segment 0
+  hardware_pubkeys: bstr,                 ; P-256 SEC1 compressed (33 bytes) + ML-DSA-65 pubkey (1,952 bytes) = 1,985 bytes
+  signer_certificate_type: 1 / 2 / 3 / 16,; 1 = App Attest DSK, 2 = Android KeyAttest, 3 = TPM/ATECC, 16 = RFC 9474 Blind
+  signer_certificate: bstr,               ; Certificate chain or Blind Certificate container
+  anchor_hardware_sigs: [* Signature]     ; P-256 + ML-DSA-65 over "ESPER-v1-ANCHOR" || SHA256(Anchor_TBS)
+]
+
+; Anchor_TBS: Deterministic CBOR encoding of L2_Session_Anchor with anchor_hardware_sigs omitted.
+; This exact structure is hashed: SHA256(Anchor_TBS) before signing.
+Anchor_TBS = [
+  spec_version: 1,
+  profile_id: 1 / 2,
+  crypto_suite_id: 1 / 2,
+  capture_start_unix_ms: uint,
+  t_min_token_type: 1 / 2,
+  t_min_time_token: bstr,
+  ephemeral_pubkey: bstr .size 32,
+  segment_0_root: bstr .size 32,
+  hardware_pubkeys: bstr,
+  signer_certificate_type: 1 / 2 / 3 / 16,
+  signer_certificate: bstr
+]
+
+; L2_Segment_Chain_Record (One per segment i >= 1)
+; Flags bitmask:
+;   bit 0 (0x01): FLAG_CHECKPOINT (Hardware Enclave counter-signature present)
+;   bit 1 (0x02): FLAG_FINAL (Last segment of recording, triggers key zeroization)
+L2_Segment_Chain_Record = [
+  segment_index: uint,                    ; 1, 2, 3...
+  delta_time_ms: uint,                    ; Elapsed milliseconds since previous segment (uint16 range)
+  flags: uint,                            ; Checkpoint and Final flags bitmask
+  segment_root: bstr .size 32,            ; 32-byte Merkle root computed by Layer 1
+  ephemeral_sig: bstr .size 64,           ; Ed25519 signature over "ESPER-v1-SEG" || Chain_i
+  checkpoint_sigs: [* Signature]          ; Present iff flags & 0x01 != 0 or flags & 0x02 != 0
+]
+
+; ==============================================================================
+; 3. SIGNER CERTIFICATES & BLIND CERTIFICATES
+; ==============================================================================
+
+; In Profile 1 on iOS: Apple App Attest attestation object
+; In Profile 2 on iOS & Android: RFC 9474 Blind Certificate container
+RFC9474_Blind_Certificate = {
+  0 => bstr,                              ; ca_key_id: Identifier of the Blind CA RSA-3072 epoch key
+  1 => bstr,                              ; token_pubkey_bundle: P-256 [+ ML-DSA-65] public key bundle
+  2 => bstr                               ; rsa_blind_sig: Unblinded RSABSSA-SHA384-PSS-Randomized signature (384 bytes)
+}
+
+; ==============================================================================
+; 4. LAYER 1 DISCLOSURES & SALT TREE PUNCTURING
+; ==============================================================================
+
+; Seed Tree Punctured Node: [ node_depth, node_index, node_16b_value ]
+; Covering nodes in the 7-level GGM tree for {0..85} \ R
+Punctured_Node = [
+  node_depth: 0..7,
+  node_index: uint,
+  node_value: bstr .size 16
+]
+
+; Salt disclosure: either unredacted (16-byte root seed) or punctured (subset of internal nodes)
+Salt_Disclosure = {
+  ? 0 => bstr .size 16,                   ; seed: Unredacted segment seed
+  ? 1 => [* Punctured_Node]               ; punctured_nodes: Redacted segment covering node set
+}
+
+; Quantized Structural Tile Digest Table (D_k)
+; For Video: 64 entries of 24 bytes (16 Y + 4 Cb + 4 Cr) = 1,536 bytes total
+; For JPEG:  64 entries of 32 bytes (exact DCT coefficient SHA-256) = 2,048 bytes total
+Dk_Table = {
+  0 => 1 / 2,                             ; media_type: 1 = Video (24B per tile), 2 = JPEG (32B per tile)
+  1 => [* bstr]                           ; tiles: Array of 64 tile digest byte strings
+}
+
+; Per-Segment Layer 1 Disclosure
+Segment_L1_Disclosure = {
+  0 => uint,                              ; segment_index
+  1 => Salt_Disclosure,                  ; salt_disclosure
+  2 => bstr,                              ; scorecard: Deterministic CBOR bytes of Leaf0Payload (schema_ver = 1, <= 128 bytes; docs/format/cddl/scorecard.cddl)
+  ? 3 => bstr .size 32,                   ; branch_b: Branch B (Leaves 2..85 root) for unredacted segments
+  ? 4 => Dk_Table                         ; dk_table: Plaintext tile digests
+}
+
+; Redacted leaf record: identifies intentional omissions
+Redacted_Leaf_Entry = [
+  segment_index: uint,
+  leaf_index: 0..85,                      ; 0=Leaf0Payload, 1=Raw_Bytes, 2..65=Tiles, 66..85=Audio slices
+  leaf_hash: bstr .size 32                ; Pre-redaction LeafHash(j) committed in the Merkle tree
+]
+
+; Upper bound receipt (T_max): attached after capture
+; receipt_type: 1 = RFC 3161 TimeStampToken over Final_Chain_Hash, 2 = Sigstore Rekor bundle
+T_Max_Receipt = [
+  receipt_type: 1 / 2,
+  receipt_bytes: bstr
+]
+
+; ==============================================================================
+; 5. LAYER 3 JUMBF MANIFEST CONTAINER
+; ==============================================================================
+
+; The complete Esper Manifest embedded in JUMBF 'uuid' box (MP4) or APP11 (JPEG).
+Esper_Manifest = {
+  ; Header & Version
+  0 => 1,                                 ; spec_version: 0x01
+  1 => bstr .size 16,                     ; session_id: Random 128-bit UUID for the capture session
+
+  ; Layer 2 Proof Chain
+  2 => L2_Session_Anchor,                 ; session_anchor
+  3 => [* L2_Segment_Chain_Record],       ; chain_records
+
+  ; Layer 1 Disclosures
+  4 => [* Segment_L1_Disclosure],         ; segment_disclosures
+
+  ; Redaction Tracking
+  ? 5 => [* Redacted_Leaf_Entry],         ; redacted_leaves
+
+  ; Upper-Bound Time Receipt (T_max)
+  ? 6 => T_Max_Receipt,                   ; t_max_receipt
+
+  ; Optional Recorder Diagnostics / Hardware Telemetry summary
+  ? 7 => { * (uint / tstr) => any }       ; diagnostics
+}
+
+; ==============================================================================
+; 6. SIDECAR JOURNAL ENTRY FORMAT (CRASH RECOVERY)
+; ==============================================================================
+
+; During live capture, each completed segment appends a journal entry to disk
+Sidecar_Journal_Entry = {
+  0 => 1 / 2 / 3,                         ; entry_type: 1 = ANCHOR, 2 = SEGMENT, 3 = FINALIZER
+  ? 1 => L2_Session_Anchor,               ; session_anchor
+  ? 2 => L2_Segment_Chain_Record,         ; chain_record
+  ? 3 => Segment_L1_Disclosure,           ; disclosure
+  ? 4 => T_Max_Receipt                    ; t_max_receipt
+}

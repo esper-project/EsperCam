@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cddl-validation:
+    name: CDDL Conformance (RFC 8610)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install CDDL Tool
+        run: cargo install cddl
+      - name: Validate CDDL Schemas
+        run: |
+          cddl compile-cddl --cddl docs/format/cddl/esper-v1.cddl
+          cddl compile-cddl --cddl docs/format/cddl/scorecard.cddl
+
+  format:
+    name: Code Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy Linter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Workspace Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo Test
+        run: cargo test --workspace --all-targets
+
+  dependency-rules:
+    name: Dependency Direction Rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check Dependency Direction Rules
+        run: ./scripts/check-dependency-rules.py
+
+  cargo-deny:
+    name: Cargo Deny (Licenses & Bans)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: licenses bans sources
+
+  ios-xcframework-swift:
+    name: iOS XCFramework & Swift Tests
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
+      - name: Build XCFramework & Swift Bindings
+        run: ./scripts/build-xcframework.sh release
+      - name: Swift Package Tests (EsperKit)
+        run: swift test --package-path ios/EsperKit
+      - name: Build iOS App Skeleton (EsperCam)
+        run: |
+          xcodebuild -workspace ios/Esper.xcworkspace \
+            -scheme EsperCam \
+            -destination "generic/platform=iOS Simulator" \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            clean build

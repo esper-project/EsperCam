@@ -1,0 +1,282 @@
+//! GGM 7-level Seed Tree for Salt Derivation (see docs/format/cddl/esper-v1.cddl).
+
+use crate::error::CryptoError;
+use esper_types::{PuncturedNode, TAG_SALT};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+const TREE_DEPTH: u8 = 7;
+const TOTAL_LEAVES: usize = 128; // 2^7
+pub const USED_LEAVES: usize = 86; // Leaves 0..85
+
+/// Computes RFC 2104 HMAC-SHA256 for a 16-byte key and `TAG_SALT || suffix`, truncated to 16 bytes.
+fn hmac_sha256_salt_child(parent: &[u8; 16], suffix: u8) -> [u8; 16] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..16 {
+        ipad[i] ^= parent[i];
+        opad[i] ^= parent[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(TAG_SALT.as_bytes());
+    inner.update([suffix]);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let full = outer.finalize();
+
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// Expands a parent node into its left and right children using HMAC-SHA256:
+/// - left child: `HMAC-SHA256(key = parent, "ESPER-SALT" || 0x00)[0..16]`
+/// - right child: `HMAC-SHA256(key = parent, "ESPER-SALT" || 0x01)[0..16]`
+pub fn expand_children(parent: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
+    let left = hmac_sha256_salt_child(parent, 0x00);
+    let right = hmac_sha256_salt_child(parent, 0x01);
+    (left, right)
+}
+
+/// Derives all 86 salts from a 16-byte root seed by fully expanding the 7-level GGM tree.
+pub fn derive_all_salts(root_seed: &[u8; 16]) -> [[u8; 16]; USED_LEAVES] {
+    let mut current_level = vec![*root_seed];
+
+    for _ in 0..TREE_DEPTH {
+        let mut next_level = Vec::with_capacity(current_level.len() * 2);
+        for node in current_level {
+            let (left, right) = expand_children(&node);
+            next_level.push(left);
+            next_level.push(right);
+        }
+        current_level = next_level;
+    }
+
+    assert_eq!(current_level.len(), TOTAL_LEAVES);
+    let mut salts = [[0u8; 16]; USED_LEAVES];
+    salts.copy_from_slice(&current_level[..USED_LEAVES]);
+    salts
+}
+
+/// Helper function to evaluate the value of any node at `(depth, index)` given the root seed.
+pub fn derive_node_value(
+    root_seed: &[u8; 16],
+    depth: u8,
+    index: u32,
+) -> Result<[u8; 16], CryptoError> {
+    if depth > TREE_DEPTH {
+        return Err(CryptoError::SeedTreeError(format!(
+            "Depth {depth} exceeds max tree depth {TREE_DEPTH}"
+        )));
+    }
+    let max_idx = 1u32 << depth;
+    if index >= max_idx {
+        return Err(CryptoError::SeedTreeError(format!(
+            "Index {index} out of range for depth {depth} (max {max_idx})"
+        )));
+    }
+
+    let mut current = *root_seed;
+    for d in (0..depth).rev() {
+        let bit = (index >> d) & 1;
+        let (left, right) = expand_children(&current);
+        current = if bit == 0 { left } else { right };
+    }
+    Ok(current)
+}
+
+/// Computes the minimal covering node set in the 7-level GGM tree for `{0..85} \ R`,
+/// where `redacted` specifies the redacted leaf indices $R$.
+pub fn compute_covering_nodes(root_seed: &[u8; 16], redacted: &[u8]) -> Vec<PuncturedNode> {
+    let redacted_set: HashSet<u8> = redacted.iter().copied().collect();
+    let mut covering = Vec::new();
+    find_covering_recursive(root_seed, 0, 0, &redacted_set, &mut covering);
+    covering
+}
+
+fn find_covering_recursive(
+    current_val: &[u8; 16],
+    depth: u8,
+    index: u32,
+    redacted_set: &HashSet<u8>,
+    covering: &mut Vec<PuncturedNode>,
+) {
+    let leaves_under = 1u32 << (TREE_DEPTH - depth);
+    let start_leaf = index * leaves_under;
+    let end_leaf = start_leaf + leaves_under - 1;
+
+    // Check if any leaf in this subtree is in the redacted set
+    let has_redacted = (start_leaf..=end_leaf).any(|l| l < 86 && redacted_set.contains(&(l as u8)));
+
+    if has_redacted {
+        if depth < TREE_DEPTH {
+            // Split into left and right child
+            let (left_val, right_val) = expand_children(current_val);
+            find_covering_recursive(&left_val, depth + 1, index * 2, redacted_set, covering);
+            find_covering_recursive(&right_val, depth + 1, index * 2 + 1, redacted_set, covering);
+        }
+        // If depth == TREE_DEPTH and has_redacted, this leaf is redacted; omit it.
+    } else {
+        // No redacted leaves in this subtree.
+        // Only include if at least one leaf in this subtree is in the valid set (0..85).
+        if start_leaf < 86 {
+            covering.push(PuncturedNode::new(depth, index, *current_val));
+        }
+    }
+}
+
+/// Re-derives all disclosed salts from a set of punctured covering nodes.
+///
+/// Returns a map of `leaf_index -> salt_16b` for all derivable leaves in 0..85.
+pub fn derive_disclosed_salts(
+    covering_nodes: &[PuncturedNode],
+) -> Result<HashMap<u8, [u8; 16]>, CryptoError> {
+    let mut disclosed = HashMap::new();
+
+    for node in covering_nodes {
+        if node.depth > TREE_DEPTH {
+            return Err(CryptoError::SeedTreeError(format!(
+                "Node depth {} exceeds max depth {TREE_DEPTH}",
+                node.depth
+            )));
+        }
+        let max_idx = 1u32 << node.depth;
+        if node.index >= max_idx {
+            return Err(CryptoError::SeedTreeError(format!(
+                "Node index {} out of range for depth {}",
+                node.index, node.depth
+            )));
+        }
+
+        // Expand this node down to depth 7
+        let mut current_level = vec![(node.depth, node.index, node.value)];
+        while let Some(&(d, _, _)) = current_level.first() {
+            if d == TREE_DEPTH {
+                break;
+            }
+            let mut next_level = Vec::with_capacity(current_level.len() * 2);
+            for (curr_depth, curr_idx, curr_val) in current_level {
+                let (left, right) = expand_children(&curr_val);
+                next_level.push((curr_depth + 1, curr_idx * 2, left));
+                next_level.push((curr_depth + 1, curr_idx * 2 + 1, right));
+            }
+            current_level = next_level;
+        }
+
+        for (_, leaf_idx, leaf_val) in current_level {
+            if leaf_idx < 86 {
+                let idx_u8 = leaf_idx as u8;
+                if let Some(existing) = disclosed.insert(idx_u8, leaf_val) {
+                    if existing != leaf_val {
+                        return Err(CryptoError::SeedTreeError(format!(
+                            "Conflicting derivation for leaf {idx_u8}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(disclosed)
+}
+
+/// Verifies that:
+/// 1. No leaf in `redacted` is in the derived salts.
+/// 2. Every leaf in `{0..85} \ redacted` IS derived and matches `expected_salts`.
+pub fn verify_covering_set(
+    covering_nodes: &[PuncturedNode],
+    redacted: &[u8],
+    expected_salts: &[[u8; 16]; USED_LEAVES],
+) -> Result<(), CryptoError> {
+    let derived = derive_disclosed_salts(covering_nodes)?;
+    let redacted_set: HashSet<u8> = redacted.iter().copied().collect();
+
+    // 1. Assert no redacted leaf was derived
+    for &r in &redacted_set {
+        if derived.contains_key(&r) {
+            return Err(CryptoError::SeedTreeError(format!(
+                "Redacted leaf {r} was derived from covering node set!"
+            )));
+        }
+    }
+
+    // 2. Assert every non-redacted leaf in 0..85 was derived and matches expected salt
+    for i in 0..86u8 {
+        if !redacted_set.contains(&i) {
+            let derived_salt = derived.get(&i).ok_or_else(|| {
+                CryptoError::SeedTreeError(format!(
+                    "Non-redacted leaf {i} missing from derived salts"
+                ))
+            })?;
+            if derived_salt != &expected_salts[i as usize] {
+                return Err(CryptoError::SeedTreeError(format!(
+                    "Derived salt for leaf {i} does not match expected salt"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_derive_all_salts_deterministic() {
+        let seed = [0x42u8; 16];
+        let salts1 = derive_all_salts(&seed);
+        let salts2 = derive_all_salts(&seed);
+        assert_eq!(salts1, salts2);
+        assert_ne!(salts1[0], salts1[1]);
+    }
+
+    #[test]
+    fn test_covering_set_single_redaction() {
+        let seed = [0x12u8; 16];
+        let all_salts = derive_all_salts(&seed);
+
+        let redacted = vec![0u8];
+        let cover = compute_covering_nodes(&seed, &redacted);
+        assert!(cover.len() <= 7);
+
+        // Verify that leaf 0 is not in derived salts, but 1..85 are
+        verify_covering_set(&cover, &redacted, &all_salts).unwrap();
+    }
+
+    #[test]
+    fn test_covering_set_multiple_redactions() {
+        let seed = [0x99u8; 16];
+        let all_salts = derive_all_salts(&seed);
+
+        let redacted = vec![1, 13, 67, 85];
+        let cover = compute_covering_nodes(&seed, &redacted);
+
+        verify_covering_set(&cover, &redacted, &all_salts).unwrap();
+    }
+
+    #[test]
+    fn test_expand_children_matches_hmac_crate() {
+        use hmac::{Hmac, Mac};
+        type HmacSha256 = Hmac<Sha256>;
+
+        let parent = [0xA5u8; 16];
+        let (left, right) = expand_children(&parent);
+
+        let mut l_mac = HmacSha256::new_from_slice(&parent).unwrap();
+        l_mac.update(TAG_SALT.as_bytes());
+        l_mac.update(&[0x00]);
+        assert_eq!(&left[..], &l_mac.finalize().into_bytes()[..16]);
+
+        let mut r_mac = HmacSha256::new_from_slice(&parent).unwrap();
+        r_mac.update(TAG_SALT.as_bytes());
+        r_mac.update(&[0x01]);
+        assert_eq!(&right[..], &r_mac.finalize().into_bytes()[..16]);
+    }
+}
