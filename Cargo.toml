@@ -29,7 +29,7 @@ repository = "https://github.com/StanWski/EsperCam"
 
 [workspace.dependencies]
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 ml-dsa = "0.1"
