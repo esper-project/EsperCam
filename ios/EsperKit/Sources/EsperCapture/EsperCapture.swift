@@ -244,6 +244,32 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
         return _captureError
     }
 
+    /// Presentation-time span (seconds) of video frames actually appended to `AVAssetWriter`.
+    /// Guarded by `stateLock`.
+    private var _appendedVideoDurationSeconds: Double = 0
+    public var appendedVideoDurationSeconds: Double {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _appendedVideoDurationSeconds
+    }
+
+    /// Waits until the appended video spans at least `seconds` of presentation time, or until `timeout` expires.
+    ///
+    /// The synthetic feed uses a wall-clock `DispatchSourceTimer`. On slow hosts (CI VMs) the timer
+    /// coalesces missed ticks while the writer queue is busy, so a fixed wall-clock sleep does not
+    /// guarantee a fixed media duration. Callers that need a minimum media duration must wait on this
+    /// condition instead of a fixed sleep. Returns `true` if the condition is met.
+    public func waitForAppendedVideoDuration(seconds: Double, timeout: TimeInterval = 60) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if appendedVideoDurationSeconds >= seconds || captureError != nil {
+                return appendedVideoDurationSeconds >= seconds
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return appendedVideoDurationSeconds >= seconds
+    }
+
     // Synthetic feeder state (used on Simulator or when camera hardware is unavailable)
     private var syntheticTimer: DispatchSourceTimer?
     private var syntheticFrameIndex: Int = 0
@@ -547,6 +573,12 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
             adaptor.append(pixelBuffer, withPresentationTime: pts)
             lastVideoPTS = pts
             appendedVideoFrameCount += 1
+            let spanSeconds = CMTimeSubtract(pts, firstVideoPTS).seconds
+            if spanSeconds.isFinite {
+                stateLock.lock()
+                _appendedVideoDurationSeconds = max(_appendedVideoDurationSeconds, spanSeconds)
+                stateLock.unlock()
+            }
 
             // Sample downscaled 64x64 planar frame at ~15Hz (every 2nd frame) for Layer 1 D_k tile digests (`pushSegmentFrame`),
             // using the hardware presentation timestamp `pts` converted to host-clock nanoseconds.

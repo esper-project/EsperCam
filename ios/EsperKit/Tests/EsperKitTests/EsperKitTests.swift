@@ -151,7 +151,8 @@ final class EsperKitTests: XCTestCase {
         )
 
         writer.startSyntheticFeed(width: 640, height: 360)
-        try await Task.sleep(nanoseconds: 2_300_000_000)
+        let reachedDuration = await writer.waitForAppendedVideoDuration(seconds: 2.3, timeout: 90)
+        XCTAssertTrue(reachedDuration, "Synthetic feed must append >= 2.3 s of video (got \(writer.appendedVideoDurationSeconds) s)")
 
         let totalSegments = await writer.finish()
         XCTAssertGreaterThanOrEqual(totalSegments, 2)
