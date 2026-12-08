@@ -225,6 +225,16 @@ pub fn verify_manifest_and_media_with_decoder(
             );
         }
 
+        if record.segment_index.is_multiple_of(5) && (record.flags & FLAG_CHECKPOINT == 0) {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!(
+                    "Segment {} missing mandatory 5-segment FLAG_CHECKPOINT hardware counter-signature",
+                    record.segment_index
+                ),
+            );
+        }
+
         if (record.flags & FLAG_CHECKPOINT != 0) || (record.flags & FLAG_FINAL != 0) {
             checkpoints_verified += 1;
         }
@@ -997,6 +1007,16 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
                 AuthenticityStatus::TamperedInvalid,
                 format!(
                     "FLAG_FINAL set prematurely on non-final segment {}",
+                    record.segment_index
+                ),
+            );
+        }
+
+        if record.segment_index.is_multiple_of(5) && (record.flags & FLAG_CHECKPOINT == 0) {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!(
+                    "Segment {} missing mandatory 5-segment FLAG_CHECKPOINT hardware counter-signature",
                     record.segment_index
                 ),
             );

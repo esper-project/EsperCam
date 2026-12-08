@@ -1658,7 +1658,7 @@ fn validate_rfc3161_receipt_der(receipt: &[u8]) -> Result<(), EsperError> {
             reason: "RFC 3161 receipt must be a single complete DER SEQUENCE".to_string(),
         });
     }
-    let (status_info_tag, status_info_body, _) = parse_der_tlv(outer_body)?;
+    let (status_info_tag, status_info_body, token_slice) = parse_der_tlv(outer_body)?;
     if status_info_tag != 0x30 {
         return Err(EsperError::CaptureError {
             reason: "RFC 3161 receipt missing PKIStatusInfo SEQUENCE".to_string(),
@@ -1668,6 +1668,18 @@ fn validate_rfc3161_receipt_der(receipt: &[u8]) -> Result<(), EsperError> {
     if pki_status_tag != 0x02 || pki_status_val.len() != 1 || pki_status_val[0] > 1 {
         return Err(EsperError::CaptureError {
             reason: "RFC 3161 receipt PKIStatus must be granted (0 or 1)".to_string(),
+        });
+    }
+    if token_slice.is_empty() {
+        return Err(EsperError::CaptureError {
+            reason: "RFC 3161 receipt missing timeStampToken SEQUENCE".to_string(),
+        });
+    }
+    let (token_tag, _token_body, token_rest) = parse_der_tlv(token_slice)?;
+    if token_tag != 0x30 || !token_rest.is_empty() {
+        return Err(EsperError::CaptureError {
+            reason: "RFC 3161 receipt timeStampToken must be a single complete DER SEQUENCE"
+                .to_string(),
         });
     }
     Ok(())
@@ -2224,22 +2236,27 @@ mod tests {
 
         let _ = recover_session(journal_path.clone(), media_path.clone()).unwrap();
 
-        let receipt = vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00];
+        let receipt = vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00];
         let attach_res = attach_tmax_receipt(media_path.clone(), receipt);
         assert!(attach_res.is_ok());
 
-        // Empty and malformed receipts must be rejected without modifying the file
+        // Empty and malformed receipts (including tokenless TimeStampResp) must fail closed
         let snapshot = std::fs::read(&media_path).unwrap();
         assert!(attach_tmax_receipt(media_path.clone(), vec![]).is_err());
         assert!(attach_tmax_receipt(media_path.clone(), vec![0x30, 0x06, 0x01, 0x02]).is_err());
         assert!(attach_tmax_receipt(
             media_path.clone(),
-            vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00, 0xFF]
+            vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00] // missing timeStampToken
         )
         .is_err());
         assert!(attach_tmax_receipt(
             media_path.clone(),
-            vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x02] // PKIStatus rejection
+            vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00, 0xFF] // trailing bytes
+        )
+        .is_err());
+        assert!(attach_tmax_receipt(
+            media_path.clone(),
+            vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x02, 0x30, 0x00] // PKIStatus rejection
         )
         .is_err());
         assert_eq!(std::fs::read(&media_path).unwrap(), snapshot);
@@ -2324,7 +2341,7 @@ mod tests {
 
         let tmp_jpg = std::env::temp_dir().join(format!("esper_tmax_{}.jpg", std::process::id()));
         std::fs::write(&tmp_jpg, &signed).unwrap();
-        let receipt = vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00];
+        let receipt = vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00];
         attach_tmax_receipt(tmp_jpg.to_string_lossy().to_string(), receipt.clone())
             .expect("attach_tmax_receipt on JPEG");
 

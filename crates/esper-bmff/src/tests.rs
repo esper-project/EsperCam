@@ -17,6 +17,14 @@ fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
+fn make_fullbox(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + body.len());
+    payload.push(version);
+    payload.extend_from_slice(&flags.to_be_bytes()[1..4]);
+    payload.extend_from_slice(body);
+    make_box(fourcc, &payload)
+}
+
 fn make_large_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let size = (payload.len() + 16) as u64;
     let mut out = Vec::with_capacity(size as usize);
@@ -371,20 +379,12 @@ fn test_trun_base_data_offset_overflow_and_bounds_rejected() {
     let moof_box = make_box(b"moof", &traf_box);
     let parsed_moof = parse_sequential(&moof_box).unwrap();
     let res = parse_moof_children(&parsed_moof[0], moof_box.len(), &moof_box);
-    assert!(res.is_ok());
+    assert!(matches!(res, Err(BmffError::MalformedFragment(_))));
 }
 
 #[test]
 fn test_extract_fragment_audio_units_rejects_duration_overflow() {
     use crate::fragment::extract_fragment_audio_units;
-
-    fn make_fullbox(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(4 + body.len());
-        payload.push(version);
-        payload.extend_from_slice(&flags.to_be_bytes()[1..4]);
-        payload.extend_from_slice(body);
-        make_box(fourcc, &payload)
-    }
 
     // Build minimal init with audio track_id = 2
     let tkhd = make_fullbox(
@@ -457,6 +457,63 @@ fn test_parse_hierarchical_and_merge_reencoded_fail_closed_on_malformed() {
     let no_moof = make_box(b"mdat", b"mdat_only");
     assert!(matches!(
         crate::merge_reencoded_video_preserve_audio(&init, orig_frag, &no_moof),
+        Err(BmffError::MalformedFragment(_))
+    ));
+}
+
+#[test]
+fn test_malformed_tfhd_and_out_of_bounds_trun_fail_closed() {
+    use crate::fragment::extract_fragment_audio_units;
+
+    let tkhd = make_fullbox(
+        b"tkhd",
+        0,
+        0,
+        &[
+            0, 0, 0, 0, 0, 0, 0, 0, // creation/mod
+            0, 0, 0, 2, // track_id = 2
+        ],
+    );
+    let hdlr = make_fullbox(b"hdlr", 0, 0, b"\x00\x00\x00\x00soun");
+    let mdhd = make_fullbox(
+        b"mdhd",
+        0,
+        0,
+        &[
+            0, 0, 0, 0, 0, 0, 0, 0, // creation/mod
+            0, 0, 0xbb, 0x80, // timescale = 48000
+        ],
+    );
+    let mdia = make_box(b"mdia", &[mdhd, hdlr].concat());
+    let trak = make_box(b"trak", &[tkhd, mdia].concat());
+    let moov = make_box(b"moov", &trak);
+    let init = [make_box(b"ftyp", b"isommp42"), moov].concat();
+
+    // 1. Out-of-bounds trun sample extent (sample_size = 512 while mdat payload is 16 bytes)
+    let mut trun_body = Vec::new();
+    trun_body.extend_from_slice(&1u32.to_be_bytes()); // sample_count = 1
+    trun_body.extend_from_slice(&0i32.to_be_bytes()); // data_offset = 0 (relative to moof if flags & 0x020000)
+    trun_body.extend_from_slice(&512u32.to_be_bytes()); // sample_size = 512
+    let trun = make_fullbox(b"trun", 0, 0x000201, &trun_body);
+    let tfhd = make_fullbox(b"tfhd", 0, 0x020000, &2u32.to_be_bytes());
+    let traf = make_box(b"traf", &[tfhd, trun].concat());
+    let mfhd = make_fullbox(b"mfhd", 0, 0, &1u32.to_be_bytes());
+    let moof = make_box(b"moof", &[mfhd, traf].concat());
+    let mdat = make_box(b"mdat", &[0u8; 16]);
+    let bad_trun_frag = [moof, mdat].concat();
+    assert!(matches!(
+        extract_fragment_audio_units(&init, &bad_trun_frag),
+        Err(BmffError::MalformedFragment(_))
+    ));
+
+    // 2. Truncated tfhd (< 4 bytes body) must also fail closed
+    let bad_tfhd = make_fullbox(b"tfhd", 0, 0, &[0x00, 0x02]);
+    let bad_traf = make_box(b"traf", &[bad_tfhd].concat());
+    let bad_mfhd = make_fullbox(b"mfhd", 0, 0, &1u32.to_be_bytes());
+    let bad_moof = make_box(b"moof", &[bad_mfhd, bad_traf].concat());
+    let bad_tfhd_frag = [bad_moof, make_box(b"mdat", &[0u8; 16])].concat();
+    assert!(matches!(
+        extract_fragment_audio_units(&init, &bad_tfhd_frag),
         Err(BmffError::MalformedFragment(_))
     ));
 }

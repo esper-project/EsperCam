@@ -74,7 +74,7 @@ Anchor_TBS = [
 
 ; L2_Segment_Chain_Record (One per segment i >= 1)
 ; Flags bitmask:
-;   bit 0 (0x01): FLAG_CHECKPOINT (Hardware Enclave counter-signature present)
+;   bit 0 (0x01): FLAG_CHECKPOINT (Mandatory on every 5th segment i % 5 == 0 and on FLAG_FINAL segments)
 ;   bit 1 (0x02): FLAG_FINAL (Last segment of recording, triggers key zeroization)
 L2_Segment_Chain_Record = [
   segment_index: uint,                    ; 1, 2, 3...

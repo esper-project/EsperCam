@@ -516,7 +516,7 @@ impl TrunParsed {
             {
                 fragment_bytes[sample_offset..sample_offset + resolved_sz].to_vec()
             } else {
-                Vec::new()
+                return None;
             };
 
             samples.push(TrunSample {
@@ -705,24 +705,23 @@ pub fn parse_moof_children(
             let mut parsed_traf_children = Vec::with_capacity(traf_children.len());
             for tc in &traf_children {
                 if tc.fourcc() == FourCc::TFHD {
-                    if let Some(tfhd) = TfhdParsed::parse(tc.data) {
-                        parsed_traf_children.push(TrafChild::Tfhd(tfhd));
-                    } else {
-                        parsed_traf_children.push(TrafChild::Other(tc.raw.to_vec()));
-                    }
+                    let tfhd = TfhdParsed::parse(tc.data).ok_or_else(|| {
+                        BmffError::MalformedFragment("Malformed 'tfhd' box in 'traf'".into())
+                    })?;
+                    parsed_traf_children.push(TrafChild::Tfhd(tfhd));
                 } else if tc.fourcc() == FourCc::TRUN {
-                    if let Some(trun) = TrunParsed::parse(
+                    let trun = TrunParsed::parse(
                         tc.data,
                         tfhd_opt.as_ref(),
                         moof_offset,
                         fallback_sample_offset,
                         fragment_bytes,
-                    ) {
-                        fallback_sample_offset = trun.end_offset();
-                        parsed_traf_children.push(TrafChild::Trun(trun));
-                    } else {
-                        parsed_traf_children.push(TrafChild::Other(tc.raw.to_vec()));
-                    }
+                    )
+                    .ok_or_else(|| {
+                        BmffError::MalformedFragment("Malformed 'trun' box in 'traf'".into())
+                    })?;
+                    fallback_sample_offset = trun.end_offset();
+                    parsed_traf_children.push(TrafChild::Trun(trun));
                 } else {
                     parsed_traf_children.push(TrafChild::Other(tc.raw.to_vec()));
                 }

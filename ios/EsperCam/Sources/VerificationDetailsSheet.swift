@@ -63,13 +63,13 @@ public struct VerificationDetailsSheet: View {
                     DetailRow(label: "Crypto Suite", value: report.cryptoSuite, systemImage: "key.fill")
                     DetailRow(label: "PQ Protection", value: report.pqProtection, systemImage: "lock.shield")
                     DetailRow(label: "Container File", value: mediaURL.lastPathComponent, systemImage: "doc")
+                    DetailRow(label: "Manifest Device Model (Unsigned)", value: summary.deviceModel, systemImage: "iphone")
                 }
 
                 // Track 2: Hardware Identity & Time Bounds
                 Section("Hardware-Attested Identity & Time") {
                     DetailRow(label: "Hardware Trust Root", value: report.hardwareTrustRoot, systemImage: "cpu")
                     DetailRow(label: "Identity Mode", value: report.identityMode, systemImage: "person.badge.shield.checkmark")
-                    DetailRow(label: "Manifest Device Model", value: summary.deviceModel, systemImage: "iphone")
                     DetailRow(label: "T_min (\(summary.tMinSourceLabel))", value: formatTimestamp(report.tMin), systemImage: "clock.arrow.circlepath")
                     DetailRow(
                         label: "T_max (RFC 3161 Seal)",

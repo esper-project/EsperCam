@@ -79,28 +79,37 @@ public final class EsperRecoverySentinel {
 
             // Case 1: Profile 2 Interrupted Session (capture.enc exists)
             if FileManager.default.fileExists(atPath: encCapture.path) {
-                if autoFinalize, let key = EsperEphemeralKeyStore.loadKey(sessionId: sessionId) {
-                    // Decrypt capture.enc to capture.mp4
+                defer {
+                    try? FileManager.default.removeItem(at: rawCapture)
+                    try? FileManager.default.removeItem(at: encCapture)
+                    EsperEphemeralKeyStore.destroyKey(sessionId: sessionId)
+                }
+                burnedKeys += 1
+
+                if autoFinalize,
+                   let key = EsperEphemeralKeyStore.loadKey(sessionId: sessionId),
+                   FileManager.default.fileExists(atPath: journalFile.path) {
                     do {
                         try EsperStorageManager.decryptStream(from: encCapture, key: key, to: rawCapture)
-                        if FileManager.default.fileExists(atPath: journalFile.path) {
-                            let _ = try? storageManager.recoverSession(journalURL: journalFile, mediaURL: rawCapture)
-                            try? FileManager.default.copyItem(at: rawCapture, to: finalizedFile)
-                            recovered.append(sessionId)
+                        let res = try storageManager.recoverSession(journalURL: journalFile, mediaURL: rawCapture)
+                        guard res.recoveredSegments > 0 else {
+                            throw NSError(domain: "EsperRecoverySentinel", code: 1, userInfo: [
+                                NSLocalizedDescriptionKey: "No complete segments recovered from journal"
+                            ])
                         }
+                        if FileManager.default.fileExists(atPath: finalizedFile.path) {
+                            try FileManager.default.removeItem(at: finalizedFile)
+                        }
+                        try FileManager.default.copyItem(at: rawCapture, to: finalizedFile)
+                        recovered.append(sessionId)
                     } catch {
+                        try? FileManager.default.removeItem(at: finalizedFile)
                         shredded.append(sessionId)
                     }
                 } else {
                     shredded.append(sessionId)
                 }
 
-                // Burn the ephemeral key immediately
-                EsperEphemeralKeyStore.destroyKey(sessionId: sessionId)
-                burnedKeys += 1
-
-                // Remove the ciphertext from disk
-                try? FileManager.default.removeItem(at: encCapture)
                 if !autoFinalize {
                     try? FileManager.default.removeItem(at: sessionDir)
                 }
@@ -108,9 +117,22 @@ public final class EsperRecoverySentinel {
             // Case 2: Profile 1 Interrupted Session (raw capture.mp4 exists without finalized.mp4)
             else if FileManager.default.fileExists(atPath: rawCapture.path) && FileManager.default.fileExists(atPath: journalFile.path) {
                 if autoFinalize {
-                    let _ = try? storageManager.recoverSession(journalURL: journalFile, mediaURL: rawCapture)
-                    try? FileManager.default.copyItem(at: rawCapture, to: finalizedFile)
-                    recovered.append(sessionId)
+                    do {
+                        let res = try storageManager.recoverSession(journalURL: journalFile, mediaURL: rawCapture)
+                        guard res.recoveredSegments > 0 else {
+                            throw NSError(domain: "EsperRecoverySentinel", code: 2, userInfo: [
+                                NSLocalizedDescriptionKey: "No complete segments recovered from journal"
+                            ])
+                        }
+                        if FileManager.default.fileExists(atPath: finalizedFile.path) {
+                            try FileManager.default.removeItem(at: finalizedFile)
+                        }
+                        try FileManager.default.copyItem(at: rawCapture, to: finalizedFile)
+                        recovered.append(sessionId)
+                    } catch {
+                        try? FileManager.default.removeItem(at: finalizedFile)
+                        shredded.append(sessionId)
+                    }
                 }
             }
         }

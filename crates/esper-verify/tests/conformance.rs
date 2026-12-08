@@ -219,3 +219,64 @@ fn test_scorecard_v1_conformance_vectors_and_negative_rejection() {
         assert!(report.telemetry_evaluation.is_none());
     }
 }
+
+#[test]
+fn test_segment_5_missing_mandatory_checkpoint_flag_fails_closed() {
+    use esper_crypto::EphemeralSigner;
+    use esper_types::{CanonicalCbor, TAG_CHAIN};
+    use sha2::{Digest, Sha256};
+
+    let Some(mp4_path) = resolve_test_vector_path("test-vectors/v1/golden_session.mp4") else {
+        return;
+    };
+    let mp4_data = fs::read(mp4_path).unwrap();
+    let jumbf_data = esper_bmff::extract_esper_uuid(&mp4_data).unwrap().unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    // Compute Chain_0 -> Chain_5 using the golden session's deterministic ephemeral key.
+    let tbs_cbor = manifest.session_anchor.to_tbs().to_cbor().unwrap();
+    let tbs_hash = Sha256::digest(&tbs_cbor);
+    let mut chain_hasher = Sha256::new();
+    chain_hasher.update(TAG_CHAIN.as_bytes());
+    chain_hasher.update(tbs_hash);
+    let mut chain: [u8; 32] = chain_hasher.finalize().into();
+
+    for rec in &manifest.chain_records[..4] {
+        let mut h = Sha256::new();
+        h.update(chain);
+        h.update(rec.segment_root);
+        h.update((rec.delta_time_ms as u16).to_be_bytes());
+        chain = h.finalize().into();
+    }
+
+    let rec5 = manifest.chain_records.last_mut().unwrap();
+    assert_eq!(rec5.segment_index, 5);
+    let mut h5 = Sha256::new();
+    h5.update(chain);
+    h5.update(rec5.segment_root);
+    h5.update((rec5.delta_time_ms as u16).to_be_bytes());
+    let chain_5: [u8; 32] = h5.finalize().into();
+
+    // Forge segment 5 with flags = 0 and ephemeral signature only (stripping hardware checkpoint).
+    let eph_seed: [u8; 32] = Sha256::digest(b"ESPER-TEST-VECTOR-EPHEMERAL-SEED").into();
+    let eph = EphemeralSigner::from_bytes(eph_seed);
+    rec5.flags = 0;
+    rec5.checkpoint_sigs.clear();
+    rec5.ephemeral_sig = eph.sign_segment(&chain_5);
+
+    let report = esper_verify::verify_manifest_and_media(&manifest, &mp4_data, true);
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(
+        report
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing mandatory 5-segment FLAG_CHECKPOINT"),
+        "Expected missing 5-segment FLAG_CHECKPOINT error, got {:?}",
+        report.failure_reason
+    );
+}

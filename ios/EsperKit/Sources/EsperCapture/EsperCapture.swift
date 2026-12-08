@@ -548,9 +548,8 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
             lastVideoPTS = pts
             appendedVideoFrameCount += 1
 
-            // Sample downscaled 64x64 planar frame at ~15Hz (every 2nd frame) for Layer 1 D_k tile digests only
-            // (Output A optical flow + gyro correlation is fed separately via CaptureSession.pushAnalysisFrameV3).
-            // Use the hardware presentation timestamp `pts` converted to CMClockGetHostTimeClock() nanoseconds (LOG-012).
+            // Sample downscaled 64x64 planar frame at ~15Hz (every 2nd frame) for Layer 1 D_k tile digests (`pushSegmentFrame`),
+            // using the hardware presentation timestamp `pts` converted to host-clock nanoseconds.
             if appendedVideoFrameCount == 1 || appendedVideoFrameCount % 2 == 0 {
                 let activeClock: CMClock? = {
                     stateLock.lock()

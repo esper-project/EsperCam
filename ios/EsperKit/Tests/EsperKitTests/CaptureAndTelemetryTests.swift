@@ -275,7 +275,7 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(persisted.first?.masterURL, masterURL)
         XCTAssertEqual(persisted.first?.manifestDigest, digest)
 
-        let fakeReceipt = Data([0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00])
+        let fakeReceipt = Data([0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00])
         let upgraded = await storage2.processPendingTMaxQueue(
             securityManager: security,
             receiptProvider: { _ in fakeReceipt }

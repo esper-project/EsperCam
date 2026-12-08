@@ -59,12 +59,14 @@ impl TrustStore {
             }
         };
 
-        // Check for mock test certificates
-        // Format for mock certificates: Starts with "ESPER-MOCK" or cert_type == 0 / 255
+        // Mock test certificates: cert_type 0 / 255, or known Esper cert_types (1, 2, 3, 16)
+        // carrying an explicit "ESPER-MOCK"/"MOCK" test prefix (strictly rejected unless
+        // allow_test_roots is true, and never accepted for arbitrary unknown cert_types).
+        let is_known_cert_type = matches!(cert_type, 0 | 1 | 2 | 3 | 16 | 255);
         let is_mock = cert_type == 0
             || cert_type == 255
-            || cert_bytes.starts_with(b"ESPER-MOCK")
-            || cert_bytes.starts_with(b"MOCK");
+            || (is_known_cert_type
+                && (cert_bytes.starts_with(b"ESPER-MOCK") || cert_bytes.starts_with(b"MOCK")));
 
         if is_mock {
             if !self.allow_test_roots {
@@ -328,6 +330,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_unknown_cert_type_with_mock_prefix_fails_closed() {
+        for allow_test in [false, true] {
+            let store = TrustStore::new(allow_test);
+            let res = store.validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                99,
+                b"ESPER-MOCK-CERT:unknown-type",
+                b"pubkey",
+            );
+            assert!(
+                matches!(res, Err(AttestError::UntrustedRoot(_))),
+                "Unknown cert_type 99 with ESPER-MOCK prefix must fail closed (allow_test={allow_test}), got {res:?}"
+            );
         }
     }
 }

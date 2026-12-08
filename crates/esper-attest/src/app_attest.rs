@@ -145,7 +145,7 @@ impl AppAttestEnvelope {
         let mut x5c: Vec<Vec<u8>> = Vec::new();
         let mut receipt: Option<Vec<u8>> = None;
 
-        let mut seen_outer = std::collections::HashSet::with_capacity(map_len as usize);
+        let mut seen_outer = std::collections::HashSet::new();
         for _ in 0..map_len {
             let key = decoder
                 .str()
@@ -179,8 +179,7 @@ impl AppAttestEnvelope {
                         .ok_or_else(|| {
                             AttestError::InvalidCertificate("Indefinite attStmt map".into())
                         })?;
-                    let mut seen_inner =
-                        std::collections::HashSet::with_capacity(inner_len as usize);
+                    let mut seen_inner = std::collections::HashSet::new();
                     for _ in 0..inner_len {
                         let inner_key = decoder
                             .str()
@@ -716,6 +715,35 @@ mod tests {
         max_u32_len.extend_from_slice(&[0x04, 0x84, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
         assert!(matches!(
             extract_app_attest_nonce(&max_u32_len),
+            Err(AttestError::InvalidCertificate(_))
+        ));
+    }
+
+    #[test]
+    fn test_app_attest_envelope_rejects_inflated_map_headers_without_oom() {
+        // 1. 9-byte outer CBOR map header claiming u64::MAX keys (0xBB + 8 * 0xFF)
+        let u64_max_map = [0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(
+            AppAttestEnvelope::parse(&u64_max_map),
+            Err(AttestError::InvalidCertificate(_))
+        ));
+
+        // 2. 5-byte outer CBOR map header claiming 0x2000_0000 keys
+        let huge_u32_map = [0xBA, 0x20, 0x00, 0x00, 0x00];
+        assert!(matches!(
+            AppAttestEnvelope::parse(&huge_u32_map),
+            Err(AttestError::InvalidCertificate(_))
+        ));
+
+        // 3. Valid outer header with attStmt inner map claiming u64::MAX keys
+        let mut crafted_inner = Vec::new();
+        {
+            let mut enc = minicbor::encode::Encoder::new(&mut crafted_inner);
+            enc.map(1).unwrap().str("attStmt").unwrap();
+        }
+        crafted_inner.extend_from_slice(&u64_max_map);
+        assert!(matches!(
+            AppAttestEnvelope::parse(&crafted_inner),
             Err(AttestError::InvalidCertificate(_))
         ));
     }

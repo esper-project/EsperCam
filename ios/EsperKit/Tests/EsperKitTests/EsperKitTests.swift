@@ -503,9 +503,11 @@ final class EsperKitTests: XCTestCase {
         let sentinel = EsperRecoverySentinel(storageManager: storage)
         let report = sentinel.processInterruptedSessions(hardwareSigner: mockSigner, autoFinalize: true)
 
-        // Verify keys were burned
+        // Verify keys were burned, encrypted and temporary plaintext captures removed, and unsealed capture not promoted
         XCTAssertFalse(EsperEphemeralKeyStore.hasKey(sessionId: sessionId), "Ephemeral session key must be destroyed from store")
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.encryptedCaptureURL.path), "Encrypted capture must be purged after recovery")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.captureURL.path), "Decrypted capture.mp4 must be deleted after Profile 2 recovery")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.finalizedURL.path), "Unsealed capture without journal must not be promoted to finalized.mp4")
         XCTAssertGreaterThanOrEqual(report.keysBurnedCount, 1, "At least 1 key should be burned")
 
         // Clean up

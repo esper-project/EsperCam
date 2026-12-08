@@ -6,6 +6,9 @@ use crate::mcu::compute_disjoint_grid_mcus;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+/// Upper ceiling on decoded 8x8 DCT blocks (~100 MP 4:2:0) to prevent MCU heap amplification DoS.
+pub const MAX_DCT_BLOCKS: usize = 4_000_000;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum DctError {
     #[error("JPEG frame header parsing failed: {0}")]
@@ -18,6 +21,8 @@ pub enum DctError {
     CorruptBitstream { bit_offset: usize },
     #[error("Progressive JPEG is not supported for DCT extraction; baseline required")]
     UnsupportedProgressive,
+    #[error("Decoded DCT block count {blocks} exceeds maximum permitted {max_blocks}")]
+    ImageTooLarge { blocks: usize, max_blocks: usize },
 }
 
 /// Standard JPEG zigzag scan order lookup table.
@@ -339,6 +344,12 @@ pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctEr
     let max_possible_bits = scan_data.len().saturating_mul(8);
     if min_bits_required > max_possible_bits {
         return Err(DctError::CorruptBitstream { bit_offset: 0 });
+    }
+    if min_bits_required > MAX_DCT_BLOCKS {
+        return Err(DctError::ImageTooLarge {
+            blocks: min_bits_required,
+            max_blocks: MAX_DCT_BLOCKS,
+        });
     }
 
     let mut mcus = Vec::with_capacity(total_mcus.min(4096));
@@ -879,6 +890,37 @@ mod tests {
         assert!(matches!(
             extract_tile_digests_from_jpeg(&progressive),
             Err(DctError::UnsupportedProgressive)
+        ));
+    }
+
+    #[test]
+    fn test_dct_block_cap_rejects_memory_amplification() {
+        // 16008x16008 single-component 8x8 -> 2001*2001 = 4_004_001 blocks (> MAX_DCT_BLOCKS).
+        // With ~501 KB of scan bytes, max_possible_bits passes, so MAX_DCT_BLOCKS must reject cleanly.
+        let mut jpeg = Vec::with_capacity(510_000);
+        jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        let dim = 16_008u16.to_be_bytes();
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, dim[0], dim[1], dim[0], dim[1], 0x01, 0x01, 0x11, 0x00,
+        ]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        jpeg.resize(jpeg.len() + 505_000, 0x00);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        assert!(matches!(
+            extract_dct_coefficients(&jpeg),
+            Err(DctError::ImageTooLarge {
+                blocks: 4_004_001,
+                max_blocks: MAX_DCT_BLOCKS
+            })
         ));
     }
 }
