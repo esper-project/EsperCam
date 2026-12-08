@@ -190,6 +190,13 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
     private var mldsaRustSeed: Data?
 
     public let isTestMode: Bool
+    /// When `true`, a non-test signer that has no App Attest enrollment emits an explicit
+    /// `ESPER-MOCK-CERT:DEV-UNENROLLED:` certificate instead of empty certificate bytes.
+    ///
+    /// The signing keys stay unchanged (Secure Enclave on device). Only the certificate is a
+    /// mock: strict verifiers reject it (`UntrustedRoot`), and `--allow-test-roots` verifiers
+    /// report `SOFTWARE_MOCK_ROOT`. Callers must set this only in development builds.
+    public let devMockCertificateWhenUnenrolled: Bool
     public let cryptoSuiteId: UInt16
     private var isDestroyed: Bool = false
     private let cachedPublicKeys: HardwarePublicKeys
@@ -225,8 +232,9 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         return Data(SHA256.hash(data: combined))
     }
 
-    public init(testMode: Bool = false, ephemeral: Bool = false) {
+    public init(testMode: Bool = false, ephemeral: Bool = false, devMockCertificateWhenUnenrolled: Bool = false) {
         self.isTestMode = testMode
+        self.devMockCertificateWhenUnenrolled = devMockCertificateWhenUnenrolled
 
         let p256Compressed: Data
         #if !targetEnvironment(simulator) && !os(macOS)
@@ -399,6 +407,21 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         }
         #endif
 
+        let pubHex = cachedPublicKeys.p256Compressed.map { String(format: "%02x", $0) }.joined()
+
+        if !isTestMode && devMockCertificateWhenUnenrolled && !cachedPublicKeys.p256Compressed.isEmpty {
+            // Development builds only: label the unenrolled hardware key with an explicit mock root.
+            // Strict verifiers reject `ESPER-MOCK` certificates; they never claim hardware trust.
+            let devCert = SignerCertificate(
+                certType: 0x01,
+                bytes: Data("ESPER-MOCK-CERT:DEV-UNENROLLED:\(pubHex)".utf8)
+            )
+            stateLock.lock()
+            self.cachedCertificate = devCert
+            stateLock.unlock()
+            return devCert
+        }
+
         if !isTestMode {
             // Non-test signer without active App Attest enrollment fails closed across all configurations:
             let unenrolledCert = SignerCertificate(certType: 0x01, bytes: Data())
@@ -408,7 +431,6 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
             return unenrolledCert
         }
 
-        let pubHex = cachedPublicKeys.p256Compressed.map { String(format: "%02x", $0) }.joined()
         let mockCert = SignerCertificate(
             certType: 0x01,
             bytes: Data("ESPER-MOCK-CERT:\(pubHex)".utf8)
@@ -580,8 +602,16 @@ public final class EsperSecurityManager {
     public init() {}
 
     /// Instantiates a hardware or software-fallback signer (`0x0002` SEP or `0x0001` hybrid ML-DSA-65).
-    public func createSigner(testMode: Bool = false, ephemeral: Bool = false) -> EsperHardwareSigner {
-        EsperHardwareSigner(testMode: testMode, ephemeral: ephemeral)
+    public func createSigner(
+        testMode: Bool = false,
+        ephemeral: Bool = false,
+        devMockCertificateWhenUnenrolled: Bool = false
+    ) -> EsperHardwareSigner {
+        EsperHardwareSigner(
+            testMode: testMode,
+            ephemeral: ephemeral,
+            devMockCertificateWhenUnenrolled: devMockCertificateWhenUnenrolled
+        )
     }
 
     public static let defaultTSAURL = URL(string: "https://timestamp.sectigo.com")!

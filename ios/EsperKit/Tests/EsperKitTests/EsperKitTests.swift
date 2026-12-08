@@ -847,4 +847,51 @@ final class EsperKitTests: XCTestCase {
         XCTAssertEqual(testToken.tokenType, 0x00)
         XCTAssertEqual(testToken.bytes, Data("ESPER-TEST-TSA-TOKEN".utf8))
     }
+
+    /// Debug device builds: unenrolled non-test signer emits an explicit dev mock certificate.
+    /// Positive: `--allow-test-roots` verifies as `SOFTWARE_MOCK_ROOT`.
+    /// Negative: strict verification rejects it, and the default signer still emits empty bytes.
+    func testDevMockCertificateForUnenrolledNonTestSigner() async throws {
+        let security = EsperSecurityManager()
+
+        let defaultSigner = security.createSigner(testMode: false, ephemeral: true)
+        XCTAssertTrue(defaultSigner.signerCertificate().bytes.isEmpty,
+                      "Default non-test signer must keep failing closed with empty cert bytes")
+
+        let devSigner = security.createSigner(
+            testMode: false,
+            ephemeral: true,
+            devMockCertificateWhenUnenrolled: true
+        )
+        XCTAssertFalse(devSigner.isTestMode)
+        let devCert = devSigner.signerCertificate()
+        XCTAssertEqual(devCert.certType, 0x01)
+        XCTAssertTrue(
+            String(data: devCert.bytes, encoding: .utf8)?.hasPrefix("ESPER-MOCK-CERT:DEV-UNENROLLED:") == true,
+            "Dev flag must emit an explicit ESPER-MOCK dev certificate"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let photoURL = tempDir.appendingPathComponent("dev-capture.jpg")
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let engine = EsperCaptureEngine()
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+        let leaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: 1_000_000)
+        _ = try engine.capturePhoto(
+            signer: devSigner,
+            tMin: tMin,
+            outputURL: photoURL,
+            leaf0Cbor: leaf0,
+            rawJpegBytes: rawJpeg
+        )
+
+        let devReport = await EsperCore.verify(at: photoURL, allowTestRoots: true)
+        XCTAssertTrue(devReport.isVerifiedExact, "Expected VERIFIED_EXACT with test roots, got \(devReport.authenticityStatus)")
+        XCTAssertEqual(devReport.hardwareTrustRoot, "SOFTWARE_MOCK_ROOT")
+
+        let strictReport = await EsperCore.verify(at: photoURL, allowTestRoots: false)
+        XCTAssertFalse(strictReport.isVerifiedExact, "Strict verification must reject dev mock certificates")
+    }
 }
