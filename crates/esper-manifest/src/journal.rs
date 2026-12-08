@@ -53,6 +53,15 @@ impl<W: Write> SidecarJournal<W> {
         anchor: &L2SessionAnchor,
         device_model: Option<&str>,
     ) -> Result<(), ManifestError> {
+        self.append_anchor_with_metadata(anchor, device_model, None)
+    }
+
+    pub fn append_anchor_with_metadata(
+        &mut self,
+        anchor: &L2SessionAnchor,
+        device_model: Option<&str>,
+        session_id: Option<[u8; 16]>,
+    ) -> Result<(), ManifestError> {
         let model_opt = device_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -64,6 +73,7 @@ impl<W: Write> SidecarJournal<W> {
             disclosure: None,
             t_max_receipt: None,
             device_model: model_opt,
+            session_id,
         };
         self.write_entry(&entry)
     }
@@ -80,6 +90,7 @@ impl<W: Write> SidecarJournal<W> {
             disclosure: Some(disclosure.clone()),
             t_max_receipt: None,
             device_model: None,
+            session_id: None,
         };
         self.write_entry(&entry)
     }
@@ -92,6 +103,7 @@ impl<W: Write> SidecarJournal<W> {
             disclosure: None,
             t_max_receipt: receipt.cloned(),
             device_model: None,
+            session_id: None,
         };
         self.write_entry(&entry)
     }

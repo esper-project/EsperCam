@@ -205,11 +205,12 @@ final class MediaImportClassificationTests: XCTestCase {
         _ = try session.stop()
         _ = try storage.finalizeSession(paths: paths)
 
-        // Generate Photos-compatible remuxed export
+        // Sealed export URL preserves the finalized container verbatim without flattening moof/mdat
         let photosURL = await storage.preparePhotosExport(paths: paths)
+        XCTAssertEqual(photosURL, paths.finalizedURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: photosURL.path))
 
-        // Verify that photos_export.mp4 now has the embedded Esper JUMBF UUID box
+        // Verify that the exported container keeps the embedded Esper JUMBF UUID box
         let photosBytes = try Data(contentsOf: photosURL)
         XCTAssertNotNil(photosBytes.range(of: esperUuid))
 

@@ -177,7 +177,7 @@ private enum AppAttestKeychainStore {
 /// Hardware-backed or simulator fallback cryptographic signer for Esper.
 ///
 /// Activates hybrid **ECDSA P-256 + FIPS 204 ML-DSA-65**:
-/// - `0x0002` (`HARDWARE`): `SecureEnclave.P256` + `SecureEnclave.MLDSA65` (iOS 26+ on devices where `SecureEnclave.isAvailable` and `SecureEnclave.MLDSA65.PrivateKey()` succeed; verified on A16 Bionic and newer).
+/// - `0x0002` (`HARDWARE`): `SecureEnclave.P256` + `SecureEnclave.MLDSA65` (iOS 26+ on devices where `SecureEnclave.isAvailable` and `SecureEnclave.MLDSA65.PrivateKey()` succeed; verified on iPhone 15 / A16 Bionic).
 /// - `0x0001` (`SOFTWARE`): `SecureEnclave.P256` (or SW P-256) + `CryptoKit.MLDSA65` (iOS/macOS 26+ when `SecureEnclave.MLDSA65` is unavailable) or Rust `ml-dsa` seed fallback (iOS 17–18 / macOS < 26).
 public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
     private let stateLock = NSLock()
@@ -250,9 +250,10 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
                 self.softwareKey = nil
                 p256Compressed = seKey.publicKey.compressedRepresentation
             } else {
-                let swKey = P256.Signing.PrivateKey()
-                self.softwareKey = swKey
-                p256Compressed = swKey.publicKey.compressedRepresentation
+                // Fail closed when Secure Enclave P-256 hardware key creation/restoration fails in non-test mode.
+                self.secureEnclaveKey = nil
+                self.softwareKey = nil
+                p256Compressed = Data()
             }
         } else {
             let swKey = P256.Signing.PrivateKey()
@@ -272,7 +273,7 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         if !testMode {
             if #available(iOS 26.0, *) {
                 var configuredHardwareMldsa = false
-                if SecureEnclave.isAvailable {
+                if SecureEnclave.isAvailable && !p256Compressed.isEmpty {
                     let loadedSeMldsa: SecureEnclave.MLDSA65.PrivateKey? = {
                         if !ephemeral, let saved = AppAttestKeychainStore.loadMldsaSeData(),
                            let restored = try? SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: saved) {
@@ -365,8 +366,8 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
     }
 
     deinit {
-        if var seed = mldsaRustSeed {
-            seed.resetBytes(in: 0..<seed.count)
+        if let count = mldsaRustSeed?.count, count > 0 {
+            mldsaRustSeed?.resetBytes(in: 0..<count)
         }
         mldsaRustSeed = nil
     }
@@ -418,7 +419,7 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         return mockCert
     }
 
-    /// Performs physical hardware App Attest enrollment (M2 SEC-02; see docs/format/cddl/esper-v1.cddl).
+    /// Performs physical hardware App Attest enrollment (see `docs/format/cddl/esper-v1.cddl`).
     /// Binds Secure Enclave Device Signing Key (DSK) public keys into Apple App Attest attestation:
     /// `clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256_pub [|| dsk_mldsa_pub])`
     public func enrollWithAppAttest() async throws -> SignerCertificate {
@@ -430,15 +431,13 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
             throw EsperError.SecurityError(reason: "Apple App Attest is not supported on this platform or device")
         }
 
-        let service = DCAppAttestService.shared
-
-        let keyId: String
-        if let storedId = AppAttestKeychainStore.loadKeyId() {
-            keyId = storedId
-        } else {
-            keyId = try await service.generateKey()
-            AppAttestKeychainStore.saveKeyId(keyId)
+        guard !cachedPublicKeys.p256Compressed.isEmpty else {
+            throw EsperError.SecurityError(reason: "Secure Enclave P-256 key unavailable")
         }
+
+        let service = DCAppAttestService.shared
+        // Always generate a fresh App Attest keyId when attesting a new or rotated public-key bundle.
+        let keyId = try await service.generateKey()
 
         var clientData = Data("ESPER-v1-DSK-BIND".utf8)
         clientData.append(cachedPublicKeys.p256Compressed)
@@ -455,6 +454,7 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         )
 
         setCertificate(cert)
+        AppAttestKeychainStore.saveKeyId(keyId)
         AppAttestKeychainStore.saveCertificate(attestationObject)
         AppAttestKeychainStore.saveBoundPubkeysHash(pubkeysHash)
         return cert
@@ -497,6 +497,11 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         #endif
 
         guard let swKey = swKeySnapshot else {
+            #if !targetEnvironment(simulator) && !os(macOS)
+            if !isTestMode {
+                throw SignerError.HardwareUnavailable(reason: "Secure Enclave P-256 key unavailable")
+            }
+            #endif
             throw SignerError.KeyDestroyed
         }
 
@@ -562,8 +567,8 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         #endif
         mldsaSeKeyBox = nil
         mldsaCryptoKitKeyBox = nil
-        if var seed = mldsaRustSeed {
-            seed.resetBytes(in: 0..<seed.count)
+        if let count = mldsaRustSeed?.count, count > 0 {
+            mldsaRustSeed?.resetBytes(in: 0..<count)
         }
         mldsaRustSeed = nil
         stateLock.unlock()
@@ -592,7 +597,7 @@ public final class EsperSecurityManager {
         try await signer.enrollWithAppAttest()
     }
 
-    /// Fetches a T_min time-bound token from an RFC 3161 TSA server (TIME-01).
+    /// Fetches a T_min time-bound token from an RFC 3161 TSA server.
     ///
     /// 1. Queries RFC 3161 TSA server with 2.0s timeout and genuine SHA-256 TimeStampReq.
     /// 2. If online fetch succeeds, caches the token for up to 24 hours.
@@ -619,11 +624,14 @@ public final class EsperSecurityManager {
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
         let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
 
         var fetchedData: Data? = nil
         do {
             let (data, response) = try await session.data(for: request)
-            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200, !data.isEmpty {
+            if let httpResponse = response as? HTTPURLResponse,
+               httpResponse.statusCode == 200,
+               Self.isValidRfc3161GrantedResponse(data) {
                 fetchedData = data
             }
         } catch {
@@ -638,7 +646,9 @@ public final class EsperSecurityManager {
             fallbackReq.setValue("application/timestamp-reply", forHTTPHeaderField: "Accept")
             fallbackReq.httpBody = requestBody
             if let (fbData, fbResp) = try? await session.data(for: fallbackReq),
-               let fbHttp = fbResp as? HTTPURLResponse, fbHttp.statusCode == 200, !fbData.isEmpty {
+               let fbHttp = fbResp as? HTTPURLResponse,
+               fbHttp.statusCode == 200,
+               Self.isValidRfc3161GrantedResponse(fbData) {
                 fetchedData = fbData
             }
         }
@@ -696,7 +706,7 @@ public final class EsperSecurityManager {
 
     /// Fetches a `T_max` RFC 3161 timestamp receipt bound to a capture's 32-byte manifest/chain digest.
     ///
-    /// Waits at most `timeout` seconds (default `1.5s` on capture stop per Phase 3 spec) across primary
+    /// Waits at most `timeout` seconds (default `1.5s` on capture stop per Esper v1 spec) across primary
     /// and fallback TSA servers. Returns `nil` if offline or timed out so the caller can save with
     /// `T_min` and enqueue the master in `EsperStorageManager` for delayed `T_max` attachment.
     public func fetchTMaxReceipt(
@@ -721,10 +731,13 @@ public final class EsperSecurityManager {
             config.timeoutIntervalForRequest = budget
             config.timeoutIntervalForResource = budget
             let session = URLSession(configuration: config)
+            defer { session.finishTasksAndInvalidate() }
 
             do {
                 let (data, response) = try await session.data(for: req)
-                if let http = response as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty {
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode == 200,
+                   Self.isValidRfc3161GrantedResponse(data) {
                     return data
                 }
             } catch {
@@ -747,6 +760,50 @@ public final class EsperSecurityManager {
         }
 
         return nil
+    }
+
+    /// Parses an RFC 3161 DER `TimeStampResp` header (`SEQUENCE { PKIStatusInfo SEQUENCE { INTEGER status ... } ... }`)
+    /// and returns `true` only if `PKIStatus` is `0` (`granted`) or `1` (`grantedWithMods`) with a non-empty token.
+    private static func isValidRfc3161GrantedResponse(_ data: Data) -> Bool {
+        func readTLV(at offset: Int, in bytes: Data) -> (tag: UInt8, valueStart: Int, valueEnd: Int)? {
+            guard offset < bytes.count else { return nil }
+            let tag = bytes[offset]
+            let lenPos = offset + 1
+            guard lenPos < bytes.count else { return nil }
+            let firstLen = bytes[lenPos]
+            var headerEnd = lenPos + 1
+            let length: Int
+            if firstLen < 0x80 {
+                length = Int(firstLen)
+            } else {
+                let numBytes = Int(firstLen & 0x7f)
+                guard numBytes >= 1, numBytes <= 4, headerEnd + numBytes <= bytes.count else { return nil }
+                var acc = 0
+                for i in 0..<numBytes {
+                    acc = (acc << 8) | Int(bytes[headerEnd + i])
+                }
+                guard acc >= 0x80 else { return nil }
+                headerEnd += numBytes
+                length = acc
+            }
+            guard length >= 0, headerEnd + length <= bytes.count else { return nil }
+            return (tag, headerEnd, headerEnd + length)
+        }
+
+        guard let outer = readTLV(at: 0, in: data),
+              outer.tag == 0x30,
+              outer.valueEnd == data.count,
+              let statusInfo = readTLV(at: outer.valueStart, in: data),
+              statusInfo.tag == 0x30,
+              statusInfo.valueEnd <= outer.valueEnd,
+              let statusInt = readTLV(at: statusInfo.valueStart, in: data),
+              statusInt.tag == 0x02,
+              statusInt.valueEnd - statusInt.valueStart == 1 else {
+            return false
+        }
+        let status = data[statusInt.valueStart]
+        // Require granted (0) or grantedWithMods (1) and a trailing TimeStampToken element.
+        return (status == 0 || status == 1) && statusInfo.valueEnd < outer.valueEnd
     }
 }
 

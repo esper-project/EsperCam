@@ -52,33 +52,36 @@ TILE_NONPLANAR_THRESHOLD = 0.25
 WORK_W = 960
 WORK_H = 540
 
-ALL_ROOTS = (
-    "FrontLogs/raw_captures",
-    "OutsideLogs/raw_captures",
-    "RearFlatScreenLogs/raw_captures",
-    "RearIndoorAndWall/raw_captures",
-    "EsperLab_2026-12-03T16-46-33Z",
-    "E2Logs",
-    "E3Logs",
-    "E4Logs",
-    "E5Logs",
-)
+import os
 
-WIDE_LUT_SOURCE = Path(
-    "EsperLab_2026-12-03T16-46-33Z/private1796316518216_FLAT_MONITOR_921b92/meta.json"
-)
+ALL_ROOTS = ("tools/lab/sessions",)
+
+
+def _resolve_roots() -> tuple[str, ...]:
+    env_dirs = os.environ.get("ESPER_LAB_DATA_DIRS", "").strip()
+    if env_dirs:
+        return tuple(p for p in env_dirs.replace(":", ",").split(",") if p)
+    return ALL_ROOTS
 
 
 def _load_wide_inverse_lut(repo_root: Path) -> tuple[np.ndarray, tuple[float, float]] | None:
-    path = repo_root / WIDE_LUT_SOURCE
-    if not path.exists():
-        return None
-    meta = json.loads(path.read_text(encoding="utf-8"))
-    inv_lut = meta.get("wideCalibrationInverseLut") or []
-    center = meta.get("wideCalibrationDistortionCenter") or []
-    if len(inv_lut) < 2 or len(center) < 2:
-        return None
-    return np.array(inv_lut, dtype=np.float64), (float(center[0]), float(center[1]))
+    lut_env = os.environ.get("ESPER_LAB_LUT_META", "").strip()
+    candidates: list[Path] = []
+    if lut_env:
+        candidates.append(Path(lut_env))
+    for root_rel in _resolve_roots():
+        root_path = Path(root_rel) if Path(root_rel).is_absolute() else repo_root / root_rel
+        if root_path.is_dir():
+            candidates.extend(sorted(root_path.rglob("meta.json")))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        inv_lut = meta.get("wideCalibrationInverseLut") or []
+        center = meta.get("wideCalibrationDistortionCenter") or []
+        if len(inv_lut) >= 2 and len(center) >= 2:
+            return np.array(inv_lut, dtype=np.float64), (float(center[0]), float(center[1]))
+    return None
 
 
 def undistort_pts_wide_lut(
@@ -122,51 +125,26 @@ def _verdict_from_fraction(p_nonplanar: float) -> str:
 
 
 def _bucket_rear(b: RearBundle) -> str:
-    bid = b.bundle_id
-    if b.folder_group == "EsperLab_2026-12-03T16-46-33Z":
-        if bid.endswith("638db3"):
-            return "DIAG_GDC_OFF"
-        if bid.endswith(("68e8c9", "3403a3")):
-            return "MONITOR_IN_3D_ROOM"
+    sc = (b.scene_class or b.audit_class or "").upper()
+    if sc in ("FLAT_MONITOR", "FLAT_POSTER", "PRINTED_PHOTO", "FLAT_DISPLAY_05X", "FLAT_DISPLAY_1X2X", "CURVED_SCREEN"):
         return "PURE_FLAT_REAR"
-    if b.folder_group == "E2Logs":
-        if bid.endswith("66ba1f") or b.scene_class == "BLANK_WALL":
-            return "BLANK_WALL"
-        if bid.endswith("7b3378"):
-            return "LOW_LIGHT_DARK"
-        if b.scene_class == "OUTDOOR_3D":
-            return "OUTDOOR_3D"
-        return "INDOOR_3D"
-    if b.folder_group == "E3Logs":
-        if bid.endswith("5f527f"):
-            return "MONITOR_IN_3D_ROOM"
-        if bid.endswith("0c548e") or b.scene_class == "TRAP_BLINDS":
-            return "TRAP_BLINDS"
-        return "PURE_FLAT_REAR"
-    if b.folder_group == "E5Logs":
-        if bid.endswith("0e4132"):
-            return "MONITOR_IN_3D_ROOM"
-        if b.scene_class in ("FLAT_MONITOR", "PRINTED_PHOTO"):
-            return "PURE_FLAT_REAR"
-        if b.scene_class == "OUTDOOR_3D":
-            return "OUTDOOR_3D"
-        return "INDOOR_3D"
-    if "RearFlatScreen" in b.folder_group:
-        return "PURE_FLAT_REAR"
-    if "Outside" in b.folder_group:
+    if sc == "TRAP_BLINDS":
+        return "TRAP_BLINDS"
+    if sc == "OUTDOOR_3D":
         return "OUTDOOR_3D"
-    if b.audit_class == "BLANK_WALL":
+    if sc == "BLANK_WALL":
         return "BLANK_WALL"
+    if sc == "MONITOR_IN_3D_ROOM":
+        return "MONITOR_IN_3D_ROOM"
     return "INDOOR_3D"
 
 
 def _bucket_front(f: FrontBundle) -> str:
-    if f.folder_group == "E4Logs":
-        if f.bundle_id.endswith(("e3d544", "90fa04")):
-            return "MONITOR_IN_3D_ROOM"
-        return "FRONT_SELFIE_3D"
-    if f.audit_class == "FRONT_FLAT_DISPLAY":
+    sc = (f.scene_class or f.audit_class or "").upper()
+    if sc in ("FLAT_MONITOR", "FLAT_POSTER", "PRINTED_PHOTO", "CURVED_SCREEN", "FRONT_FLAT_DISPLAY"):
         return "FRONT_PURE_FLAT"
+    if sc == "MONITOR_IN_3D_ROOM":
+        return "MONITOR_IN_3D_ROOM"
     return "FRONT_SELFIE_3D"
 
 
@@ -921,7 +899,10 @@ def main() -> None:
     img_dir.mkdir(parents=True, exist_ok=True)
 
     wide_lut = _load_wide_inverse_lut(repo_root)
-    rear_bundles, front_bundles = discover_bundles(repo_root, roots=ALL_ROOTS)
+    rear_bundles, front_bundles = discover_bundles(repo_root, roots=_resolve_roots())
+    if not rear_bundles and not front_bundles:
+        print("No local capture bundles found under tools/lab/sessions (or ESPER_LAB_DATA_DIRS). Skipping.")
+        return
 
     rear_recs = [evaluate_rear_holistic(b, wide_lut, img_dir) for b in rear_bundles]
     front_recs = [evaluate_front_holistic(f, img_dir) for f in front_bundles]

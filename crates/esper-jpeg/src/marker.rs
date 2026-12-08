@@ -14,6 +14,14 @@ pub enum JpegMarkerError {
     UnsupportedMarker { marker: u8 },
     #[error("Invalid component count: {count}")]
     InvalidComponentCount { count: usize },
+    #[error("Invalid JPEG frame dimensions: {width}x{height}")]
+    InvalidDimensions { width: u32, height: u32 },
+    #[error("Invalid sampling factors for component {component_id}: {h_samp}x{v_samp}")]
+    InvalidSamplingFactor {
+        component_id: u8,
+        h_samp: u8,
+        v_samp: u8,
+    },
 }
 
 pub const MARKER_SOI: u8 = 0xD8; // Start of Image
@@ -168,6 +176,12 @@ pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerErro
             let width = u16::from_be_bytes([p[3], p[4]]) as u32;
             let num_components = p[5] as usize;
 
+            if width == 0 || height == 0 {
+                return Err(JpegMarkerError::InvalidDimensions { width, height });
+            }
+            if num_components == 0 {
+                return Err(JpegMarkerError::InvalidComponentCount { count: 0 });
+            }
             if p.len() < 6 + num_components * 3 {
                 return Err(JpegMarkerError::TruncatedSegment { offset: seg.offset });
             }
@@ -183,6 +197,14 @@ pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerErro
                 let h_samp = samp >> 4;
                 let v_samp = samp & 0x0F;
                 let quant_table_id = p[base + 2];
+
+                if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) {
+                    return Err(JpegMarkerError::InvalidSamplingFactor {
+                        component_id: id,
+                        h_samp,
+                        v_samp,
+                    });
+                }
 
                 max_h = max_h.max(h_samp);
                 max_v = max_v.max(v_samp);
@@ -276,5 +298,108 @@ mod tests {
         assert_eq!(header.mcu_height, 16);
         assert_eq!(header.mcu_cols, 63); // ceil(1000/16) = 63
         assert_eq!(header.mcu_rows, 63);
+    }
+
+    #[test]
+    fn test_parse_frame_header_rejects_zero_dimensions_components_and_sampling() {
+        // 1. Zero width (height=16, width=0)
+        let zero_dim = [
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF0,
+            0x00,
+            0x0B,
+            0x08,
+            0x00,
+            0x10,
+            0x00,
+            0x00,
+            0x01,
+            0x01,
+            0x11,
+            0x00,
+        ];
+        assert!(matches!(
+            parse_frame_header(&zero_dim),
+            Err(JpegMarkerError::InvalidDimensions {
+                width: 0,
+                height: 16
+            })
+        ));
+
+        // 2. Zero components
+        let zero_comp = [
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF0,
+            0x00,
+            0x08,
+            0x08,
+            0x00,
+            0x10,
+            0x00,
+            0x10,
+            0x00,
+        ];
+        assert!(matches!(
+            parse_frame_header(&zero_comp),
+            Err(JpegMarkerError::InvalidComponentCount { count: 0 })
+        ));
+
+        // 3. Zero horizontal/vertical sampling factor (0x01)
+        let zero_samp = [
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF0,
+            0x00,
+            0x0B,
+            0x08,
+            0x00,
+            0x10,
+            0x00,
+            0x10,
+            0x01,
+            0x01,
+            0x01,
+            0x00,
+        ];
+        assert!(matches!(
+            parse_frame_header(&zero_samp),
+            Err(JpegMarkerError::InvalidSamplingFactor {
+                component_id: 1,
+                h_samp: 0,
+                v_samp: 1
+            })
+        ));
+
+        // 4. Out-of-range sampling factor (> 4, e.g., 0x51)
+        let bad_samp = [
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF0,
+            0x00,
+            0x0B,
+            0x08,
+            0x00,
+            0x10,
+            0x00,
+            0x10,
+            0x01,
+            0x01,
+            0x51,
+            0x00,
+        ];
+        assert!(matches!(
+            parse_frame_header(&bad_samp),
+            Err(JpegMarkerError::InvalidSamplingFactor {
+                component_id: 1,
+                h_samp: 5,
+                v_samp: 1
+            })
+        ));
     }
 }

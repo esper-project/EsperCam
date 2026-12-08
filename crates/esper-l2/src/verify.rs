@@ -41,6 +41,13 @@ pub fn verify_anchor_signatures(anchor: &L2SessionAnchor) -> Result<(), L2Error>
     let (p256_pub, mldsa_vk) =
         parse_hardware_pubkeys(anchor.crypto_suite_id, &anchor.hardware_pubkeys)?;
 
+    if anchor.anchor_hardware_sigs.len() != 2 {
+        return Err(L2Error::VerificationFailed(format!(
+            "Session anchor must carry exactly 2 hardware signatures (P-256 and ML-DSA-65), found {}",
+            anchor.anchor_hardware_sigs.len()
+        )));
+    }
+
     // Verify P-256 signature
     let p256_sig = anchor
         .anchor_hardware_sigs
@@ -94,6 +101,24 @@ pub fn verify_segment_record(
         L2Error::InvalidState(format!("delta_time_ms overflow: {}", record.delta_time_ms))
     })?;
 
+    let seg_idx_u32 = u32::try_from(record.segment_index).map_err(|_| {
+        L2Error::InvalidState(format!("segment_index overflow: {}", record.segment_index))
+    })?;
+
+    if (record.flags & !(FLAG_CHECKPOINT | FLAG_FINAL)) != 0 {
+        return Err(L2Error::VerificationFailed(format!(
+            "Segment {} contains reserved or unknown flags: 0x{:08x}",
+            record.segment_index, record.flags
+        )));
+    }
+
+    let flags_u8 = u8::try_from(record.flags).map_err(|_| {
+        L2Error::VerificationFailed(format!(
+            "Segment {} flags overflow: 0x{:08x}",
+            record.segment_index, record.flags
+        ))
+    })?;
+
     let chain_i = compute_chain_step(prev_chain, &record.segment_root, delta_time_u16);
 
     // Verify ephemeral signature over "ESPER-v1-SEG" || Chain_i
@@ -111,10 +136,16 @@ pub fn verify_segment_record(
         ))
     })?;
 
-    // If checkpoint or final flag is set, verify hardware checkpoint signatures
+    // If checkpoint or final flag is set, verify exact pair of hardware checkpoint signatures
     if (record.flags & (FLAG_CHECKPOINT | FLAG_FINAL)) != 0 {
-        let ckpt_msg =
-            compute_checkpoint_message(&chain_i, record.segment_index as u32, record.flags as u8);
+        if record.checkpoint_sigs.len() != 2 {
+            return Err(L2Error::VerificationFailed(format!(
+                "Segment {} checkpoint must carry exactly 2 signatures (P-256 and ML-DSA-65), found {}",
+                record.segment_index,
+                record.checkpoint_sigs.len()
+            )));
+        }
+        let ckpt_msg = compute_checkpoint_message(&chain_i, seg_idx_u32, flags_u8);
 
         let (p256_pub, mldsa_vk) =
             parse_hardware_pubkeys(anchor.crypto_suite_id, &anchor.hardware_pubkeys)?;
@@ -166,7 +197,122 @@ pub fn verify_segment_record(
                 record.segment_index
             ))
         })?;
+    } else if !record.checkpoint_sigs.is_empty() {
+        return Err(L2Error::VerificationFailed(format!(
+            "Segment {} carries unexpected checkpoint_sigs while FLAG_CHECKPOINT and FLAG_FINAL are unset",
+            record.segment_index
+        )));
     }
 
     Ok(chain_i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anchor::build_anchor;
+    use crate::chain::L2SessionEngine;
+    use crate::signer::MockHardwareSigner;
+    use esper_crypto::EphemeralSigner;
+    use esper_types::{CRYPTO_SUITE_P256_SW_MLDSA, PROFILE_STANDARD, T_MIN_TOKEN_RFC3161};
+
+    #[test]
+    fn test_reserved_flag_bits_fail_closed() {
+        let mut hw_signer = MockHardwareSigner::new_hybrid_deterministic([0x11; 32], [0x22; 32])
+            .expect("deterministic signer");
+        let eph = EphemeralSigner::from_bytes([0x33; 32]);
+        let seg_root = [0x44; 32];
+        let anchor = build_anchor(
+            PROFILE_STANDARD,
+            CRYPTO_SUITE_P256_SW_MLDSA,
+            1_700_000_000_000,
+            T_MIN_TOKEN_RFC3161,
+            vec![0x30, 0x03, 0x02, 0x01, 0x01],
+            eph.pubkey(),
+            seg_root,
+            &hw_signer,
+        )
+        .expect("anchor");
+
+        let mut engine = L2SessionEngine::new(anchor.clone(), eph).expect("engine");
+        let mut record = engine
+            .step_segment(&seg_root, 1000, true, Some(&hw_signer))
+            .expect("step");
+        engine.stop_session(Some(&mut hw_signer)).expect("stop");
+
+        let tbs_hash = compute_tbs_hash(&anchor.to_tbs()).expect("tbs_hash");
+        let chain_0 = crate::chain::compute_chain_0(&tbs_hash);
+        assert!(verify_segment_record(&anchor, &chain_0, &record).is_ok());
+
+        for bad_bit in [0x0000_0004u32, 0x0000_0100u32, 0x8000_0000u32] {
+            let mut tampered = record.clone();
+            tampered.flags |= bad_bit;
+            let err = verify_segment_record(&anchor, &chain_0, &tampered).unwrap_err();
+            assert!(
+                matches!(err, L2Error::VerificationFailed(_)),
+                "expected reserved bit 0x{bad_bit:08x} to fail verification, got {err:?}"
+            );
+        }
+
+        record.segment_index = u64::from(u32::MAX) + 1;
+        let overflow_err = verify_segment_record(&anchor, &chain_0, &record).unwrap_err();
+        assert!(matches!(overflow_err, L2Error::InvalidState(_)));
+    }
+
+    #[test]
+    fn test_extra_anchor_and_checkpoint_sigs_fail_closed() {
+        let mut hw_signer = MockHardwareSigner::new_hybrid_deterministic([0x51; 32], [0x62; 32])
+            .expect("deterministic signer");
+        let eph = EphemeralSigner::from_bytes([0x73; 32]);
+        let seg_root = [0x84; 32];
+        let mut anchor = build_anchor(
+            PROFILE_STANDARD,
+            CRYPTO_SUITE_P256_SW_MLDSA,
+            1_700_000_000_000,
+            T_MIN_TOKEN_RFC3161,
+            vec![0x30, 0x03, 0x02, 0x01, 0x01],
+            eph.pubkey(),
+            seg_root,
+            &hw_signer,
+        )
+        .expect("anchor");
+
+        let mut engine = L2SessionEngine::new(anchor.clone(), eph).expect("engine");
+        let mut ephem_only = engine
+            .step_segment(&seg_root, 1000, false, Some(&hw_signer))
+            .expect("step 1");
+        let mut final_rec = engine
+            .step_segment(&seg_root, 1000, true, Some(&hw_signer))
+            .expect("step 2");
+        engine.stop_session(Some(&mut hw_signer)).expect("stop");
+
+        let tbs_hash = compute_tbs_hash(&anchor.to_tbs()).expect("tbs_hash");
+        let chain_0 = crate::chain::compute_chain_0(&tbs_hash);
+        let chain_1 = verify_segment_record(&anchor, &chain_0, &ephem_only).expect("ephem ok");
+        assert!(verify_segment_record(&anchor, &chain_1, &final_rec).is_ok());
+
+        // Unexpected checkpoint_sigs on flags == 0 must fail closed
+        ephem_only
+            .checkpoint_sigs
+            .push(final_rec.checkpoint_sigs[0].clone());
+        assert!(matches!(
+            verify_segment_record(&anchor, &chain_0, &ephem_only),
+            Err(L2Error::VerificationFailed(_))
+        ));
+
+        // Extra unsigned/duplicate signature on checkpoint must fail closed
+        let extra = final_rec.checkpoint_sigs[0].clone();
+        final_rec.checkpoint_sigs.push(extra.clone());
+        assert!(matches!(
+            verify_segment_record(&anchor, &chain_1, &final_rec),
+            Err(L2Error::VerificationFailed(_))
+        ));
+
+        // Extra hardware signature on anchor must fail closed
+        anchor.anchor_hardware_sigs.push(extra);
+        assert!(matches!(
+            verify_anchor_signatures(&anchor),
+            Err(L2Error::VerificationFailed(_))
+        ));
+    }
 }

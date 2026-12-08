@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a bug in the Rust core, CLI, verifier, or iOS capture pipeline
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security vulnerabilities (memory-safety panics on untrusted media, signature bypasses, redaction leaks), **do not open a public issue**. Report privately via [GitHub Security Advisories](https://github.com/StanWski/EsperCam/security/advisories/new).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear summary of the bug and affected crate or module.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact command, minimal input, or capture configuration.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Rust toolchain (`rustc --version`), and Xcode/iOS version if applicable.
+    validations:
+      required: true

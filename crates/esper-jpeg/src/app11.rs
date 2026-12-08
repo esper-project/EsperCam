@@ -1,5 +1,5 @@
 //! ISO/IEC 19566-5 Annex D APP11 JUMBF encapsulation, chunking, reassembly,
-//! and Esper APP11 stripping for Leaf 1 (JPG-01, LOG-009, LOG-010).
+//! and Esper APP11 stripping for Leaf 1.
 
 use crate::marker::{parse_marker_stream, MARKER_APP0, MARKER_APP1, MARKER_APP11, MARKER_SOI};
 use thiserror::Error;
@@ -16,6 +16,10 @@ pub enum App11Error {
     MissingSequencePacket { missing_seq: u32 },
     #[error("Invalid segment length: {length}")]
     InvalidSegmentLength { length: usize },
+    #[error("Corrupt JPEG marker stream: {0}")]
+    CorruptMarkerStream(String),
+    #[error("Mismatched APP11 instance_id: expected {expected}, got {got}")]
+    MismatchedInstanceId { expected: u16, got: u16 },
 }
 
 pub const APP11_COMMON_IDENTIFIER: [u8; 2] = [0x4A, 0x50]; // ASCII "JP"
@@ -79,24 +83,39 @@ pub fn extract_app11_jumbf(jpeg_bytes: &[u8]) -> Result<Vec<u8>, App11Error> {
         return Err(App11Error::MissingSoi);
     }
 
-    let segments = parse_marker_stream(jpeg_bytes).map_err(|_| App11Error::NoApp11Found)?;
+    let segments = parse_marker_stream(jpeg_bytes)
+        .map_err(|e| App11Error::CorruptMarkerStream(e.to_string()))?;
 
     let mut packets: Vec<App11Packet> = Vec::new();
+    let mut expected_instance_id: Option<u16> = None;
 
     for seg in &segments {
-        if seg.marker == MARKER_APP11 && seg.payload.len() >= 8 {
-            let p = seg.payload;
-            // Check Common Identifier "JP"
-            if p[0..2] == APP11_COMMON_IDENTIFIER {
-                let instance_id = u16::from_be_bytes([p[2], p[3]]);
-                let packet_sequence = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
-                let payload = p[8..].to_vec();
-                packets.push(App11Packet {
-                    instance_id,
-                    packet_sequence,
-                    payload,
-                });
+        if seg.marker == MARKER_APP11
+            && seg.payload.len() >= 2
+            && seg.payload[0..2] == APP11_COMMON_IDENTIFIER
+        {
+            if seg.payload.len() < 8 {
+                return Err(App11Error::TruncatedPacket { offset: seg.offset });
             }
+            let p = seg.payload;
+            let instance_id = u16::from_be_bytes([p[2], p[3]]);
+            if let Some(expected) = expected_instance_id {
+                if instance_id != expected {
+                    return Err(App11Error::MismatchedInstanceId {
+                        expected,
+                        got: instance_id,
+                    });
+                }
+            } else {
+                expected_instance_id = Some(instance_id);
+            }
+            let packet_sequence = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+            let payload = p[8..].to_vec();
+            packets.push(App11Packet {
+                instance_id,
+                packet_sequence,
+                payload,
+            });
         }
     }
 
@@ -175,22 +194,32 @@ pub fn strip_app11_markers(jpeg_bytes: &[u8]) -> Result<Vec<u8>, App11Error> {
 
         // Variable length marker
         if cursor + 2 > jpeg_bytes.len() {
-            stripped.extend_from_slice(&jpeg_bytes[marker_start..]);
-            break;
+            return Err(App11Error::TruncatedPacket {
+                offset: marker_start,
+            });
         }
 
         let lp = u16::from_be_bytes([jpeg_bytes[cursor], jpeg_bytes[cursor + 1]]) as usize;
+        if lp < 2 {
+            return Err(App11Error::InvalidSegmentLength { length: lp });
+        }
         let seg_end = cursor + lp;
 
         if seg_end > jpeg_bytes.len() {
-            stripped.extend_from_slice(&jpeg_bytes[marker_start..]);
-            break;
+            return Err(App11Error::TruncatedPacket {
+                offset: marker_start,
+            });
         }
 
         // Check if this is an Esper APP11 marker (CI == "JP")
         if marker == MARKER_APP11 && lp >= 4 {
             let ci = &jpeg_bytes[cursor + 2..cursor + 4];
             if ci == APP11_COMMON_IDENTIFIER {
+                if lp < 10 {
+                    return Err(App11Error::TruncatedPacket {
+                        offset: marker_start,
+                    });
+                }
                 // STRIP! Advance cursor past this segment without writing to stripped output
                 cursor = seg_end;
                 continue;
@@ -215,7 +244,7 @@ pub fn strip_app11_markers(jpeg_bytes: &[u8]) -> Result<Vec<u8>, App11Error> {
 
 /// Inject JUMBF APP11 markers into JPEG bytes immediately after existing APP0/APP1 markers.
 ///
-/// Guaranteed Apple Preview / ImageIO / Photos interop (LOG-010).
+/// Preserves Apple Preview / ImageIO / Photos interop.
 pub fn inject_app11_jumbf(
     original_jpeg: &[u8],
     jumbf_bytes: &[u8],
@@ -321,5 +350,64 @@ mod tests {
         // Verify stripped matches original
         let stripped = strip_app11_markers(&injected).unwrap();
         assert_eq!(stripped, jpeg);
+    }
+
+    #[test]
+    fn test_app11_fails_closed_on_corrupt_markers_and_mismatched_instance_ids() {
+        // 1. Corrupt marker stream inside JPEG returns CorruptMarkerStream (not NoApp11Found)
+        let corrupt_jpeg = vec![0xFF, MARKER_SOI, 0xFF, 0xE0, 0x00, 0x01]; // invalid length lp = 1
+        assert!(matches!(
+            extract_app11_jumbf(&corrupt_jpeg),
+            Err(App11Error::CorruptMarkerStream(_))
+        ));
+        assert!(strip_app11_markers(&corrupt_jpeg).is_err());
+
+        // 2. Clean JPEG without APP11 returns NoApp11Found
+        let clean_jpeg = vec![0xFF, MARKER_SOI, 0xFF, 0xDA, 0x00, 0x03, 0x00, 0xFF, 0xD9];
+        assert_eq!(
+            extract_app11_jumbf(&clean_jpeg),
+            Err(App11Error::NoApp11Found)
+        );
+
+        // 3. Two APP11 "JP" packets with different instance IDs fail closed
+        let seg_a = chunk_jumbf_to_app11(b"part_a", 1).unwrap().pop().unwrap();
+        let mut seg_b = chunk_jumbf_to_app11(b"part_b", 2).unwrap().pop().unwrap();
+        // Force sequence=2 on second packet so only instance_id differs
+        seg_b[10..14].copy_from_slice(&2u32.to_be_bytes());
+        let mut mismatched = vec![0xFF, MARKER_SOI];
+        mismatched.extend_from_slice(&seg_a);
+        mismatched.extend_from_slice(&seg_b);
+        mismatched.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x03, 0x00, 0xFF, 0xD9]);
+        assert!(matches!(
+            extract_app11_jumbf(&mismatched),
+            Err(App11Error::MismatchedInstanceId {
+                expected: 1,
+                got: 2
+            })
+        ));
+
+        // 4. Short/truncated "JP" APP11 segment (lp = 6 < 10) fails closed in both extract and strip
+        let short_jp = vec![
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_APP11,
+            0x00,
+            0x06,
+            0x4A,
+            0x50,
+            0x00,
+            0x01,
+            0xFF,
+            0xD9,
+        ];
+        assert!(matches!(
+            extract_app11_jumbf(&short_jp),
+            Err(App11Error::TruncatedPacket { offset: 2 })
+        ));
+        assert!(matches!(
+            strip_app11_markers(&short_jp),
+            Err(App11Error::TruncatedPacket { offset: 2 })
+        ));
     }
 }

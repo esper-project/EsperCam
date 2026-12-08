@@ -1010,15 +1010,19 @@ pub fn merge_reencoded_video_preserve_audio(
 ) -> Result<Vec<u8>, BmffError> {
     let init_info = parse_init_tracks(init_bytes);
 
-    let Ok(re_boxes) = parse_sequential(reencoded_video_fragment) else {
-        return Ok(reencoded_video_fragment.to_vec());
-    };
-    let Some(re_moof) = re_boxes.iter().find(|b| b.fourcc() == FourCc::MOOF) else {
-        return Ok(reencoded_video_fragment.to_vec());
-    };
-    let Some(re_mdat) = re_boxes.iter().find(|b| b.fourcc() == FourCc::MDAT) else {
-        return Ok(reencoded_video_fragment.to_vec());
-    };
+    let re_boxes = parse_sequential(reencoded_video_fragment)?;
+    let re_moof = re_boxes
+        .iter()
+        .find(|b| b.fourcc() == FourCc::MOOF)
+        .ok_or_else(|| {
+            BmffError::MalformedFragment("Missing 'moof' box in re-encoded video fragment".into())
+        })?;
+    let re_mdat = re_boxes
+        .iter()
+        .find(|b| b.fourcc() == FourCc::MDAT)
+        .ok_or_else(|| {
+            BmffError::MalformedFragment("Missing 'mdat' box in re-encoded video fragment".into())
+        })?;
 
     let re_mdat_payload_start = re_mdat
         .header

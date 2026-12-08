@@ -258,7 +258,7 @@ pub fn summarize_reports(
     }
 }
 
-/// Generates a concise court-admissible summary string for a single Leaf 0 payload.
+/// Generates a concise verification summary string for a single Leaf 0 payload.
 pub fn generate_physical_context_summary(payload: &Leaf0Payload) -> String {
     let Ok(flags) = payload.decode_flags() else {
         return "Layer 1 Leaf 0 flags invalid.".to_string();

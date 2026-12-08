@@ -27,12 +27,71 @@ pub mod bstr_vec {
         let len = d
             .array()?
             .ok_or_else(|| minicbor::decode::Error::message("indefinite array not allowed"))?;
-        let mut res = Vec::with_capacity(len as usize);
+        let mut res = Vec::with_capacity((len as usize).min(64));
         for _ in 0..len {
             let b = d.bytes()?;
             res.push(b.to_vec());
         }
         Ok(res)
+    }
+}
+
+pub mod canonical_opt_str_map {
+    use super::*;
+
+    pub fn is_nil(map_opt: &Option<BTreeMap<String, String>>) -> bool {
+        map_opt.is_none()
+    }
+
+    pub fn nil() -> Option<BTreeMap<String, String>> {
+        None
+    }
+
+    pub fn encode<C, W: Write>(
+        map_opt: &Option<BTreeMap<String, String>>,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match map_opt {
+            None => {
+                e.null()?;
+                Ok(())
+            }
+            Some(map) => {
+                let mut entries: Vec<(&String, &String)> = map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| {
+                    a.len()
+                        .cmp(&b.len())
+                        .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+                });
+                e.map(entries.len() as u64)?;
+                for (k, v) in entries {
+                    e.str(k)?;
+                    e.str(v)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn decode<'b, C>(
+        d: &mut Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Option<BTreeMap<String, String>>, minicbor::decode::Error> {
+        if d.datatype()? == minicbor::data::Type::Null {
+            d.null()?;
+            return Ok(None);
+        }
+        let len = d
+            .map()?
+            .ok_or_else(|| minicbor::decode::Error::message("indefinite map not allowed"))?;
+        let mut map = BTreeMap::new();
+        for _ in 0..len {
+            let k = d.str()?.to_string();
+            let v = d.str()?.to_string();
+            map.insert(k, v);
+        }
+        Ok(Some(map))
     }
 }
 
@@ -241,8 +300,8 @@ pub struct DkTable {
 
 /// Layer 1 to Layer 2 handoff commitment for a segment.
 ///
-/// Contains the segment index (big-endian uint32) and the 32-byte Merkle Segment Root.
-/// docs/format/cddl/esper-v1.cddl defines the wire handoff as a 36-byte big-endian struct.
+/// Contains the segment index (big-endian uint32) and the 32-byte Merkle Segment Root
+/// as an internal Layer 1 -> Layer 2 36-byte big-endian handoff struct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(map)]
 pub struct L1ToL2Commit {
@@ -355,7 +414,7 @@ pub struct EsperManifest {
     pub redacted_leaves: Option<Vec<RedactedLeafEntry>>,
     #[n(6)]
     pub t_max_receipt: Option<TMaxReceipt>,
-    #[n(7)]
+    #[cbor(n(7), with = "canonical_opt_str_map")]
     pub diagnostics: Option<BTreeMap<String, String>>,
 }
 
@@ -375,4 +434,6 @@ pub struct SidecarJournalEntry {
     pub t_max_receipt: Option<TMaxReceipt>,
     #[n(5)]
     pub device_model: Option<String>,
+    #[cbor(n(6), with = "minicbor::bytes")]
+    pub session_id: Option<[u8; 16]>,
 }

@@ -151,6 +151,47 @@ mod tests {
     }
 
     #[test]
+    fn test_embed_manifest_in_fmp4_is_idempotent_replaces_existing_uuid() {
+        // Minimal synthetic fMP4: ftyp (16 bytes) + moov (8 bytes)
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(b"isom");
+        mp4.extend_from_slice(&[0u8; 4]);
+        mp4.extend_from_slice(&8u32.to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+
+        let mut builder1 = ManifestBuilder::new([0x22; 16], make_test_anchor());
+        builder1.add_segment(make_test_chain_record(1), make_test_disclosure(1));
+        let manifest1 = builder1.build();
+
+        let embedded1 = embed_manifest_in_fmp4(&mp4, &manifest1).unwrap();
+        let embedded1_repeat = embed_manifest_in_fmp4(&embedded1, &manifest1).unwrap();
+        assert_eq!(embedded1, embedded1_repeat);
+
+        // Re-embedding with an updated manifest replaces the existing Esper uuid box cleanly.
+        let mut builder2 = ManifestBuilder::new([0x23; 16], make_test_anchor());
+        builder2.add_segment(make_test_chain_record(1), make_test_disclosure(1));
+        builder2.add_segment(make_test_chain_record(2), make_test_disclosure(2));
+        let manifest2 = builder2.build();
+
+        let embedded2 = embed_manifest_in_fmp4(&embedded1, &manifest2).unwrap();
+        let extracted = extract_manifest_from_fmp4(&embedded2).unwrap();
+        assert_eq!(extracted.session_id, manifest2.session_id);
+        assert_eq!(extracted.chain_records.len(), 2);
+
+        // Duplicate top-level Esper uuid boxes already in the container must still fail closed.
+        let mut dup = embedded1.clone();
+        let cbor1 = serialize_manifest(&manifest1).unwrap();
+        let jumbf1 = esper_jumbf::wrap_jumbf_manifest(&cbor1);
+        esper_bmff::append_esper_uuid(&mut dup, &jumbf1);
+        assert!(matches!(
+            embed_manifest_in_fmp4(&dup, &manifest2),
+            Err(ManifestError::Bmff(_))
+        ));
+    }
+
+    #[test]
     fn test_to_compact_manifest_preserves_dk_table_on_redacted_segments() {
         let anchor = make_test_anchor();
         let session_id = [0x33; 16];

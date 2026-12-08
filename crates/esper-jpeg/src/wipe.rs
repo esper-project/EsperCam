@@ -1,4 +1,4 @@
-//! Lossless MCU Wipe Redaction in the Quantized DCT Domain (ITU-T T.81; JPG-03, F-17).
+//! Lossless MCU Wipe Redaction in the Quantized DCT Domain (ITU-T T.81).
 //!
 //! Redacts selected 8x8 grid tiles by zeroing DC=0 (mid-gray) and AC=0 over the tile's disjoint
 //! MCU range while preserving untouched neighbor tile DCT coefficients and 32-byte SHA-256
@@ -17,6 +17,12 @@ pub enum WipeError {
     InvalidTileIndex { tile_index: u8 },
     #[error("Missing standard Huffman tables in JPEG stream")]
     MissingHuffmanTables,
+    #[error("Unsupported JPEG sample precision {precision} (expected 8-bit baseline)")]
+    UnsupportedPrecision { precision: u8 },
+    #[error("Unsupported JPEG component count {count} (expected 1..=4)")]
+    UnsupportedComponentCount { count: usize },
+    #[error("Unencodable Huffman symbol 0x{symbol:02X} for standard 8-bit Annex K tables")]
+    UnencodableSymbol { symbol: u8 },
 }
 
 /// Bit-level stream writer for encoding entropy scan data with 0xFF 0x00 byte stuffing.
@@ -126,9 +132,13 @@ impl HuffmanEncoder {
     }
 
     #[inline]
-    pub fn encode_symbol(&self, sym: u8, writer: &mut BitWriter) {
+    pub fn encode_symbol(&self, sym: u8, writer: &mut BitWriter) -> Result<(), WipeError> {
         let (code, len) = self.code_table[sym as usize];
+        if len == 0 {
+            return Err(WipeError::UnencodableSymbol { symbol: sym });
+        }
         writer.write_bits(code, len);
+        Ok(())
     }
 }
 
@@ -191,14 +201,17 @@ fn encode_dct_block(
     dc_enc: &HuffmanEncoder,
     ac_enc: &HuffmanEncoder,
     writer: &mut BitWriter,
-) {
+) -> Result<(), WipeError> {
     // 1. DC coefficient
     let dc_val = block.coeffs[0];
     let dc_diff = dc_val.wrapping_sub(*last_dc);
     *last_dc = dc_val;
 
     let (dc_cat, dc_bits) = get_category_and_bits(dc_diff);
-    dc_enc.encode_symbol(dc_cat, writer);
+    if dc_cat > 11 {
+        return Err(WipeError::UnencodableSymbol { symbol: dc_cat });
+    }
+    dc_enc.encode_symbol(dc_cat, writer)?;
     if dc_cat > 0 {
         writer.write_bits(dc_bits, dc_cat);
     }
@@ -214,13 +227,17 @@ fn encode_dct_block(
         } else {
             // Emit ZRL (0xF0) for runs >= 16
             while zero_run >= 16 {
-                ac_enc.encode_symbol(0xF0, writer);
+                ac_enc.encode_symbol(0xF0, writer)?;
                 zero_run -= 16;
             }
 
             let (cat, bits) = get_category_and_bits(val);
+            if cat > 10 {
+                let sym = (zero_run << 4) | (cat & 0x0F);
+                return Err(WipeError::UnencodableSymbol { symbol: sym });
+            }
             let rs = (zero_run << 4) | cat;
-            ac_enc.encode_symbol(rs, writer);
+            ac_enc.encode_symbol(rs, writer)?;
             writer.write_bits(bits, cat);
             zero_run = 0;
         }
@@ -228,8 +245,9 @@ fn encode_dct_block(
 
     // If trailing zeros remain, emit EOB (0x00)
     if zero_run > 0 {
-        ac_enc.encode_symbol(0x00, writer);
+        ac_enc.encode_symbol(0x00, writer)?;
     }
+    Ok(())
 }
 
 /// Perform lossless MCU wipe redaction on specified tiles.
@@ -245,8 +263,17 @@ pub fn wipe_tiles_lossless(original_jpeg: &[u8], wiped_tiles: &[u8]) -> Result<V
         }
     }
 
-    // 1. Extract DCT coefficients
+    // 1. Extract DCT coefficients and verify 8-bit baseline compatibility with standard Annex K tables
     let mut dct_image = extract_dct_coefficients(original_jpeg)?;
+    if dct_image.header.precision != 8 {
+        return Err(WipeError::UnsupportedPrecision {
+            precision: dct_image.header.precision,
+        });
+    }
+    let comp_count = dct_image.header.components.len();
+    if !(1..=4).contains(&comp_count) {
+        return Err(WipeError::UnsupportedComponentCount { count: comp_count });
+    }
 
     // 2. Zero coefficients in disjoint MCU range for wiped tiles
     let grid = compute_disjoint_grid_mcus(dct_image.header.mcu_cols, dct_image.header.mcu_rows);
@@ -287,7 +314,7 @@ pub fn wipe_tiles_lossless(original_jpeg: &[u8], wiped_tiles: &[u8]) -> Result<V
             };
 
             for block in blocks {
-                encode_dct_block(block, &mut last_dc[comp_idx], dc_enc, ac_enc, &mut writer);
+                encode_dct_block(block, &mut last_dc[comp_idx], dc_enc, ac_enc, &mut writer)?;
             }
         }
     }
@@ -465,7 +492,8 @@ mod tests {
                     (&dc_chroma, &ac_chroma)
                 };
                 for block in blocks {
-                    encode_dct_block(block, &mut last_dc[comp_idx], dc_enc, ac_enc, &mut writer);
+                    encode_dct_block(block, &mut last_dc[comp_idx], dc_enc, ac_enc, &mut writer)
+                        .unwrap();
                 }
             }
         }
@@ -534,7 +562,45 @@ mod tests {
         let dc_enc = standard_dc_luma_encoder();
         let ac_enc = standard_ac_luma_encoder();
         let mut writer = BitWriter::new();
-        encode_dct_block(&block, &mut last_dc, &dc_enc, &ac_enc, &mut writer);
+        encode_dct_block(&block, &mut last_dc, &dc_enc, &ac_enc, &mut writer).unwrap();
         assert_eq!(last_dc, i16::MIN);
+    }
+
+    #[test]
+    fn test_wipe_rejects_unencodable_dc_ac_categories_and_non_8bit_precision() {
+        let dc_enc = standard_dc_luma_encoder();
+        let ac_enc = standard_ac_luma_encoder();
+
+        // 1. DC difference reaching category 12 (diff = 2048) must fail closed
+        let mut dc_block = DctBlock::default();
+        dc_block.coeffs[0] = 2048;
+        let mut last_dc = 0;
+        let mut writer = BitWriter::new();
+        assert!(matches!(
+            encode_dct_block(&dc_block, &mut last_dc, &dc_enc, &ac_enc, &mut writer),
+            Err(WipeError::UnencodableSymbol { symbol: 12 })
+        ));
+
+        // 2. AC coefficient reaching category 11 (val = 1024) must fail closed
+        let mut ac_block = DctBlock::default();
+        ac_block.coeffs[1] = 1024;
+        let mut last_dc2 = 0;
+        let mut writer2 = BitWriter::new();
+        assert!(matches!(
+            encode_dct_block(&ac_block, &mut last_dc2, &dc_enc, &ac_enc, &mut writer2),
+            Err(WipeError::UnencodableSymbol { .. })
+        ));
+
+        // 3. Precision != 8 in SOF0 must fail closed in wipe_tiles_lossless
+        let mut jpeg_12bit = crate::dct::build_synthetic_baseline_jpeg(64, 64);
+        let sof0_pos = jpeg_12bit
+            .windows(2)
+            .position(|w| w == [0xFF, crate::marker::MARKER_SOF0])
+            .unwrap();
+        jpeg_12bit[sof0_pos + 4] = 12;
+        assert!(matches!(
+            wipe_tiles_lossless(&jpeg_12bit, &[1]),
+            Err(WipeError::UnsupportedPrecision { precision: 12 })
+        ));
     }
 }

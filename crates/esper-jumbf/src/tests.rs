@@ -191,25 +191,93 @@ fn test_label_missing_null_terminator() {
 }
 
 #[test]
-fn test_alternative_content_box_types() {
+fn test_strict_content_box_types_and_trailing_or_extra_boxes_rejected() {
     let desc = JumbfDescription::new_esper(Some("esper/manifest"));
     let desc_bytes = desc.to_box_bytes();
 
-    // 1. Content box as TYPE_FREE
-    let free_payload = b"free_box_manifest";
-    let free_box = write_box(&TYPE_FREE, free_payload);
-    let mut super_payload = desc_bytes.clone();
-    super_payload.extend_from_slice(&free_box);
-    let superbox1 = write_box(&TYPE_JUMB, &super_payload);
-    assert_eq!(extract_jumbf_manifest(&superbox1).unwrap(), free_payload);
+    // 1. Unexpected content box types (TYPE_FREE, "xml ") must fail closed
+    let free_box = write_box(&TYPE_FREE, b"free_box_manifest");
+    let super_free = write_box(&TYPE_JUMB, &[desc_bytes.as_slice(), &free_box].concat());
+    assert!(matches!(
+        extract_jumbf_manifest(&super_free),
+        Err(JumbfError::UnexpectedBoxType {
+            expected: "cbor",
+            ..
+        })
+    ));
 
-    // 2. Content box as custom box
-    let custom_payload = b"custom_box_payload";
-    let custom_box = write_box(b"xml ", custom_payload);
-    let mut super_payload2 = desc_bytes;
-    super_payload2.extend_from_slice(&custom_box);
-    let superbox2 = write_box(&TYPE_JUMB, &super_payload2);
-    assert_eq!(extract_jumbf_manifest(&superbox2).unwrap(), custom_payload);
+    let custom_box = write_box(b"xml ", b"custom_box_payload");
+    let super_xml = write_box(&TYPE_JUMB, &[desc_bytes.as_slice(), &custom_box].concat());
+    assert!(matches!(
+        extract_jumbf_manifest(&super_xml),
+        Err(JumbfError::UnexpectedBoxType {
+            expected: "cbor",
+            ..
+        })
+    ));
+
+    // 2. Content box as TYPE_UUID: valid Esper UUID prefix succeeds; <16 bytes or wrong UUID fails
+    let mut uuid_content = ESPER_JUMBF_UUID.to_vec();
+    uuid_content.extend_from_slice(b"cbor_inner");
+    let uuid_box = write_box(&TYPE_UUID, &uuid_content);
+    let super_uuid = write_box(&TYPE_JUMB, &[desc_bytes.as_slice(), &uuid_box].concat());
+    assert_eq!(extract_jumbf_manifest(&super_uuid).unwrap(), b"cbor_inner");
+
+    let short_uuid_box = write_box(&TYPE_UUID, b"short");
+    let super_short_uuid = write_box(
+        &TYPE_JUMB,
+        &[desc_bytes.as_slice(), &short_uuid_box].concat(),
+    );
+    assert!(matches!(
+        extract_jumbf_manifest(&super_short_uuid),
+        Err(JumbfError::TruncatedBox {
+            needed: 16,
+            available: 5
+        })
+    ));
+
+    // 3. Trailing bytes in jumd payload fail closed
+    let mut jumd_with_trailing = ESPER_JUMBF_UUID.to_vec();
+    jumd_with_trailing.push(0x00); // toggle = 0 (no label/id/sig)
+    jumd_with_trailing.extend_from_slice(b"extra");
+    assert!(matches!(
+        JumbfDescription::parse_payload(&jumd_with_trailing),
+        Err(JumbfError::TrailingBytes { trailing: 5 })
+    ));
+
+    // 4. Trailing bytes after jumb box fail closed
+    let mut with_trailing = wrap_jumbf_manifest(b"payload");
+    with_trailing.extend_from_slice(&[0xDE, 0xAD]);
+    assert!(matches!(
+        JumbfBox::from_bytes(&with_trailing),
+        Err(JumbfError::TrailingBytes { trailing: 2 })
+    ));
+    assert!(matches!(
+        extract_jumbf_manifest(&with_trailing),
+        Err(JumbfError::TrailingBytes { trailing: 2 })
+    ));
+
+    // 5. Extra child boxes in jumb superbox fail closed
+    let cbor_box = write_box(&TYPE_CBOR, b"payload");
+    let extra_box = write_box(&TYPE_FREE, b"extra");
+    let super_extra = write_box(
+        &TYPE_JUMB,
+        &[desc_bytes.as_slice(), &cbor_box, &extra_box].concat(),
+    );
+    assert!(matches!(
+        JumbfBox::from_bytes(&super_extra),
+        Err(JumbfError::ExtraChildBoxes {
+            expected: 2,
+            found: 3
+        })
+    ));
+    assert!(matches!(
+        extract_jumbf_manifest(&super_extra),
+        Err(JumbfError::ExtraChildBoxes {
+            expected: 2,
+            found: 3
+        })
+    ));
 }
 
 #[test]

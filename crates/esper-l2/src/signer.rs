@@ -75,6 +75,28 @@ impl MockHardwareSigner {
         )
     }
 
+    /// Creates a deterministic mock hybrid signer (`CRYPTO_SUITE_P256_SW_MLDSA`) from fixed 32-byte seeds.
+    pub fn new_hybrid_deterministic(
+        p256_seed: [u8; 32],
+        mldsa_seed: [u8; 32],
+    ) -> Result<Self, SignerError> {
+        let p256_key = P256SigningKey::from_bytes((&p256_seed).into())
+            .map_err(|e| SignerError::Other(format!("Invalid deterministic P-256 seed: {e}")))?;
+        let mut seed_buf = ml_dsa::B32::default();
+        seed_buf.as_mut_slice().copy_from_slice(&mldsa_seed);
+        let mldsa_key = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_buf);
+        seed_buf.as_mut_slice().zeroize();
+
+        Ok(Self {
+            suite: CRYPTO_SUITE_P256_SW_MLDSA,
+            p256_key: Some(p256_key),
+            mldsa_key: Some(mldsa_key),
+            cert_type: SIGNER_CERT_APP_ATTEST,
+            cert_bytes: b"ESPER-MOCK-HYBRID-APP-ATTEST-CERTIFICATE".to_vec(),
+            destroyed: false,
+        })
+    }
+
     /// Creates a mock signer for the specified crypto suite.
     pub fn for_suite(suite: u32) -> Self {
         Self::new(

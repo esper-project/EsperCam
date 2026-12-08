@@ -26,8 +26,10 @@ struct EsperCamApp: App {
         }
     }
 
+    /// Pre-fetches a production RFC 3161 `T_min` token (`isTestMode: false`, never caching offline
+    /// test tokens) and drains any queued `T_max` receipts via shared Keychain / `EsperStorageManager` state.
     private func refreshTimeTokens() async {
-        await securityManager.prefetchTMinIfNeeded()
+        await securityManager.prefetchTMinIfNeeded(isTestMode: false)
         await storageManager.processPendingTMaxQueue(securityManager: securityManager)
     }
 }

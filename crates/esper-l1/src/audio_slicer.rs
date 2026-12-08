@@ -94,7 +94,7 @@ pub fn slice_pcm(
         .checked_mul(usize::from(bytes_per_sample))
         .ok_or_else(|| AudioSliceError::InvalidParameters("Frame size overflow".into()))?;
 
-    if pcm_bytes.len() % bytes_per_frame != 0 {
+    if !pcm_bytes.len().is_multiple_of(bytes_per_frame) {
         return Err(AudioSliceError::BufferMisaligned);
     }
 

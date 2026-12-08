@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://esper.dev/schema/v1/verification-report.json",
+  "$id": "https://raw.githubusercontent.com/StanWski/EsperCam/main/docs/format/json-schema/verification-report.json",
   "title": "Esper Verification Report",
   "description": "Normative JSON Schema for the EsperCam (Esper v1 / Layer 1 esper-l1-v1) verifier output report.",
   "type": "object",
@@ -51,8 +51,8 @@
       "type": "array",
       "minItems": 24,
       "maxItems": 24,
-      "items": { "type": "integer", "minimum": 0, "maximum": 2 },
-      "description": "Signed 6x4 spatial tile planarity map (0=UNOBSERVABLE, 1=PLANAR, 2=DEPTH_STEP)."
+      "items": { "type": "integer", "minimum": 0, "maximum": 3 },
+      "description": "Signed 6x4 spatial tile planarity map (0=UNOBSERVABLE, 1=PLANAR, 2=DEPTH_STEP, 3=RESERVED)."
     },
     "eval_result": {
       "type": "object",
@@ -213,7 +213,7 @@
         "t_min": {
           "type": "integer",
           "minimum": 0,
-          "description": "Unix timestamp in milliseconds for lower time bound."
+          "description": "Unix timestamp in milliseconds for lower time bound (reflects the unverified anchor capture_start_unix_ms whenever verified_offline is false)."
         },
         "t_min_iso": {
           "type": ["string", "null"],
@@ -261,11 +261,11 @@
           },
           "redacted_tiles": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0, "maximum": 63 }
+            "items": { "type": "integer", "minimum": 1, "maximum": 64 }
           },
           "redacted_audio_slices": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0, "maximum": 20 }
+            "items": { "type": "integer", "minimum": 0, "maximum": 19 }
           },
           "raw_bytes_redacted": {
             "type": "boolean"
@@ -279,7 +279,7 @@
     },
     "telemetry_evaluation": {
       "type": "object",
-      "description": "Optional Layer 1 esper-l1-v1 session evaluation separating REE physical telemetry from Layer 0/Layer 2 cryptographic proofs.",
+      "description": "Optional Layer 1 esper-l1-v1 session evaluation separating REE physical telemetry from Layer 2 cryptographic proofs.",
       "required": [
         "rule_set_id",
         "trust_note",
@@ -426,7 +426,7 @@
     },
     "session_id": {
       "type": "string",
-      "description": "Hex-encoded SHA-256 Anchor_TBS session identifier."
+      "description": "Hex-encoded 128-bit session identifier (32 hex characters)."
     },
     "segment_count": {
       "type": "integer",

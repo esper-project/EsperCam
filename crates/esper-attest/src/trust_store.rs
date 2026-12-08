@@ -18,6 +18,17 @@ impl TrustStore {
 
     /// Validates the signer certificate and determines the root of trust, identity mode,
     /// and post-quantum protection level.
+    ///
+    /// # Current Implementation Behavior
+    /// - Software mock certificates (`cert_type = 0` or `255`, or `ESPER-MOCK`/`MOCK` prefix)
+    ///   are permitted only when `allow_test_roots` is `true`.
+    /// - `cert_type = 1` (Apple App Attest) parses the CBOR envelope and `authData` and rejects
+    ///   development AAGUIDs when `allow_test_roots` is `false`. Because Apple App Attestation Root
+    ///   CA X.509 signature-chain verification and hardware public-key nonce binding are not yet
+    ///   implemented, `cert_type = 1` fails closed when `allow_test_roots` is `false`, and
+    ///   returns `HardwareTrustRoot::UnknownUntrusted` when `allow_test_roots` is `true`.
+    /// - `cert_type = 2`, `3`, and `16` always fail closed (unless matched as explicit mock test
+    ///   certificates above) until their cryptographic chain verification is implemented.
     pub fn validate_signer_cert(
         &self,
         profile_id: u32,
@@ -69,7 +80,7 @@ impl TrustStore {
             });
         }
 
-        // Real certificate validation paths (App Attest, KeyAttest, Blind CA)
+        // Certificate validation paths (fail closed until full cryptographic chain verification is implemented)
         match cert_type {
             1 => {
                 // Apple App Attest (fail-closed)
@@ -84,7 +95,7 @@ impl TrustStore {
                     AttestError::InvalidCertificate(format!("Malformed App Attest envelope: {e:?}"))
                 })?;
 
-                // Parse authenticator data and reject development environment unless test roots permitted
+                // Parse authenticator data
                 let auth = ParsedAuthData::parse(&env.auth_data).map_err(|e| {
                     AttestError::InvalidCertificate(format!(
                         "Malformed authData in App Attest envelope: {e:?}"
@@ -97,36 +108,21 @@ impl TrustStore {
                     ));
                 }
 
+                if !self.allow_test_roots {
+                    return Err(AttestError::UntrustedRoot(
+                        "Apple App Attest X.509 certificate-chain verification is not yet implemented (use --allow-test-roots for local development)".into(),
+                    ));
+                }
+
                 Ok(TrustVerification {
-                    hardware_trust_root: HardwareTrustRoot::AppleSepAttested,
+                    hardware_trust_root: HardwareTrustRoot::UnknownUntrusted,
                     identity_mode,
                     pq_protection,
                 })
             }
-            2 => {
-                // Android KeyAttest StrongBox
-                Ok(TrustVerification {
-                    hardware_trust_root: HardwareTrustRoot::AndroidStrongboxAttested,
-                    identity_mode,
-                    pq_protection,
-                })
-            }
-            3 => {
-                // Dedicated TPM
-                Ok(TrustVerification {
-                    hardware_trust_root: HardwareTrustRoot::DedicatedTpmAttested,
-                    identity_mode,
-                    pq_protection,
-                })
-            }
-            16 => {
-                // RFC 9474 Blind Certificate
-                Ok(TrustVerification {
-                    hardware_trust_root: HardwareTrustRoot::AppleSepAttested,
-                    identity_mode: IdentityMode::BlindHardwareBatchVerified,
-                    pq_protection,
-                })
-            }
+            2 | 3 | 16 => Err(AttestError::UntrustedRoot(format!(
+                "Signer certificate type {cert_type} cryptographic verification is not yet implemented"
+            ))),
             _ => Err(AttestError::UntrustedRoot(format!(
                 "Unsupported signer certificate type: {cert_type}"
             ))),
@@ -278,11 +274,11 @@ mod tests {
         );
         assert!(res.is_ok());
         let ver = res.unwrap();
-        assert_eq!(ver.hardware_trust_root, HardwareTrustRoot::AppleSepAttested);
+        assert_eq!(ver.hardware_trust_root, HardwareTrustRoot::UnknownUntrusted);
     }
 
     #[test]
-    fn test_app_attest_prod_environment_accepted_always() {
+    fn test_app_attest_prod_environment_fails_closed_without_x509_verification() {
         let store_strict = TrustStore::new(false);
         let prod_cbor = make_test_envelope_cbor(AAGUID_APP_ATTEST_PROD);
 
@@ -293,8 +289,45 @@ mod tests {
             &prod_cbor,
             b"pubkey",
         );
-        assert!(res.is_ok());
-        let ver = res.unwrap();
-        assert_eq!(ver.hardware_trust_root, HardwareTrustRoot::AppleSepAttested);
+        assert!(
+            matches!(res, Err(AttestError::UntrustedRoot(ref msg)) if msg.contains("X.509")),
+            "Strict store must fail closed without X.509 verification, got {res:?}"
+        );
+
+        let store_dev = TrustStore::new(true);
+        let res_dev = store_dev.validate_signer_cert(
+            PROFILE_STANDARD,
+            CRYPTO_SUITE_P256_SW_MLDSA,
+            1,
+            &prod_cbor,
+            b"pubkey",
+        );
+        assert!(res_dev.is_ok());
+        assert_eq!(
+            res_dev.unwrap().hardware_trust_root,
+            HardwareTrustRoot::UnknownUntrusted
+        );
+    }
+
+    #[test]
+    fn test_unimplemented_cert_types_fail_closed() {
+        for allow_test in [false, true] {
+            let store = TrustStore::new(allow_test);
+            for cert_type in [2u32, 3u32, 16u32] {
+                for cert_bytes in [&[][..], b"arbitrary-bytes"] {
+                    let res = store.validate_signer_cert(
+                        PROFILE_STANDARD,
+                        CRYPTO_SUITE_P256_SW_MLDSA,
+                        cert_type,
+                        cert_bytes,
+                        b"pubkey",
+                    );
+                    assert!(
+                        matches!(res, Err(AttestError::UntrustedRoot(_))),
+                        "cert_type={cert_type} allow_test={allow_test} must fail closed, got {res:?}"
+                    );
+                }
+            }
+        }
     }
 }

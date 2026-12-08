@@ -9,10 +9,11 @@ use esper_jumbf::extract_jumbf_manifest;
 use esper_l2::verify::{verify_anchor_signatures, verify_segment_record};
 use esper_manifest::deserialize_manifest;
 use esper_types::{
-    CanonicalCbor, EsperManifest, FLAG_CHECKPOINT, FLAG_FINAL, SPEC_VERSION, TAG_CHAIN,
+    CanonicalCbor, EsperManifest, FLAG_CHECKPOINT, FLAG_FINAL, MEDIA_TYPE_JPEG, MEDIA_TYPE_VIDEO,
+    SPEC_VERSION, SPEC_VERSION_U8, TAG_CHAIN,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Callback trait for decoding fMP4 fragments into planar frames during tolerant verification (ADR-005).
 pub trait FrameDecoder: Send + Sync {
@@ -118,6 +119,16 @@ pub fn verify_manifest_and_media_with_decoder(
     let trust_store = TrustStore::new(allow_test_roots);
     let anchor = &manifest.session_anchor;
 
+    if manifest.spec_version != SPEC_VERSION_U8 || anchor.spec_version != SPEC_VERSION_U8 {
+        return failure_report(
+            AuthenticityStatus::TamperedInvalid,
+            format!(
+                "Unsupported spec_version (manifest={}, anchor={}, expected={})",
+                manifest.spec_version, anchor.spec_version, SPEC_VERSION_U8
+            ),
+        );
+    }
+
     // Validate certificate with TrustStore
     let trust_ver = match trust_store.validate_signer_cert(
         anchor.profile_id,
@@ -201,6 +212,16 @@ pub fn verify_manifest_and_media_with_decoder(
             return failure_report(
                 AuthenticityStatus::TamperedInvalid,
                 format!("Segment {} verification failed: {e}", record.segment_index),
+            );
+        }
+
+        if (record.flags & FLAG_FINAL != 0) && (i + 1 != manifest.chain_records.len()) {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!(
+                    "FLAG_FINAL set prematurely on non-final segment {}",
+                    record.segment_index
+                ),
             );
         }
 
@@ -323,6 +344,10 @@ pub fn verify_manifest_and_media_with_decoder(
                 );
             }
 
+            if let Err(err) = validate_manifest_redacted_leaves(manifest, false) {
+                return failure_report(AuthenticityStatus::TamperedInvalid, err);
+            }
+
             for (idx, (record, disclosure)) in manifest
                 .chain_records
                 .iter()
@@ -405,7 +430,7 @@ pub fn verify_manifest_and_media_with_decoder(
                         );
                     }
                 } else {
-                    // Path B: Redacted video segment (VER-04)
+                    // Path B: Redacted video segment
                     any_segment_redacted = true;
 
                     let dk_table = match &disclosure.dk_table {
@@ -428,6 +453,15 @@ pub fn verify_manifest_and_media_with_decoder(
                                 "Invalid DkTable size in segment {}: expected 64, got {}",
                                 record.segment_index,
                                 dk_table.tiles.len()
+                            ),
+                        );
+                    }
+                    if dk_table.media_type != MEDIA_TYPE_VIDEO {
+                        return failure_report(
+                            AuthenticityStatus::TamperedInvalid,
+                            format!(
+                                "Invalid DkTable media_type {} in video segment {} (expected {})",
+                                dk_table.media_type, record.segment_index, MEDIA_TYPE_VIDEO
                             ),
                         );
                     }
@@ -566,7 +600,18 @@ pub fn verify_manifest_and_media_with_decoder(
 
                     for (k, decoded_digest) in decoded_digests.iter().enumerate() {
                         let k_u8 = k as u8;
-                        if !authorized_redacted_tile_leaves.contains_key(&k_u8) {
+                        if authorized_redacted_tile_leaves.contains_key(&k_u8) {
+                            if !dk_table.tiles[k].is_empty() {
+                                return failure_report(
+                                    AuthenticityStatus::TamperedInvalid,
+                                    format!(
+                                        "Redacted tile {} in segment {} leaked plaintext digest in DkTable",
+                                        k + 1,
+                                        record.segment_index
+                                    ),
+                                );
+                            }
+                        } else {
                             let orig_digest_slice = &dk_table.tiles[k];
                             if orig_digest_slice.len() != 24 {
                                 return failure_report(
@@ -601,71 +646,17 @@ pub fn verify_manifest_and_media_with_decoder(
                         }
                     }
 
-                    // Verify seed tree / punctured seed tree
-                    if let Some(seed) = disclosure.salt_disclosure.seed {
-                        let salts = derive_all_salts(&seed);
-                        let leaf_0 = leaf_hash(&salts[0], &disclosure.scorecard);
-                        let branch_a = node_hash(&leaf_0, &orig_leaf_1);
-
-                        let mut leaves = [[0u8; 32]; 86];
-                        leaves[0] = leaf_0;
-                        leaves[1] = orig_leaf_1;
-
-                        for k in 0..64 {
-                            let k_u8 = k as u8;
-                            let expected_leaf_hash = leaf_hash(&salts[k + 2], &dk_table.tiles[k]);
-                            if let Some(&declared_hash) = authorized_redacted_tile_leaves.get(&k_u8)
-                            {
-                                if declared_hash != expected_leaf_hash {
-                                    return failure_report(
-                                        AuthenticityStatus::TamperedInvalid,
-                                        format!("Redacted tile leaf {} hash mismatch in redacted_leaves", k + 2),
-                                    );
-                                }
-                                leaves[k + 2] = declared_hash;
-                            } else {
-                                leaves[k + 2] = expected_leaf_hash;
-                            }
-                        }
-
-                        for m in 0..20 {
-                            let m_u8 = m as u8;
-                            if let Some(&declared_hash) =
-                                authorized_redacted_audio_leaves.get(&m_u8)
-                            {
-                                leaves[m + 66] = declared_hash;
-                            } else {
-                                leaves[m + 66] =
-                                    leaf_hash(&salts[m + 66], &current_audio_slices[m]);
-                            }
-                        }
-
-                        let grid_leaves: [[u8; 32]; 64] = std::array::from_fn(|i| leaves[i + 2]);
-                        let grid_root = perfect_tree_64(&grid_leaves);
-                        let audio_leaves: [[u8; 32]; 20] = std::array::from_fn(|i| leaves[i + 66]);
-                        let audio_root = rfc6962_tree_20(&audio_leaves);
-                        let expected_branch_b = node_hash(&grid_root, &audio_root);
-                        if expected_branch_b != branch_b {
-                            return failure_report(
-                                AuthenticityStatus::TamperedInvalid,
-                                format!(
-                                    "Branch B does not match DkTable digests in segment {}",
-                                    record.segment_index
-                                ),
-                            );
-                        }
-
-                        let computed_root = node_hash(&branch_a, &branch_b);
-                        if computed_root != record.segment_root {
-                            return failure_report(
-                                AuthenticityStatus::TamperedInvalid,
-                                format!(
-                                    "Redacted root mismatch against chain record in segment {}",
-                                    record.segment_index
-                                ),
-                            );
-                        }
-                    } else if let Some(nodes) = &disclosure.salt_disclosure.punctured_nodes {
+                    // Verify punctured seed tree (unpunctured root seed is forbidden on redacted segments)
+                    if disclosure.salt_disclosure.seed.is_some() {
+                        return failure_report(
+                            AuthenticityStatus::TamperedInvalid,
+                            format!(
+                                "Unpunctured root seed is forbidden in redacted segment {}",
+                                record.segment_index
+                            ),
+                        );
+                    }
+                    if let Some(nodes) = &disclosure.salt_disclosure.punctured_nodes {
                         let derived_salts = match esper_crypto::derive_disclosed_salts(nodes) {
                             Ok(s) => s,
                             Err(e) => {
@@ -907,6 +898,16 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
     let trust_store = TrustStore::new(allow_test_roots);
     let anchor = &manifest.session_anchor;
 
+    if manifest.spec_version != SPEC_VERSION_U8 || anchor.spec_version != SPEC_VERSION_U8 {
+        return failure_report(
+            AuthenticityStatus::TamperedInvalid,
+            format!(
+                "Unsupported spec_version (manifest={}, anchor={}, expected={})",
+                manifest.spec_version, anchor.spec_version, SPEC_VERSION_U8
+            ),
+        );
+    }
+
     // Validate certificate with TrustStore
     let trust_ver = match trust_store.validate_signer_cert(
         anchor.profile_id,
@@ -991,6 +992,16 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
             );
         }
 
+        if (record.flags & FLAG_FINAL != 0) && (i + 1 != manifest.chain_records.len()) {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!(
+                    "FLAG_FINAL set prematurely on non-final segment {}",
+                    record.segment_index
+                ),
+            );
+        }
+
         if (record.flags & FLAG_CHECKPOINT != 0) || (record.flags & FLAG_FINAL != 0) {
             checkpoints_verified += 1;
         }
@@ -1049,8 +1060,17 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
             ),
         );
     }
+    if disclosure.segment_index != record.segment_index {
+        return failure_report(
+            AuthenticityStatus::TamperedInvalid,
+            format!(
+                "Mismatched segment index: chain record has {}, disclosure has {}",
+                record.segment_index, disclosure.segment_index
+            ),
+        );
+    }
 
-    // Decode strict Leaf 0 physical telemetry CBOR (<= 55 bytes, RFC 8949 CDE)
+    // Decode strict Leaf 0 physical telemetry CBOR (<= 128 bytes, RFC 8949 CDE)
     if disclosure.scorecard.is_empty() {
         return failure_report(
             AuthenticityStatus::TamperedInvalid,
@@ -1109,6 +1129,10 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
         }
     };
 
+    if let Err(err) = validate_manifest_redacted_leaves(&manifest, true) {
+        return failure_report(AuthenticityStatus::TamperedInvalid, err);
+    }
+
     let mut redaction_map = Vec::new();
     let has_redacted_leaves = manifest
         .redacted_leaves
@@ -1116,7 +1140,9 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
         .map(|l| !l.is_empty())
         .unwrap_or(false);
 
-    let is_redacted = has_redacted_leaves || disclosure.salt_disclosure.seed.is_none();
+    let is_redacted = has_redacted_leaves
+        || disclosure.salt_disclosure.seed.is_none()
+        || disclosure.salt_disclosure.punctured_nodes.is_some();
 
     let authenticity_status = if !is_redacted {
         // Path A: Unredacted photo
@@ -1148,24 +1174,40 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
 
         // Verify DCT tile digests against stripped JPEG if dk_table is present
         if let Some(dk_table) = &disclosure.dk_table {
-            if dk_table.tiles.len() == 64 {
-                match esper_jpeg::extract_tile_digests_from_jpeg(&stripped_jpeg) {
-                    Ok(extracted) => {
-                        for (k, expected) in dk_table.tiles.iter().enumerate() {
-                            if &extracted[k][..] != expected.as_slice() {
-                                return failure_report(
-                                    AuthenticityStatus::TamperedInvalid,
-                                    format!("Tile digest mismatch for tile {k}"),
-                                );
-                            }
+            if dk_table.media_type != MEDIA_TYPE_JPEG {
+                return failure_report(
+                    AuthenticityStatus::TamperedInvalid,
+                    format!(
+                        "Invalid DkTable media_type {} in photo disclosure (expected {})",
+                        dk_table.media_type, MEDIA_TYPE_JPEG
+                    ),
+                );
+            }
+            if dk_table.tiles.len() != 64 {
+                return failure_report(
+                    AuthenticityStatus::TamperedInvalid,
+                    format!(
+                        "Invalid DkTable size in photo disclosure: expected 64, got {}",
+                        dk_table.tiles.len()
+                    ),
+                );
+            }
+            match esper_jpeg::extract_tile_digests_from_jpeg(&stripped_jpeg) {
+                Ok(extracted) => {
+                    for (k, expected) in dk_table.tiles.iter().enumerate() {
+                        if &extracted[k][..] != expected.as_slice() {
+                            return failure_report(
+                                AuthenticityStatus::TamperedInvalid,
+                                format!("Tile digest mismatch for tile {k}"),
+                            );
                         }
                     }
-                    Err(e) => {
-                        return failure_report(
-                            AuthenticityStatus::TamperedInvalid,
-                            format!("Failed to extract tile digests: {e}"),
-                        );
-                    }
+                }
+                Err(e) => {
+                    return failure_report(
+                        AuthenticityStatus::TamperedInvalid,
+                        format!("Failed to extract tile digests: {e}"),
+                    );
                 }
             }
         }
@@ -1205,6 +1247,15 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
                 format!(
                     "Invalid DkTable size: expected 64, got {}",
                     dk_table.tiles.len()
+                ),
+            );
+        }
+        if dk_table.media_type != MEDIA_TYPE_JPEG {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!(
+                    "Invalid DkTable media_type {} in redacted photo disclosure (expected {})",
+                    dk_table.media_type, MEDIA_TYPE_JPEG
                 ),
             );
         }
@@ -1248,20 +1299,15 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
         let mut redacted_tiles = Vec::new();
         for (k, orig_digest) in dk_table.tiles.iter().enumerate() {
             let k_u8 = k as u8;
-            if &current_digests[k][..] != orig_digest.as_slice() {
-                // Security check 1: Cross-reference with manifest.redacted_leaves
-                if !authorized_redacted_tile_leaves.contains_key(&k_u8) {
+            if authorized_redacted_tile_leaves.contains_key(&k_u8) {
+                if !orig_digest.is_empty() {
                     return failure_report(
                         AuthenticityStatus::TamperedInvalid,
-                        format!(
-                            "Untouched tile {} was altered without authorized redaction disclosure (missing leaf {} in redacted_leaves)",
-                            k + 1,
-                            k + 2
-                        ),
+                        format!("Redacted tile {} leaked plaintext digest in DkTable", k + 1),
                     );
                 }
 
-                // Security check 2: Verify canonical lossless wipe coefficients (all coefficients in disjoint MCU range must be 0)
+                // Security check 2: Verify canonical lossless wipe coefficients unconditionally (DC=0, AC=0)
                 if let Some(tile_bounds) = grid.get(k) {
                     for my in tile_bounds.y_range() {
                         for mx in tile_bounds.x_range() {
@@ -1288,6 +1334,16 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
                 }
 
                 redacted_tiles.push((k + 1) as u8);
+            } else if &current_digests[k][..] != orig_digest.as_slice() {
+                // Security check 1: Untouched tile was altered without authorized redaction disclosure
+                return failure_report(
+                    AuthenticityStatus::TamperedInvalid,
+                    format!(
+                        "Untouched tile {} was altered without authorized redaction disclosure (missing leaf {} in redacted_leaves)",
+                        k + 1,
+                        k + 2
+                    ),
+                );
             }
         }
 
@@ -1301,55 +1357,15 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
         redacted_tiles.sort_unstable();
         redacted_tiles.dedup();
 
-        // Security check 3: Verify Merkle tree root and Branch B with salt tree / punctured salt tree
-        if let Some(seed) = disclosure.salt_disclosure.seed {
-            let salts = derive_all_salts(&seed);
-            let leaf_0 = leaf_hash(&salts[0], &disclosure.scorecard);
-            let branch_a = node_hash(&leaf_0, &orig_leaf_1);
-
-            let mut leaves = [[0u8; 32]; 86];
-            leaves[0] = leaf_0;
-            leaves[1] = orig_leaf_1;
-
-            for k in 0..64 {
-                let k_u8 = k as u8;
-                let expected_leaf_hash = leaf_hash(&salts[k + 2], &dk_table.tiles[k]);
-                if let Some(&declared_hash) = authorized_redacted_tile_leaves.get(&k_u8) {
-                    if declared_hash != expected_leaf_hash {
-                        return failure_report(
-                            AuthenticityStatus::TamperedInvalid,
-                            format!("Redacted leaf {} hash mismatch in redacted_leaves", k + 2),
-                        );
-                    }
-                    leaves[k + 2] = declared_hash;
-                } else {
-                    leaves[k + 2] = expected_leaf_hash;
-                }
-            }
-            for m in 0..20 {
-                leaves[m + 66] = leaf_hash(&salts[m + 66], b"");
-            }
-
-            let grid_leaves: [[u8; 32]; 64] = std::array::from_fn(|i| leaves[i + 2]);
-            let grid_root = esper_crypto::perfect_tree_64(&grid_leaves);
-            let audio_leaves: [[u8; 32]; 20] = std::array::from_fn(|i| leaves[i + 66]);
-            let audio_root = esper_crypto::rfc6962_tree_20(&audio_leaves);
-            let expected_branch_b = node_hash(&grid_root, &audio_root);
-            if expected_branch_b != branch_b {
-                return failure_report(
-                    AuthenticityStatus::TamperedInvalid,
-                    "Branch B does not match DkTable digests in disclosure".into(),
-                );
-            }
-
-            let computed_root = node_hash(&branch_a, &branch_b);
-            if computed_root != record.segment_root {
-                return failure_report(
-                    AuthenticityStatus::TamperedInvalid,
-                    "Redacted root mismatch against chain record".into(),
-                );
-            }
-        } else if let Some(nodes) = &disclosure.salt_disclosure.punctured_nodes {
+        // Security check 3: Verify Merkle tree root and Branch B with punctured salt tree
+        // (unpunctured root seed is forbidden in redacted disclosures)
+        if disclosure.salt_disclosure.seed.is_some() {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                "Unpunctured root seed is forbidden in redacted photo disclosure".into(),
+            );
+        }
+        if let Some(nodes) = &disclosure.salt_disclosure.punctured_nodes {
             let derived_salts = match esper_crypto::derive_disclosed_salts(nodes) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1460,7 +1476,11 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
             raw_bytes_redacted: true,
         });
 
-        AuthenticityStatus::VerifiedRedactedExact
+        if is_final {
+            AuthenticityStatus::VerifiedRedactedExact
+        } else {
+            AuthenticityStatus::VerifiedIncomplete
+        }
     };
 
     let session_id_hex = hex::encode(manifest.session_id);
@@ -1489,6 +1509,48 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
     }
 }
 
+fn validate_manifest_redacted_leaves(
+    manifest: &EsperManifest,
+    is_jpeg: bool,
+) -> Result<(), String> {
+    let Some(entries) = manifest.redacted_leaves.as_deref() else {
+        return Ok(());
+    };
+    let valid_segments: HashSet<u64> = manifest
+        .chain_records
+        .iter()
+        .map(|r| r.segment_index)
+        .collect();
+    let mut seen: HashSet<(u64, u8)> = HashSet::with_capacity(entries.len());
+
+    for entry in entries {
+        if !seen.insert((entry.segment_index, entry.leaf_index)) {
+            return Err(format!(
+                "Duplicate redacted_leaves entry for segment {}, leaf {}",
+                entry.segment_index, entry.leaf_index
+            ));
+        }
+        if !valid_segments.contains(&entry.segment_index) {
+            return Err(format!(
+                "redacted_leaves references unknown segment {}",
+                entry.segment_index
+            ));
+        }
+        let valid_leaf = if is_jpeg {
+            (1..=65).contains(&entry.leaf_index)
+        } else {
+            (1..=85).contains(&entry.leaf_index)
+        };
+        if !valid_leaf {
+            return Err(format!(
+                "Invalid redacted_leaves leaf_index {} in segment {}",
+                entry.leaf_index, entry.segment_index
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn failure_report(status: AuthenticityStatus, reason: String) -> VerificationReport {
     VerificationReport {
         spec_version: SPEC_VERSION.to_string(),
@@ -1500,7 +1562,7 @@ fn failure_report(status: AuthenticityStatus, reason: String) -> VerificationRep
         time_bounds: TimeBoundsReport {
             t_min: 0,
             t_min_iso: None,
-            t_min_source: "RFC3161_TSA".to_string(),
+            t_min_source: "NONE".to_string(),
             t_max: None,
             t_max_iso: None,
             t_max_source: None,

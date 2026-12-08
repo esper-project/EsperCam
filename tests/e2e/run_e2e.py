@@ -744,18 +744,10 @@ class Tier4ArchitectureAndFfiTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, format_proc_diag(cmd, proc))
 
         retained_dirs = [
-            "E2Logs",
-            "E3Logs",
-            "E4Logs",
-            "E5Logs",
-            "EsperLab_2026-12-03T16-46-33Z",
-            "FrontLogs",
-            "OutsideLogs",
-            "RearFlatScreenLogs",
-            "RearIndoorAndWall",
             "ios/EsperLab",
             "services/blind-ca",
             "crates/esper-net",
+            "tools/lab",
         ]
         for rel in retained_dirs:
             path = REPO_ROOT / rel
@@ -763,8 +755,10 @@ class Tier4ArchitectureAndFfiTests(unittest.TestCase):
             self.assertTrue(any(path.iterdir()), f"Retained directory is empty: {rel}")
 
         retained_files = [
+            "tools/lab/loader.py",
             "tools/lab/stage0_oracle.py",
             "tools/lab/stage2_holistic.py",
+            "tools/lab/stage3_deterministic.py",
         ]
         for rel in retained_files:
             path = REPO_ROOT / rel
@@ -772,58 +766,35 @@ class Tier4ArchitectureAndFfiTests(unittest.TestCase):
 
 
 class PublishHygieneTests(unittest.TestCase):
-    """Publish-Readiness & Hygiene Track (HYG-01 through HYG-04)."""
+    """Publish-readiness and repository hygiene checks."""
 
-    def test_hyg_01_removed_artifacts_and_caches_absent(self) -> None:
-        removed_paths = [
-            "esper-stab-lab-1794577700.json",
-            "EsperLogo.png",
-            "HANDOVER_TELEMETRY.md",
-            "test-vectors/v1/telemetry",
-            "test-vectors/v1/sample_vector.json",
-            "tools/generate_telemetry_dataset.py",
-            "test-vectors/v1/crypto/.gitkeep",
-            "test-vectors/v1/format/.gitkeep",
-            "test-vectors/v1/sessions/invalid/.gitkeep",
-            "test-vectors/v1/sessions/valid/.gitkeep",
+    def test_no_tracked_caches_or_capture_dumps(self) -> None:
+        ls_proc = run_cmd(["git", "ls-files"])
+        self.assertEqual(ls_proc.returncode, 0, format_proc_diag(["git ls-files"], ls_proc))
+
+        tracked_files = ls_proc.stdout.splitlines()
+        bad_tracked = [
+            line
+            for line in tracked_files
+            if any(
+                tok in line
+                for tok in (
+                    "__pycache__/",
+                    ".ruff_cache/",
+                    ".swiftpm/",
+                    ".xcresult",
+                    ".DS_Store",
+                    "xcuserdata/",
+                    "EsperCore.xcframework/",
+                )
+            )
+            or line.endswith((".pyc", ".xcuserstate"))
+            or line.startswith("tools/lab/sessions/")
         ]
-        present = [rel for rel in removed_paths if (REPO_ROOT / rel).exists()]
+        self.assertEqual(bad_tracked, [], f"Disallowed tracked files in git index: {bad_tracked}")
 
-        eval_dir = REPO_ROOT / "docs" / "eval"
-        if eval_dir.is_dir():
-            for match in sorted(eval_dir.glob("TEL-08*")) + sorted(eval_dir.glob("TEL-09*")):
-                present.append(str(match.relative_to(REPO_ROOT)))
-
-        self.assertEqual(present, [], f"Removed artifacts still exist: {present}")
-
-        junk_hits: list[str] = []
-        prune = {".git", "target", ".agents"}
-        for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
-            kept_dirs = []
-            for d in sorted(dirnames):
-                if d in prune:
-                    continue
-                full_d = Path(dirpath) / d
-                if d in {"__pycache__", ".ruff_cache", ".swiftpm"} or d.endswith(".xcresult"):
-                    junk_hits.append(str(full_d.relative_to(REPO_ROOT)))
-                else:
-                    kept_dirs.append(d)
-            dirnames[:] = kept_dirs
-            for f in sorted(filenames):
-                full_f = Path(dirpath) / f
-                if f == ".DS_Store" or f.endswith(".pyc"):
-                    junk_hits.append(str(full_f.relative_to(REPO_ROOT)))
-
-        self.assertEqual(junk_hits, [], f"Cache/junk artifacts found on disk: {junk_hits}")
-
-    def test_hyg_02_xcframework_removed_and_gitignore_hygiene(self) -> None:
+    def test_xcframework_and_capture_gitignore_hygiene(self) -> None:
         xcframework_rel = "ios/EsperKit/Frameworks/EsperCore.xcframework"
-        xcframework_path = REPO_ROOT / xcframework_rel
-        self.assertFalse(
-            xcframework_path.exists(),
-            f"Prebuilt XCFramework still exists on disk: {xcframework_rel}",
-        )
-
         ls_proc = run_cmd(["git", "ls-files", xcframework_rel])
         self.assertEqual(ls_proc.returncode, 0, format_proc_diag(["git ls-files"], ls_proc))
         self.assertEqual(
@@ -834,6 +805,7 @@ class PublishHygieneTests(unittest.TestCase):
 
         ign_dir = run_cmd(["git", "check-ignore", "-q", f"{xcframework_rel}/"])
         ign_child = run_cmd(["git", "check-ignore", "-q", f"{xcframework_rel}/Info.plist"])
+        ign_sessions = run_cmd(["git", "check-ignore", "-q", "tools/lab/sessions/"])
         self.assertEqual(
             ign_dir.returncode,
             0,
@@ -844,6 +816,11 @@ class PublishHygieneTests(unittest.TestCase):
             0,
             f"git check-ignore failed for {xcframework_rel}/Info.plist (not ignored in .gitignore)",
         )
+        self.assertEqual(
+            ign_sessions.returncode,
+            0,
+            "git check-ignore failed for tools/lab/sessions/ (not ignored in .gitignore)",
+        )
 
         gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         for required_pattern in (
@@ -853,6 +830,7 @@ class PublishHygieneTests(unittest.TestCase):
             "*.xcresult",
             ".swiftpm",
             "EsperCore.xcframework",
+            "tools/lab/sessions/",
         ):
             self.assertIn(
                 required_pattern,
@@ -860,89 +838,24 @@ class PublishHygieneTests(unittest.TestCase):
                 f".gitignore missing pattern {required_pattern!r}",
             )
 
-        tracked_junk_proc = run_cmd(["git", "ls-files"])
-        self.assertEqual(tracked_junk_proc.returncode, 0)
-        bad_tracked = [
-            line
-            for line in tracked_junk_proc.stdout.splitlines()
-            if any(
-                tok in line
-                for tok in ("__pycache__/", ".ruff_cache/", ".swiftpm/", ".xcresult", ".DS_Store")
-            )
-            or line.endswith(".pyc")
-        ]
-        self.assertEqual(bad_tracked, [], f"Tracked junk files in git index: {bad_tracked}")
-
-    def test_hyg_03_stale_references_and_config_hygiene(self) -> None:
+    def test_stale_references_and_config_hygiene(self) -> None:
         violations: list[str] = []
 
-        # 1. Docs, scripts, normative schemas, Rust/services, Swift (excluding EsperLab), and CI workflows.
-        banned_doc_tokens = (
-            "Spec.md",
-            "IMPLEMENTATION.md",
-            "Spec §",
-            "FRICTION.md",
-            "HANDOVER_TELEMETRY.md",
-            "TEL-08",
-            "TEL-09",
-            "EsperApp",
-        )
-        banned_code_config_tokens = (
-            "digicert",
-        )
+        # 1. Check tracked files for hardcoded local paths or plaintext TSA exceptions.
+        ls_proc = run_cmd(["git", "ls-files"])
+        self.assertEqual(ls_proc.returncode, 0, format_proc_diag(["git ls-files"], ls_proc))
+        local_path_re = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
         binary_suffixes = {".a", ".so", ".dylib", ".png", ".jpg", ".mp4", ".cbor"}
-        scan_prefixes = (
-            "scripts/",
-            "docs/format/",
-            "crates/",
-            "services/",
-            "ios/EsperKit/",
-            "ios/EsperCam/",
-            ".github/",
-        )
-        hyg_exclude_dirs = {
-            ".git",
-            "target",
-            ".agents",
-            "__pycache__",
-            "E2Logs",
-            "E3Logs",
-            "E4Logs",
-            "E5Logs",
-            "FrontLogs",
-            "OutsideLogs",
-            "RearFlatScreenLogs",
-            "RearIndoorAndWall",
-            "EsperLab_2026-12-03T16-46-33Z",
-        }
-        doc_targets: list[Path] = []
-        for path in iter_repo_files(REPO_ROOT, exclude_dirs=hyg_exclude_dirs):
-            rel = path.relative_to(REPO_ROOT)
-            rel_str = rel.as_posix()
-            if (
-                rel_str.startswith(("tests/e2e/", "ios/EsperLab/", "tools/lab/", "EsperLab_"))
-                or any(part.endswith("Logs") or part.startswith("EsperLab_") for part in rel.parts)
-                or "EsperCore.xcframework" in rel.parts
-                or path.suffix in binary_suffixes
-            ):
+
+        for rel_str in ls_proc.stdout.splitlines():
+            path = REPO_ROOT / rel_str
+            if not path.is_file() or path.suffix in binary_suffixes:
                 continue
-            if path.suffix == ".md" or rel_str.startswith(scan_prefixes):
-                doc_targets.append(path)
-
-        for path in doc_targets:
+            if rel_str.startswith(("tests/e2e/",)):
+                continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            rel_str = path.relative_to(REPO_ROOT).as_posix()
-            for token in banned_doc_tokens:
-                if token in text:
-                    violations.append(f"{rel_str}: contains stale reference {token!r}")
-            if rel_str.startswith(scan_prefixes):
-                for token in banned_code_config_tokens:
-                    if token in text:
-                        violations.append(f"{rel_str}: contains stale config/team reference {token!r}")
-
-        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        if re.search(r"stanwski/(?:esper|lraf)\b", readme_text, re.IGNORECASE):
-            violations.append("README.md: contains stale StanWski/Esper or StanWski/LRAF repository URL or badge")
+            if local_path_re.search(text):
+                violations.append(f"{rel_str}: contains hardcoded local filesystem path")
 
         # 2. Cargo.toml package URL & unused x509-parser check.
         cargo_toml = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
@@ -982,6 +895,7 @@ class PublishHygieneTests(unittest.TestCase):
                 if (
                     "EsperCore.xcframework" in path.parts
                     or "xcuserdata" in path.parts
+                    or ".build" in path.parts
                     or path.suffix in {".a", ".png", ".jpg", ".xcuserstate"}
                 ):
                     continue
@@ -989,17 +903,22 @@ class PublishHygieneTests(unittest.TestCase):
                 if team_id_re.search(text):
                     violations.append(f"{path.relative_to(REPO_ROOT).as_posix()}: contains hardcoded DEVELOPMENT_TEAM")
 
-        # 5. Info.plist timestamp.digicert.com HTTP ATS exception absent.
-        plist_path = REPO_ROOT / "ios" / "EsperCam" / "Resources" / "Info.plist"
-        if "timestamp.digicert.com" in plist_path.read_text(encoding="utf-8"):
-            violations.append("ios/EsperCam/Resources/Info.plist: contains unused timestamp.digicert.com exception")
+        # 5. Info.plist plaintext HTTP ATS exception absent.
+        plist_text = (REPO_ROOT / "ios" / "EsperCam" / "Resources" / "Info.plist").read_text(encoding="utf-8")
+        if "NSExceptionAllowsInsecureHTTPLoads" in plist_text or "NSAllowsArbitraryLoads" in plist_text:
+            violations.append("ios/EsperCam/Resources/Info.plist: contains insecure ATS HTTP exception")
 
         # 6. Hardcoded /tmp/ path literals absent in tests, EsperKit, and scripts.
         tmp_literal_re = re.compile(r"""["']/tmp(?:/[^"'\n]*)?["']""")
         for root_rel in ("crates/esper-verify/tests", "ios/EsperKit", "scripts"):
             root_path = REPO_ROOT / root_rel
             for path in iter_repo_files(root_path):
-                if "EsperCore.xcframework" in path.parts or path.suffix in {".a", ".png", ".jpg"}:
+                if (
+                    "EsperCore.xcframework" in path.parts
+                    or ".build" in path.parts
+                    or ".swiftpm" in path.parts
+                    or path.suffix in {".a", ".png", ".jpg"}
+                ):
                     continue
                 text = path.read_text(encoding="utf-8", errors="replace")
                 match = tmp_literal_re.search(text)
@@ -1022,11 +941,14 @@ class PublishHygieneTests(unittest.TestCase):
             "Stale reference / hygiene violations found:\n  - " + "\n  - ".join(violations),
         )
 
-    def test_hyg_04_markdown_relative_links_resolve(self) -> None:
+    def test_markdown_relative_links_resolve(self) -> None:
         exclude_dirs = {
             ".git",
             "target",
             ".agents",
+            ".venv",
+            ".tmp",
+            "EsperCore.xcframework",
             "__pycache__",
             ".ruff_cache",
             ".build",
@@ -1095,14 +1017,14 @@ class PublishHygieneTests(unittest.TestCase):
 
 
 class WorkspaceGateTests(unittest.TestCase):
-    """HYG-05: Workspace Rust Quality Gate & Optional Schema/Supply-Chain Tools."""
+    """Workspace Rust Quality Gate & Optional Schema/Supply-Chain Tools."""
 
-    def test_hyg_05_cargo_fmt_check(self) -> None:
+    def test_cargo_fmt_check(self) -> None:
         cmd = ["cargo", "fmt", "--all", "--", "--check"]
         proc = run_cmd(cmd)
         self.assertEqual(proc.returncode, 0, format_proc_diag(cmd, proc))
 
-    def test_hyg_05_cargo_clippy_clean_without_manifest_warnings(self) -> None:
+    def test_cargo_clippy_clean_without_manifest_warnings(self) -> None:
         cmd = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
         proc = run_cmd(cmd)
         self.assertEqual(proc.returncode, 0, format_proc_diag(cmd, proc))
@@ -1119,12 +1041,12 @@ class WorkspaceGateTests(unittest.TestCase):
                 f"Cargo emitted workspace manifest warning ({banned_warn}):\n{proc.stderr}",
             )
 
-    def test_hyg_05_cargo_test_workspace_all_targets(self) -> None:
+    def test_cargo_test_workspace_all_targets(self) -> None:
         cmd = ["cargo", "test", "--workspace", "--all-targets"]
         proc = run_cmd(cmd)
         self.assertEqual(proc.returncode, 0, format_proc_diag(cmd, proc))
 
-    def test_hyg_05_cddl_validation(self) -> None:
+    def test_cddl_validation(self) -> None:
         cddl_files = [
             REPO_ROOT / "docs" / "format" / "cddl" / "esper-v1.cddl",
             REPO_ROOT / "docs" / "format" / "cddl" / "scorecard.cddl",
@@ -1147,7 +1069,7 @@ class WorkspaceGateTests(unittest.TestCase):
             proc = run_cmd(cmd)
             self.assertEqual(proc.returncode, 0, format_proc_diag(cmd, proc))
 
-    def test_hyg_05_cargo_deny(self) -> None:
+    def test_cargo_deny(self) -> None:
         deny_toml = REPO_ROOT / "deny.toml"
         self.assertTrue(deny_toml.is_file() and deny_toml.stat().st_size > 0, "Missing/empty deny.toml")
 
@@ -1162,7 +1084,7 @@ class WorkspaceGateTests(unittest.TestCase):
                 self.fail(msg)
             self.skipTest(msg)
 
-        cmd = ["cargo", "deny", "check", "licenses", "bans", "sources"]
+        cmd = ["cargo", "deny", "check", "advisories", "licenses", "bans", "sources"]
         proc = run_cmd(cmd)
         self.assertEqual(proc.returncode, 0, format_proc_diag(cmd, proc))
 

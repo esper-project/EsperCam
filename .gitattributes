@@ -1,2 +1,8 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Explicit binary formats (prevent CRLF/encoding corruption of conformance vectors)
+*.mp4 binary
+*.cbor binary
+*.jpg binary
+*.png binary

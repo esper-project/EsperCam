@@ -14,8 +14,8 @@ use std::process::ExitCode;
 #[derive(Parser, Debug)]
 #[command(
     name = "esper",
-    author = "Esper Program Team",
-    version = "1.0",
+    author = "StanWski",
+    version = env!("CARGO_PKG_VERSION"),
     about = "EsperCam CLI"
 )]
 struct Cli {
@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Verify an Esper-attested media file or sidecar journal
+    /// Verify an Esper-attested media file (.mp4 or .jpg)
     Verify {
         /// Path to the media file (.mp4, .jpg, etc.)
         file: PathBuf,
@@ -109,7 +109,7 @@ fn main() -> ExitCode {
 
             if json {
                 let json_output = serde_json::to_string_pretty(&report)
-                    .unwrap_or_else(|e| format!(r#"{{"error": "{}"}}"#, e));
+                    .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string());
                 println!("{}", json_output);
             } else {
                 println!("=== Esper Verification Report ===");

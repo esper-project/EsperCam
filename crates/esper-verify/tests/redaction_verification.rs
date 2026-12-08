@@ -1,4 +1,4 @@
-//! Integration and negative tests for Video Layer 1 Redaction Verification (INT-03, VER-04).
+//! Integration and negative tests for Video Layer 1 Redaction Verification.
 
 use esper_bmff::replace_esper_uuid;
 use esper_crypto::{compute_covering_nodes, derive_all_salts, leaf_hash, EphemeralSigner};
@@ -149,8 +149,11 @@ fn build_redacted_test_session() -> (Vec<u8>, EsperManifest, [[u8; 24]; 64]) {
 
     let covering_nodes = compute_covering_nodes(&seg2_seed, &[1, 2, 66]);
 
-    // Update segment 2 disclosure to punctured
+    // Update segment 2 disclosure to punctured and clear redacted tile digest in DkTable
     disclosures[1].salt_disclosure = SaltDisclosure::punctured(covering_nodes);
+    if let Some(dk) = disclosures[1].dk_table.as_mut() {
+        dk.tiles[0].clear();
+    }
 
     let mut manifest_builder = ManifestBuilder::new(session_id, anchor);
     for (r, d) in chain_records.into_iter().zip(disclosures) {
@@ -500,5 +503,137 @@ fn test_verifier_corrupt_scorecard_cbor_in_segment_fails_closed() {
             .contains("Invalid Leaf 0 CBOR in segment 2:"),
         "Failure reason must report invalid Leaf 0 CBOR in segment 2: {:?}",
         report.failure_reason
+    );
+}
+
+#[test]
+fn test_redacted_video_unpunctured_seed_fails_closed() {
+    let (raw_mp4, mut manifest, _expected_digests) = build_redacted_test_session();
+
+    let seed_hash = Sha256::digest(b"ESPER-TEST-SEED-2");
+    let mut seed = [0u8; 16];
+    seed.copy_from_slice(&seed_hash[..16]);
+
+    // 1. Both seed and punctured_nodes set on redacted segment -> fail closed
+    manifest.segment_disclosures[1].salt_disclosure.seed = Some(seed);
+    let cbor_both = serialize_manifest(&manifest).unwrap();
+    let jumbf_both = wrap_jumbf_manifest(&cbor_both);
+    let mp4_both = replace_esper_uuid(&raw_mp4, &jumbf_both).unwrap();
+    let decoder = MockFrameDecoder::new(32, 32);
+    let rep_both = verify_session_with_decoder(&mp4_both, true, Some(&decoder));
+    assert_eq!(
+        rep_both.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(rep_both
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Unpunctured root seed is forbidden"));
+
+    // 2. Seed only (punctured_nodes cleared) on redacted segment -> fail closed
+    manifest.segment_disclosures[1]
+        .salt_disclosure
+        .punctured_nodes = None;
+    let cbor_seed_only = serialize_manifest(&manifest).unwrap();
+    let jumbf_seed_only = wrap_jumbf_manifest(&cbor_seed_only);
+    let mp4_seed_only = replace_esper_uuid(&raw_mp4, &jumbf_seed_only).unwrap();
+    let rep_seed_only = verify_session_with_decoder(&mp4_seed_only, true, Some(&decoder));
+    assert_eq!(
+        rep_seed_only.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(rep_seed_only
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Unpunctured root seed is forbidden"));
+}
+
+#[test]
+fn test_redacted_video_leaked_dk_table_digest_fails_closed() {
+    let (raw_mp4, mut manifest, expected_digests) = build_redacted_test_session();
+
+    // Inject non-empty thumbnail back into redacted tile 0 (leaf 2)
+    manifest.segment_disclosures[1]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0] = expected_digests[0].to_vec();
+
+    let cbor = serialize_manifest(&manifest).unwrap();
+    let jumbf = wrap_jumbf_manifest(&cbor);
+    let tampered_mp4 = replace_esper_uuid(&raw_mp4, &jumbf).unwrap();
+    let decoder = MockFrameDecoder::new(32, 32);
+    let report = verify_session_with_decoder(&tampered_mp4, true, Some(&decoder));
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(report
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("leaked plaintext digest in DkTable"));
+}
+
+#[test]
+fn test_redacted_video_rejects_duplicate_and_out_of_range_redacted_leaves() {
+    let (raw_mp4, base_manifest, _expected_digests) = build_redacted_test_session();
+    let decoder = MockFrameDecoder::new(32, 32);
+
+    // 1. Duplicate (segment_index, leaf_index)
+    let mut dup_manifest = base_manifest.clone();
+    let first_tile = dup_manifest
+        .redacted_leaves
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.leaf_index == 2)
+        .unwrap()
+        .clone();
+    dup_manifest
+        .redacted_leaves
+        .as_mut()
+        .unwrap()
+        .push(first_tile);
+    let dup_jumbf = wrap_jumbf_manifest(&serialize_manifest(&dup_manifest).unwrap());
+    let dup_mp4 = replace_esper_uuid(&raw_mp4, &dup_jumbf).unwrap();
+    let rep_dup = verify_session_with_decoder(&dup_mp4, true, Some(&decoder));
+    assert_eq!(
+        rep_dup.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 2. Out-of-range leaf_index (0 or 86)
+    for bad_leaf in [0u8, 86u8] {
+        let mut bad_manifest = base_manifest.clone();
+        bad_manifest
+            .redacted_leaves
+            .as_mut()
+            .unwrap()
+            .push(RedactedLeafEntry::new(2, bad_leaf, [0x44; 32]));
+        let bad_jumbf = wrap_jumbf_manifest(&serialize_manifest(&bad_manifest).unwrap());
+        let bad_mp4 = replace_esper_uuid(&raw_mp4, &bad_jumbf).unwrap();
+        let rep_bad = verify_session_with_decoder(&bad_mp4, true, Some(&decoder));
+        assert_eq!(
+            rep_bad.authenticity_status,
+            AuthenticityStatus::TamperedInvalid
+        );
+    }
+
+    // 3. Unknown segment_index (99)
+    let mut unknown_seg_manifest = base_manifest;
+    unknown_seg_manifest
+        .redacted_leaves
+        .as_mut()
+        .unwrap()
+        .push(RedactedLeafEntry::new(99, 2, [0x44; 32]));
+    let unk_jumbf = wrap_jumbf_manifest(&serialize_manifest(&unknown_seg_manifest).unwrap());
+    let unk_mp4 = replace_esper_uuid(&raw_mp4, &unk_jumbf).unwrap();
+    let rep_unk = verify_session_with_decoder(&unk_mp4, true, Some(&decoder));
+    assert_eq!(
+        rep_unk.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
     );
 }

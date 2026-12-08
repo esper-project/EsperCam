@@ -1,7 +1,7 @@
 use crate::error::ManifestError;
 use crate::journal::{JOURNAL_ENTRY_ANCHOR, JOURNAL_ENTRY_FINALIZER, JOURNAL_ENTRY_SEGMENT};
 use crate::model::{deserialize_manifest, serialize_manifest};
-use esper_bmff::{append_esper_uuid, extract_esper_uuid};
+use esper_bmff::{extract_esper_uuid, replace_esper_uuid};
 use esper_jumbf::{extract_jumbf_manifest, wrap_jumbf_manifest};
 use esper_types::{
     EsperManifest, L2SegmentChainRecord, L2SessionAnchor, SegmentL1Disclosure, TMaxReceipt,
@@ -9,15 +9,17 @@ use esper_types::{
 };
 
 /// Embeds an Esper manifest into an fMP4 bitstream as a top-level JUMBF UUID box.
+///
+/// Replaces any existing top-level Esper `uuid` box in place so repeated finalization
+/// or recovery remains idempotent, and fails closed on malformed BMFF or duplicate
+/// Esper `uuid` boxes.
 pub fn embed_manifest_in_fmp4(
     mp4_bytes: &[u8],
     manifest: &EsperManifest,
 ) -> Result<Vec<u8>, ManifestError> {
     let cbor_bytes = serialize_manifest(manifest)?;
     let jumbf_payload = wrap_jumbf_manifest(&cbor_bytes);
-    let mut output = mp4_bytes.to_vec();
-    append_esper_uuid(&mut output, &jumbf_payload);
-    Ok(output)
+    Ok(replace_esper_uuid(mp4_bytes, &jumbf_payload)?)
 }
 
 /// Extracts and validates an Esper manifest from a top-level JUMBF UUID box in an fMP4 file.
@@ -42,12 +44,16 @@ pub fn reconstruct_manifest_from_journal(
     let mut disclosures: Vec<SegmentL1Disclosure> = Vec::new();
     let mut t_max_receipt: Option<TMaxReceipt> = None;
     let mut device_model: Option<String> = None;
+    let mut journal_session_id: Option<[u8; 16]> = None;
 
     for entry in entries {
         match entry.entry_type {
             JOURNAL_ENTRY_ANCHOR => {
                 if let Some(a) = &entry.session_anchor {
                     anchor = Some(a.clone());
+                }
+                if let Some(sid) = entry.session_id {
+                    journal_session_id = Some(sid);
                 }
                 if let Some(model) = &entry.device_model {
                     let trimmed = model.trim();
@@ -85,7 +91,7 @@ pub fn reconstruct_manifest_from_journal(
 
     Ok(EsperManifest {
         spec_version: SPEC_VERSION_U8,
-        session_id,
+        session_id: journal_session_id.unwrap_or(session_id),
         session_anchor,
         chain_records,
         segment_disclosures: disclosures,

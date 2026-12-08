@@ -1,4 +1,4 @@
-//! Empirical verification test suite for Milestone 4 (teamwork_preview_challenger_2).
+//! Empirical verification tests for tile distance bounds, guard bands, and CLI redaction.
 //!
 //! Verifies:
 //! 1. Tile distance metrics: exact boundaries (tau_Y = 3 vs 4, tau_C = 4 vs 5, tau_L1 = 36 vs 37)
@@ -518,6 +518,9 @@ fn generate_two_segment_session(redact_seg_2: bool) -> (Vec<u8>, EsperManifest, 
 
         let covering_nodes = compute_covering_nodes(&seg2_seed, &[1, 2, 66]);
         disclosures[1].salt_disclosure = SaltDisclosure::punctured(covering_nodes);
+        if let Some(dk) = disclosures[1].dk_table.as_mut() {
+            dk.tiles[0].clear();
+        }
 
         for (r, d) in chain_records.into_iter().zip(disclosures) {
             manifest_builder.add_segment(r, d);

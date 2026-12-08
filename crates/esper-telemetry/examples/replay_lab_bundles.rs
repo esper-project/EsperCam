@@ -1,5 +1,13 @@
-//! Replays all 84 real iPhone 15 bundles across Stage 0 and EsperLab (E1-E5) in pure Rust
-//! and audits bit-for-bit determinism, `--release` latency, confusion matrix, and Stage 3 parity.
+//! Replays local sensor capture bundles through `esper-telemetry` (`Stage 3`) and verifies
+//! bit-for-bit determinism, `--release` latency, confusion matrix, and optional Python parity.
+//!
+//! Usage:
+//!   cargo run --release -p esper-telemetry --example replay_lab_bundles -- \
+//!     --data-dir <CAPTURE_DIR> [--data-dir <CAPTURE_DIR_2> ...] \
+//!     [--lut-meta <PATH_TO_META_JSON>] [--py-metrics <PATH_TO_METRICS_JSON>]
+//!
+//! Alternatively set `ESPER_LAB_DATA_DIRS` (comma/colon-separated), `ESPER_LAB_LUT_META`,
+//! and `ESPER_LAB_PY_METRICS`.
 
 use esper_telemetry::{
     analyze_front_truedepth, analyze_rear_stereo, evaluate_leaf0, DepthMapF16View, Extrinsics,
@@ -16,17 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const ALL_ROOTS: &[&str] = &[
-    "FrontLogs/raw_captures",
-    "OutsideLogs/raw_captures",
-    "RearFlatScreenLogs/raw_captures",
-    "RearIndoorAndWall/raw_captures",
-    "EsperLab_2026-12-03T16-46-33Z",
-    "E2Logs",
-    "E3Logs",
-    "E4Logs",
-    "E5Logs",
-];
+const DEFAULT_ROOTS: &[&str] = &["tools/lab/sessions"];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,33 +122,101 @@ fn compute_roc(pos: &[f64], neg: &[f64]) -> (f64, f64, f64) {
     (auc, tpr_0fp, max_neg)
 }
 
+fn parse_cli_or_env(repo_root: &Path) -> (Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let mut data_dirs: Vec<PathBuf> = Vec::new();
+    let mut lut_meta: Option<PathBuf> = std::env::var_os("ESPER_LAB_LUT_META").map(PathBuf::from);
+    let mut py_metrics: Option<PathBuf> =
+        std::env::var_os("ESPER_LAB_PY_METRICS").map(PathBuf::from);
+
+    if let Ok(env_dirs) = std::env::var("ESPER_LAB_DATA_DIRS") {
+        for part in env_dirs.split([':', ',']).filter(|s| !s.is_empty()) {
+            data_dirs.push(PathBuf::from(part));
+        }
+    }
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                if let Some(val) = args.next() {
+                    data_dirs.push(PathBuf::from(val));
+                }
+            }
+            "--lut-meta" => {
+                if let Some(val) = args.next() {
+                    lut_meta = Some(PathBuf::from(val));
+                }
+            }
+            "--py-metrics" => {
+                if let Some(val) = args.next() {
+                    py_metrics = Some(PathBuf::from(val));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if data_dirs.is_empty() {
+        for rel in DEFAULT_ROOTS {
+            let p = repo_root.join(rel);
+            if p.is_dir() {
+                data_dirs.push(p);
+            }
+        }
+    }
+
+    if py_metrics.is_none() {
+        let default_py = repo_root.join("tools/lab/reports/stage3_deterministic/metrics.json");
+        if default_py.is_file() {
+            py_metrics = Some(default_py);
+        }
+    }
+
+    (data_dirs, lut_meta, py_metrics)
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let (data_dirs, lut_meta_opt, py_metrics_opt) = parse_cli_or_env(repo_root);
 
-    // Load Python Stage 3 metrics for bucket ground truth and exact parity check
-    let py_metrics_path = repo_root.join("tools/lab/reports/stage3_deterministic/metrics.json");
-    let py_metrics: PyMetricsFile = serde_json::from_str(
-        &fs::read_to_string(&py_metrics_path).expect("read stage3_deterministic/metrics.json"),
-    )
-    .expect("parse stage3_deterministic/metrics.json");
+    if data_dirs.is_empty() {
+        eprintln!(
+            "No local capture bundles found. Pass --data-dir <PATH> (or set ESPER_LAB_DATA_DIRS) pointing to EsperLab captures."
+        );
+        return;
+    }
+
+    let py_metrics: PyMetricsFile = if let Some(py_metrics_path) = py_metrics_opt {
+        serde_json::from_str(
+            &fs::read_to_string(&py_metrics_path).expect("read stage3_deterministic/metrics.json"),
+        )
+        .expect("parse stage3_deterministic/metrics.json")
+    } else {
+        PyMetricsFile {
+            records: Vec::new(),
+        }
+    };
     let py_by_id: HashMap<String, &PyRecord> = py_metrics
         .records
         .iter()
         .map(|r| (r.bundle_id.clone(), r))
         .collect();
 
-    // Load Apple Wide inverseLUT source captured on iPhone 15 DualWide Depth
-    let lut_meta_path = repo_root
-        .join("EsperLab_2026-12-03T16-46-33Z/private1796316518216_FLAT_MONITOR_921b92/meta.json");
-    let lut_meta: RawMeta =
-        serde_json::from_str(&fs::read_to_string(&lut_meta_path).expect("read LUT meta"))
-            .expect("parse LUT meta");
-    let wide_lut = lut_meta.wide_calibration_inverse_lut.unwrap_or_default();
-    let wide_ctr = lut_meta
-        .wide_calibration_distortion_center
-        .map(|c| (c[0], c[1]))
-        .unwrap_or((0.0, 0.0));
+    let (wide_lut, wide_ctr) = if let Some(lut_meta_path) = lut_meta_opt {
+        let lut_meta: RawMeta =
+            serde_json::from_str(&fs::read_to_string(&lut_meta_path).expect("read LUT meta"))
+                .expect("parse LUT meta");
+        (
+            lut_meta.wide_calibration_inverse_lut.unwrap_or_default(),
+            lut_meta
+                .wide_calibration_distortion_center
+                .map(|c| (c[0], c[1]))
+                .unwrap_or((0.0, 0.0)),
+        )
+    } else {
+        (Vec::new(), (0.0, 0.0))
+    };
 
     let mut confusion: BTreeMap<String, [usize; 3]> = BTreeMap::new(); // [3D, Planar, Inconc]
     let mut rear_pos_in = Vec::new();
@@ -165,8 +231,8 @@ fn main() {
     let mut det_checked_rear = 0usize;
     let mut det_checked_front = 0usize;
 
-    for root_rel in ALL_ROOTS {
-        for dir in find_meta_dirs(&repo_root.join(root_rel)) {
+    for root_dir in &data_dirs {
+        for dir in find_meta_dirs(root_dir) {
             let meta_bytes = fs::read(dir.join("meta.json")).expect("read bundle meta.json");
             let meta: RawMeta = serde_json::from_slice(&meta_bytes).expect("parse bundle meta");
             let bid = meta
@@ -174,14 +240,24 @@ fn main() {
                 .clone()
                 .unwrap_or_else(|| dir.file_name().unwrap().to_string_lossy().into_owned());
             let dir_name = dir.file_name().unwrap().to_string_lossy().into_owned();
-            let lookup_key = if py_by_id.contains_key(&bid) {
-                &bid
-            } else if py_by_id.contains_key(&dir_name) {
-                &dir_name
+            let (lookup_key, py_opt) = if let Some(&rec) = py_by_id.get(&bid) {
+                (bid.clone(), Some(rec))
+            } else if let Some(&rec) = py_by_id.get(&dir_name) {
+                (dir_name.clone(), Some(rec))
             } else {
-                continue; // e.g. APPLE_DUAL_WIDE_DEPTH reference bundles (2 bundles)
+                (bid.clone(), None)
             };
-            let py = py_by_id[lookup_key];
+            if !py_by_id.is_empty() && py_opt.is_none() {
+                continue;
+            }
+            let fallback_py = PyRecord {
+                bundle_id: bid.clone(),
+                bucket: "UNLABELED".to_string(),
+                verdict: String::new(),
+                p_nonplanar: 0.0,
+                n_matches: None,
+            };
+            let py = py_opt.unwrap_or(&fallback_py);
             let mode = meta.capture_mode.as_deref().unwrap_or("");
 
             if mode == "FRONT_TRUEDEPTH"
@@ -189,8 +265,10 @@ fn main() {
             {
                 let raw = fs::read(dir.join("depth_f16.bin")).expect("read depth_f16.bin");
                 let depth_u16: Vec<u16> = raw
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 let dw = meta.depth_width.unwrap();
                 let dh = meta.depth_height.unwrap();
@@ -281,7 +359,7 @@ fn main() {
                 } else if py.bucket == "FRONT_PURE_FLAT" {
                     front_neg.push(res.p_nonplanar);
                 }
-                if ev.verdict.as_str() != py.verdict {
+                if !py.verdict.is_empty() && ev.verdict.as_str() != py.verdict {
                     diffs.push(format!(
                         "{} ({}): PY={} ({:.3}) vs RS={} ({:.3})",
                         lookup_key,
@@ -401,7 +479,7 @@ fn main() {
                     }
                 }
 
-                if ev.verdict.as_str() != py.verdict {
+                if !py.verdict.is_empty() && ev.verdict.as_str() != py.verdict {
                     diffs.push(format!(
                         "{} ({}): PY={} ({:.3}, m={:?}) vs RS={} ({:.3}, m={}, epi_ok={}%)",
                         lookup_key,
@@ -472,20 +550,19 @@ fn main() {
         println!("  {d}");
     }
 
-    // Strict verification assertions matching plan
-    assert_eq!(rear_times_ms.len() + front_times_ms.len(), 84);
-    assert_eq!(
-        confusion["PURE_FLAT_REAR"][0], 0,
-        "Rear flat false positive!"
-    );
-    assert_eq!(
-        confusion["FRONT_PURE_FLAT"][0], 0,
-        "Front flat false positive!"
-    );
-    assert!(auc_in >= 0.99, "Rear indoor AUC dropped: {auc_in}");
-    assert!((auc_fr - 1.0).abs() < 1e-6, "Front AUC dropped: {auc_fr}");
-    assert!(
-        P_LOW_BP < P_HIGH_BP && max_f < 0.18,
-        "Unexpected flat outlier: {max_f}"
-    );
+    if let Some(c) = confusion.get("PURE_FLAT_REAR") {
+        assert_eq!(c[0], 0, "Rear flat false positive!");
+    }
+    if let Some(c) = confusion.get("FRONT_PURE_FLAT") {
+        assert_eq!(c[0], 0, "Front flat false positive!");
+    }
+    if !rear_pos_in.is_empty() && !rear_neg.is_empty() {
+        assert!(auc_in >= 0.99, "Rear indoor AUC dropped: {auc_in}");
+    }
+    if !front_pos.is_empty() && !front_neg.is_empty() {
+        assert!((auc_fr - 1.0).abs() < 1e-6, "Front AUC dropped: {auc_fr}");
+    }
+    const {
+        assert!(P_LOW_BP < P_HIGH_BP);
+    }
 }

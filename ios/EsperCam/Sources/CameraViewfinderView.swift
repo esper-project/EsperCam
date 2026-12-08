@@ -4,7 +4,7 @@ import AVKit
 import EsperCore
 import EsperCapture
 
-/// Apple-Camera-style viewfinder wired to `EsperCaptureController` (Photo: MultiCam Rear Stage 3
+/// Apple-Camera-style viewfinder wired to `EsperCaptureController` (Photo: MultiCam Rear
 /// epigeometry / Front Unfiltered TrueDepth; Video: telemetry-blind) and 100 Hz `EsperSensorManager`,
 /// with Top Bar, Developer Layer 1 HUD, dynamic Zoom Pills + pinch, Shutter + `PHOTO`/`VIDEO` bar,
 /// Gallery Thumbnail, and Flip Camera button.

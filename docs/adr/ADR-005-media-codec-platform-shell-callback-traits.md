@@ -1,9 +1,11 @@
 # ADR-005: Media Decoding and Encoding in Platform Shell Behind Callback Traits
 
-- **Status:** Accepted
+- **Status:** Accepted (Partial)
 - **Date:** 2026-11-05
-- **Squad:** CORE, MEDIA, IOS-APP
 - **Applies to:** `crates/esper-verify`, `crates/esper-redact`, `ios/EsperKit/Sources/EsperEditing`, `crates/esper-cli`
+
+> [!NOTE]
+> **Implementation Status:** `esper-verify` (`FrameDecoder`) and `esper-redact` (`SegmentReencoder`) implement the platform-callback traits, and `ios/EsperKit/Sources/EsperEditing` implements them on iOS via VideoToolbox. `esper-cli` currently passes `decoder = None` / `reencoder = None` (FFmpeg desktop/server integration is planned and not yet implemented).
 
 ---
 
@@ -17,7 +19,7 @@ However:
 
 Embedding full software video decoders and encoders (like OpenH264, Dav1d, or statically linked FFmpeg) directly into the shared Rust core:
 - Inflates binary size by tens of megabytes.
-- Forfeits dedicated hardware acceleration blocks on mobile chips (e.g., Apple Apple Media Engine / VideoToolbox), draining battery life and introducing thermal throttling.
+- Forfeits dedicated hardware acceleration blocks on mobile chips (e.g., Apple Media Engine / VideoToolbox), draining battery life and introducing thermal throttling.
 - Imposes complex C/C++ cross-compilation toolchains and GPL/LGPL licensing entanglements.
 
 ---
@@ -39,7 +41,7 @@ Embedding full software video decoders and encoders (like OpenH264, Dav1d, or st
    - *Rejected:* Immature ecosystem, lacking complete HEVC Main/Main10 and H.264 High profile support; unoptimized for ARM NEON SIMD; substantial maintenance burden.
 3. **Platform Shell Codecs Behind Rust Callback Traits:** Keep media encoding and decoding in the platform shell, exposed to the Rust core through abstract callback traits (`FrameDecoder`, `SegmentReencoder`, `TileExtractor`).
    - On iOS: VideoToolbox (`VTDecompressionSession`, `VTCompressionSession`) handles decode and re-encode in Swift.
-   - In CLI Verifier (`esper-cli`): FFmpeg (`ffmpeg-next`, dynamically linked under LGPL) provides decoding on desktop/server Linux/macOS.
+   - In CLI Verifier (`esper-cli`, planned): FFmpeg (`libavcodec`, dynamically linked) will provide desktop/server decoding.
    - In Web Verifier (future): Browser WebCodecs API provides hardware decoding.
    - *Chosen.*
 
@@ -51,25 +53,26 @@ Adopt **Option 3: Media Decoding and Encoding in Platform Shell Behind Callback 
 
 ### Technical Design
 
-- **Callback Trait Definition (`crates/esper-verify`):**
+- **Callback Trait Definition (`crates/esper-verify/src/verifier.rs`):**
   ```rust
   pub trait FrameDecoder: Send + Sync {
-      /// Decodes an fMP4 fragment (init + moof + mdat) into raw 4:2:0 planar YCbCr frames.
-      fn decode_segment_frames(
+      fn decode_segment(
           &self,
-          segment_bytes: &[u8],
-          init_segment: Option<&[u8]>,
-      ) -> Result<Vec<DecodedPlanarFrame>, CodecError>;
+          init: Vec<u8>,
+          fragment: Vec<u8>,
+      ) -> Result<Vec<DecodedFrame>, String>;
   }
 
-  pub struct DecodedPlanarFrame {
+  #[derive(Clone, Debug)]
+  pub struct DecodedFrame {
       pub width: u32,
       pub height: u32,
       pub y_plane: Vec<u8>,
-      pub u_plane: Vec<u8>,
-      pub v_plane: Vec<u8>,
-      pub y_stride: u32,
-      pub uv_stride: u32,
+      pub cb_plane: Vec<u8>,
+      pub cr_plane: Vec<u8>,
+      pub y_stride: usize,
+      pub cb_stride: usize,
+      pub cr_stride: usize,
   }
   ```
 - **Tile Digest Computation (`esper-l1`):** Given the decoded planar frames, the pure-Rust `esper-l1` tile accumulator computes the $8\times 8$ grid of 24-byte digests $D'_k$ using deterministic integer arithmetic (`q = mean >> 2`).
@@ -84,8 +87,8 @@ Adopt **Option 3: Media Decoding and Encoding in Platform Shell Behind Callback 
 ### Positive
 - The Rust core remains $<2\text{ MB}$, pure, portable, and cleanly compilable to iOS, Linux, Android, and WASM.
 - iOS app achieves maximum battery efficiency and $<80\text{ ms}$ re-encoding latency using Apple silicon VideoToolbox.
-- Desktop/server CLI uses standard dynamic system libraries (`libavcodec`).
+- Desktop/server CLI will support standard dynamic system libraries (`libavcodec`) once FFmpeg integration is implemented.
 - Avoids GPL contamination in consumer client distribution.
 
 ### Negative & Mitigations
-- **CLI Dependency on System FFmpeg:** Desktop CLI requires dynamic linking to FFmpeg libraries. *Mitigation:* Document package manager instructions (`brew install ffmpeg`, `apt-get install libavcodec-dev`), and provide pre-built static binaries for CI and release packages.
+- **Planned CLI Dependency on System FFmpeg:** When desktop CLI video-tile redaction/verification is added, it will require dynamic linking to FFmpeg libraries (`brew install ffmpeg`, `apt-get install libavcodec-dev`).

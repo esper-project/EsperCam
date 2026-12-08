@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# Esper v1 — XCFramework Build Script (F-03 / F-04)
+# Esper v1 — XCFramework Build Script
 # Builds esper-ffi for macOS, iOS, and iOS Simulator, generates UniFFI Swift
 # bindings, and packages them into EsperCore.xcframework.
 # ==============================================================================

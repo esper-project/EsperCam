@@ -4054,6 +4054,16 @@ public func evaluateLeaf0Cbor(leaf0Cbor: Data)throws  -> Leaf0EvalReport {
     )
 })
 }
+/**
+ * Computes `Final_Chain_Hash` from the embedded `EsperManifest` in an `.mp4` or `.jpg` buffer.
+ */
+public func extractFinalChainHash(mediaBytes: Data)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+    uniffi_esper_ffi_fn_func_extract_final_chain_hash(
+        FfiConverterData.lower(mediaBytes),$0
+    )
+})
+}
 public func mldsa65PubkeyFromSeed(seed: Data)throws  -> Data {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
     uniffi_esper_ffi_fn_func_mldsa65_pubkey_from_seed(
@@ -4152,6 +4162,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_func_evaluate_leaf0_cbor() != 49045) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_esper_ffi_checksum_func_extract_final_chain_hash() != 26379) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_func_mldsa65_pubkey_from_seed() != 31504) {

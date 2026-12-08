@@ -480,29 +480,27 @@ public final class CaptureViewModel: ObservableObject {
                 try? activeSigner?.destroy()
             }
 
-            let photosURL = await storageManager.preparePhotosExport(paths: paths)
-
             let receipt = await securityManager.fetchTMaxReceipt(
                 forDigest: summary.finalChainHash,
                 timeout: 1.5
             )
+            var tmaxAttached = false
             if let receipt = receipt {
-                try? EsperCore.attachTmaxReceipt(at: paths.finalizedURL, receipt: receipt)
-                if photosURL != paths.finalizedURL {
-                    try? EsperCore.attachTmaxReceipt(at: photosURL, receipt: receipt)
+                do {
+                    try EsperCore.attachTmaxReceipt(at: paths.finalizedURL, receipt: receipt)
+                    tmaxAttached = true
+                } catch {
+                    self.errorMessage = "T_max timestamp attachment deferred: \(error.localizedDescription)"
                 }
             }
 
             var savedAssetId: String? = nil
             do {
-                savedAssetId = try await albumService.saveVideo(
-                    fileURL: paths.finalizedURL,
-                    fallbackPassthroughURL: photosURL
-                )
+                savedAssetId = try await albumService.saveVideo(fileURL: paths.finalizedURL)
             } catch EsperAlbumError.permissionDenied {
                 self.handlePipelineFault(.permissionDenied(resource: "Photos"))
             } catch {
-                // Capture remains preserved in private Esper storage even if Photos export fails.
+                self.errorMessage = "Photos could not import the sealed video directly; the sealed master remains saved in Esper storage."
             }
             storageManager.registerMaster(
                 masterURL: paths.finalizedURL,
@@ -510,7 +508,7 @@ public final class CaptureViewModel: ObservableObject {
                 assetLocalId: savedAssetId
             )
 
-            if receipt == nil {
+            if !tmaxAttached {
                 storageManager.enqueuePendingTMax(
                     assetLocalId: savedAssetId,
                     masterURL: paths.finalizedURL,
@@ -661,12 +659,35 @@ public final class CaptureViewModel: ObservableObject {
             let capturedSecurityManager = self.securityManager
             Task { @MainActor in
                 var finalJpeg = signedJpeg
-                let manifestDigest = Data(SHA256.hash(data: finalJpeg))
-                let receipt = await capturedSecurityManager.fetchTMaxReceipt(forDigest: manifestDigest, timeout: 1.5)
-                if let receipt = receipt {
-                    try? EsperCore.attachTmaxReceipt(at: photoURL, receipt: receipt)
-                    if let updated = try? Data(contentsOf: photoURL) {
-                        finalJpeg = updated
+                let masterURL: URL?
+                do {
+                    masterURL = try capturedStorageManager.storePhotoMaster(data: signedJpeg, id: capturedSessionId)
+                } catch {
+                    self.errorMessage = "Photo master preservation failed: \(error.localizedDescription)"
+                    masterURL = nil
+                }
+
+                let finalChainHash: Data?
+                do {
+                    finalChainHash = try EsperCore.extractFinalChainHash(from: finalJpeg)
+                } catch {
+                    self.errorMessage = "Failed to extract photo chain hash: \(error.localizedDescription)"
+                    finalChainHash = nil
+                }
+
+                var tmaxAttached = false
+                if let digest = finalChainHash,
+                   let fetched = await capturedSecurityManager.fetchTMaxReceipt(forDigest: digest, timeout: 1.5),
+                   let persistedMaster = masterURL {
+                    do {
+                        try EsperCore.attachTmaxReceipt(at: persistedMaster, receipt: fetched)
+                        finalJpeg = try Data(contentsOf: persistedMaster)
+                        tmaxAttached = true
+                        if self.lastPhotoURL == photoURL {
+                            self.lastPhotoURL = persistedMaster
+                        }
+                    } catch {
+                        self.errorMessage = "T_max timestamp attachment deferred: \(error.localizedDescription)"
                     }
                 }
 
@@ -676,20 +697,20 @@ public final class CaptureViewModel: ObservableObject {
                 } catch EsperAlbumError.permissionDenied {
                     self.handlePipelineFault(.permissionDenied(resource: "Photos"))
                 } catch {
-                    // Photo remains preserved in private Esper storage even if Photos export fails.
+                    self.errorMessage = "Photos photo import failed; the sealed photo remains saved in Esper storage."
                 }
 
-                if let masterURL = try? capturedStorageManager.storePhotoMaster(data: finalJpeg, id: capturedSessionId) {
+                if let persistedMaster = masterURL {
                     capturedStorageManager.registerMaster(
-                        masterURL: masterURL,
+                        masterURL: persistedMaster,
                         sessionId: capturedSessionId.uuidString,
                         assetLocalId: savedAssetId
                     )
-                    if receipt == nil {
+                    if !tmaxAttached, let digest = finalChainHash {
                         capturedStorageManager.enqueuePendingTMax(
                             assetLocalId: savedAssetId,
-                            masterURL: masterURL,
-                            manifestDigest: manifestDigest
+                            masterURL: persistedMaster,
+                            manifestDigest: digest
                         )
                     }
                 }

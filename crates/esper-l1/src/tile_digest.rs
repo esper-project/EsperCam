@@ -55,7 +55,7 @@ impl<'a> Yuv420PlanarFrame<'a> {
 
     /// Validates that buffer lengths are sufficient for the given dimensions and strides.
     pub fn validate(&self, width: u32, height: u32) -> Result<(), TileDigestError> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(TileDigestError::InvalidDimensions { width, height });
         }
 
@@ -64,6 +64,13 @@ impl<'a> Yuv420PlanarFrame<'a> {
         let height_usize = usize::try_from(height)
             .map_err(|_| TileDigestError::InvalidDimensions { width, height })?;
 
+        if self.y_stride < width_usize {
+            return Err(TileDigestError::StrideOverflow {
+                plane: "Y",
+                stride: self.y_stride,
+                height,
+            });
+        }
         let min_y_len = (height_usize - 1)
             .checked_mul(self.y_stride)
             .and_then(|v| v.checked_add(width_usize))
@@ -83,6 +90,13 @@ impl<'a> Yuv420PlanarFrame<'a> {
         let chroma_w = width_usize / 2;
         let chroma_h = height_usize / 2;
 
+        if self.cb_stride < chroma_w {
+            return Err(TileDigestError::StrideOverflow {
+                plane: "Cb",
+                stride: self.cb_stride,
+                height,
+            });
+        }
         let min_cb_len = (chroma_h - 1)
             .checked_mul(self.cb_stride)
             .and_then(|v| v.checked_add(chroma_w))
@@ -99,6 +113,13 @@ impl<'a> Yuv420PlanarFrame<'a> {
             });
         }
 
+        if self.cr_stride < chroma_w {
+            return Err(TileDigestError::StrideOverflow {
+                plane: "Cr",
+                stride: self.cr_stride,
+                height,
+            });
+        }
         let min_cr_len = (chroma_h - 1)
             .checked_mul(self.cr_stride)
             .and_then(|v| v.checked_add(chroma_w))
@@ -151,7 +172,7 @@ pub struct VideoTileAccumulator {
 impl VideoTileAccumulator {
     /// Creates a new accumulator for video of size `width` x `height`.
     pub fn new(width: u32, height: u32) -> Result<Self, TileDigestError> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(TileDigestError::InvalidDimensions { width, height });
         }
 

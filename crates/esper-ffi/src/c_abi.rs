@@ -154,7 +154,7 @@ unsafe fn slice_from_lut_ptr<'a>(ptr: *const f32, len: u32) -> Result<&'a [f32],
     if ptr.is_null() {
         return Err(ERR_NULL_PTR);
     }
-    if (ptr as usize) % std::mem::align_of::<f32>() != 0 || len > 1024 {
+    if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) || len > 1024 {
         return Err(ERR_INVALID_INPUT);
     }
     // SAFETY: Caller guarantees `ptr` is non-null, 4-byte aligned, and points to `len <= 1024`
@@ -330,7 +330,7 @@ pub unsafe extern "C" fn esper_l1_process_front_photo(
             )
         }?;
 
-        let depth_f16 = if !inp.depth_f16.is_null() && (inp.depth_f16 as usize) % 2 == 0 {
+        let depth_f16 = if !inp.depth_f16.is_null() && (inp.depth_f16 as usize).is_multiple_of(2) {
             if let Some(total) =
                 plane_len(inp.depth_w, inp.depth_h, inp.depth_stride_elems).filter(|&n| {
                     n.checked_mul(std::mem::size_of::<u16>())

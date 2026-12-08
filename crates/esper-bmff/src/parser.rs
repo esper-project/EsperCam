@@ -229,16 +229,12 @@ fn parse_hierarchical_box<'a>(
     }
 
     let children = if is_container_box(b.fourcc()) {
-        match b.child_boxes() {
-            Ok(child_list) => {
-                let mut nested = Vec::with_capacity(child_list.len());
-                for child in child_list {
-                    nested.push(parse_hierarchical_box(child, depth + 1)?);
-                }
-                nested
-            }
-            Err(_) => Vec::new(),
+        let child_list = b.child_boxes()?;
+        let mut nested = Vec::with_capacity(child_list.len());
+        for child in child_list {
+            nested.push(parse_hierarchical_box(child, depth + 1)?);
         }
+        nested
     } else {
         Vec::new()
     };

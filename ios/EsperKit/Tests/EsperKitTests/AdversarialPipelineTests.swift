@@ -445,7 +445,7 @@ final class AdversarialPipelineTests: XCTestCase {
         XCTAssertTrue(verifyReport.isVerifiedExact)
     }
 
-    // MARK: - Court-Defensibility & Fail-Closed Sensor Invariants
+    // MARK: - Fail-Closed Sensor & Verification Invariants
 
     func testSensorManagerValidatedGyroSampleEnforcesMonotonicityAndPhysicalBounds() {
         // 1. Valid reading succeeds

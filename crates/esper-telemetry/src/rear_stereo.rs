@@ -195,7 +195,7 @@ fn downsample_area_deterministic(src: &YPlaneView<'_>, out_w: usize, out_h: usiz
         return out;
     }
 
-    if src.width % out_w == 0 && src.height % out_h == 0 {
+    if src.width.is_multiple_of(out_w) && src.height.is_multiple_of(out_h) {
         let sx = src.width / out_w;
         let sy = src.height / out_h;
         let inv = 1.0 / ((sx * sy) as f64);

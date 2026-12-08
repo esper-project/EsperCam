@@ -188,12 +188,20 @@ final class EsperKitTests: XCTestCase {
         XCTAssertEqual(cgImage.width, 640)
         XCTAssertEqual(cgImage.height, 360)
 
-        // 3. Photos-compatible passthrough export verification
+        // 3. Export URL preserves the sealed finalized fMP4 verbatim and verifies exact
         let photosURL = await storage.preparePhotosExport(paths: paths)
+        XCTAssertEqual(photosURL, paths.finalizedURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: photosURL.path))
         let photosAsset = AVURLAsset(url: photosURL)
         let photosPlayable = try await photosAsset.load(.isPlayable)
-        XCTAssertTrue(photosPlayable, "photos_export.mp4 must be playable for iOS Photos import")
+        XCTAssertTrue(photosPlayable, "sealed export must remain playable for iOS Photos import")
+        let photosReport = await EsperCore.verify(
+            at: photosURL,
+            allowTestRoots: true,
+            verifyRedacted: true,
+            decoder: EsperVideoFrameDecoder()
+        )
+        XCTAssertTrue(photosReport.isVerifiedExact)
     }
 
     func test1080pDownscaledPlanarFramePerformance() throws {

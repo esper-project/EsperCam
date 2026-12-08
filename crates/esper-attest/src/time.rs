@@ -17,10 +17,17 @@ pub fn verify_time_bounds(
     )
 }
 
+/// Evaluates lower (`t_min`) and upper (`t_max`) time-bound metadata.
+///
+/// # Current Implementation Limits
+/// - RFC 3161 CMS signature verification and `TSTInfo.genTime` ASN.1 parsing are not yet
+///   implemented: `t_min_time_token` is checked for non-empty presence when `t_min_token_type != 0`
+///   but not cryptographically verified, `t_max` remains `None`, and `verified_offline` is
+///   unconditionally `false`.
 pub fn verify_time_bounds_with_options(
     capture_start_unix_ms: u64,
     t_min_token_type: u32,
-    _t_min_time_token: &[u8],
+    t_min_time_token: &[u8],
     t_max_receipt: Option<&TMaxReceipt>,
     allow_test_roots: bool,
 ) -> Result<TimeBoundsReport, AttestError> {
@@ -35,8 +42,19 @@ pub fn verify_time_bounds_with_options(
         }
     };
 
+    if t_min_token_type != 0 && t_min_time_token.is_empty() {
+        return Err(AttestError::InvalidTimeToken(
+            "Empty t_min_time_token bytes".to_string(),
+        ));
+    }
+
     let (t_max, t_max_source) = match t_max_receipt {
         Some(receipt) => {
+            if receipt.receipt_bytes.is_empty() {
+                return Err(AttestError::TimeBoundsViolation(
+                    "Empty t_max receipt bytes".to_string(),
+                ));
+            }
             let source = match receipt.receipt_type {
                 1 => "RFC3161_TSA".to_string(),
                 2 => "REKOR_LOG".to_string(),
@@ -46,13 +64,8 @@ pub fn verify_time_bounds_with_options(
                     )))
                 }
             };
-            // In a real token, t_max is parsed from genTime; for now assume capture_start + duration
-            let t_max = capture_start_unix_ms.checked_add(10_000).ok_or_else(|| {
-                AttestError::TimeBoundsViolation(format!(
-                    "capture_start_unix_ms overflow when computing t_max: {capture_start_unix_ms}"
-                ))
-            })?;
-            (Some(t_max), Some(source))
+            // Do not fabricate an unverified t_max timestamp until CMS/TSTInfo parsing is implemented.
+            (None, Some(source))
         }
         None => (None, None),
     };
@@ -64,7 +77,7 @@ pub fn verify_time_bounds_with_options(
         t_max,
         t_max_iso: None,
         t_max_source,
-        verified_offline: true,
+        verified_offline: false,
     })
 }
 
@@ -95,33 +108,55 @@ mod tests {
     }
 
     #[test]
-    fn test_t_max_addition_overflow_fails_closed() {
+    fn test_t_max_receipt_does_not_fabricate_timestamp_or_overflow() {
         for receipt_type in [1u32, 2u32] {
             let receipt = TMaxReceipt::new(receipt_type, vec![0x01, 0x02, 0x03]);
-            for bad_ts in [u64::MAX, u64::MAX - 9_999] {
-                let err = verify_time_bounds_with_options(
-                    bad_ts,
-                    1,
-                    b"RFC3161-TOKEN",
-                    Some(&receipt),
-                    false,
-                )
-                .unwrap_err();
-                assert!(
-                    matches!(err, AttestError::TimeBoundsViolation(_)),
-                    "Expected TimeBoundsViolation for ts={bad_ts}, receipt_type={receipt_type}, got {err:?}"
-                );
-            }
+            let report = verify_time_bounds_with_options(
+                u64::MAX,
+                1,
+                b"RFC3161-TOKEN",
+                Some(&receipt),
+                false,
+            )
+            .expect("valid receipt metadata should not overflow");
+            assert_eq!(report.t_max, None);
+            assert!(!report.verified_offline);
+            assert!(report.t_max_source.is_some());
         }
 
-        let boundary = verify_time_bounds_with_options(
-            u64::MAX - 10_000,
+        let empty_err = verify_time_bounds_with_options(
+            1_700_000_000_000,
             1,
             b"RFC3161-TOKEN",
-            Some(&TMaxReceipt::new(1, vec![0x01])),
+            Some(&TMaxReceipt::new(1, vec![])),
             false,
         )
-        .unwrap();
-        assert_eq!(boundary.t_max, Some(u64::MAX));
+        .unwrap_err();
+        assert!(matches!(empty_err, AttestError::TimeBoundsViolation(_)));
+
+        let unknown_err = verify_time_bounds_with_options(
+            1_700_000_000_000,
+            1,
+            b"RFC3161-TOKEN",
+            Some(&TMaxReceipt::new(99, vec![0x01])),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(unknown_err, AttestError::TimeBoundsViolation(_)));
+    }
+
+    #[test]
+    fn test_empty_t_min_token_rejected_when_non_test_type() {
+        let err_rfc =
+            verify_time_bounds_with_options(1_700_000_000_000, 1, &[], None, false).unwrap_err();
+        assert!(matches!(err_rfc, AttestError::InvalidTimeToken(_)));
+
+        let err_roughtime =
+            verify_time_bounds_with_options(1_700_000_000_000, 2, &[], None, true).unwrap_err();
+        assert!(matches!(err_roughtime, AttestError::InvalidTimeToken(_)));
+
+        let ok_test = verify_time_bounds_with_options(1_700_000_000_000, 0, &[], None, true)
+            .expect("type 0 allows empty token in test-root mode");
+        assert_eq!(ok_test.t_min_source, "TEST_OFFLINE");
     }
 }

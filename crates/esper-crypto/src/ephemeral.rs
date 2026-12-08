@@ -4,7 +4,7 @@ use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use esper_types::TAG_SEG;
 use rand_core::{CryptoRngCore, OsRng};
 use std::fmt;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Ephemeral Ed25519 signing keypair for Layer 2 rolling hash chain signatures.
 ///
@@ -25,18 +25,16 @@ impl EphemeralSigner {
 
     /// Generates an ephemeral Ed25519 keypair using the provided cryptographically secure RNG.
     pub fn generate_with_rng<R: CryptoRngCore>(rng: &mut R) -> Self {
-        let mut bytes = [0u8; 32];
-        rng.fill_bytes(&mut bytes);
-        Self {
-            secret_bytes: Zeroizing::new(bytes),
-        }
+        let mut secret_bytes = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *secret_bytes);
+        Self { secret_bytes }
     }
 
     /// Creates an ephemeral signer from raw 32-byte secret seed.
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self {
-            secret_bytes: Zeroizing::new(bytes),
-        }
+    pub fn from_bytes(mut bytes: [u8; 32]) -> Self {
+        let secret_bytes = Zeroizing::new(bytes);
+        bytes.zeroize();
+        Self { secret_bytes }
     }
 
     /// Returns the Ed25519 verifying key.

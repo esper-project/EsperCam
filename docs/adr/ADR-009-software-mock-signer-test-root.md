@@ -1,9 +1,11 @@
 # ADR-009: Software Mock Signer and Esper Test Root CA for Simulator and CI
 
-- **Status:** Accepted
+- **Status:** Accepted (Partial)
 - **Date:** 2026-11-05
-- **Squad:** INFRA/QA, CORE, IOS-SEC
 - **Applies to:** `crates/esper-attest`, `crates/esper-l2`, `crates/esper-ffi`, CI pipelines
+
+> [!NOTE]
+> **Implementation Status:** Software mock signing (`crates/esper-l2/src/signer.rs`) and mock test-root gating (`--allow-test-roots` in `crates/esper-attest/src/trust_store.rs`) are implemented. Currently `trust_store.rs` identifies mock certificates via `cert_type = 0 / 255` or `"ESPER-MOCK"` / `"MOCK"` byte prefixes and fails closed on unverified production certificate types (`1, 2, 3, 16`) until full Apple App Attestation Root CA X.509 chain verification is implemented.
 
 ---
 
@@ -53,19 +55,14 @@ Adopt **Option 3: Software Mock Signer and Esper Test Root CA with Explicit Veri
 ### Technical Design
 
 1. **Esper Test Root CA (`crates/esper-attest`):**
-   - A dedicated, hardcoded, self-signed root certificate embedded in test harnesses:
-     `CN = Esper Test Root CA (SIMULATOR AND CI ONLY)`.
-   - Never used for production signing keys.
+   - Mock certificates carry `cert_type = 0 / 255` or an explicit `"ESPER-MOCK"` / `"MOCK"` byte prefix rather than production Apple App Attestation Root CA X.509 chains.
 2. **Software Mock Signer:**
-   - Implements the `HardwareSigner` trait in safe Rust (`crates/esper-l2/src/mock.rs`).
+   - Implements the `HardwareSigner` trait in safe Rust (`crates/esper-l2/src/signer.rs`).
    - Generates deterministic test keys using `ed25519-dalek`, `p256`, and `ml-dsa`.
-   - Synthesizes valid CBOR App Attest attestation objects containing the mock certificate chain and the exact `clientDataHash` binding.
+   - Synthesizes deterministic test certificates (`ESPER-MOCK-*`) and valid P-256 / ML-DSA-65 signatures.
 3. **Verifier Policy Enforcement (`crates/esper-verify`):**
-   - Default behavior: The verifier trust store contains ONLY the production Apple App Attestation Root CA (and official Blind CA production roots).
-   - If an attestation chains to the Esper Test Root CA, verification fails immediately with:
-     `VERIFICATION_FAILED_UNTRUSTED_ROOT` / `hardware_trust_root: SOFTWARE_MOCK_ROOT`.
-   - When running with `--allow-test-roots` (CLI) or `VerifierConfig { allow_test_roots: true, .. }`, the verifier accepts the test root, but explicitly marks the report:
-     `hardware_trust_root: SOFTWARE_MOCK_ROOT`, preventing any test file from falsely claiming genuine hardware provenance.
+   - Default behavior (`allow_test_roots = false`): The verifier fails closed on mock certificates (`ESPER-MOCK` / `MOCK` / `cert_type = 0` or `255`) and on any unverified production certificate type until full X.509 root-chain verification is implemented.
+   - When running with `--allow-test-roots` (CLI) or `allow_test_roots: true`, the verifier accepts mock certificates and reports `hardware_trust_root: SOFTWARE_MOCK_ROOT`, preventing any test file from claiming genuine hardware provenance.
 
 ---
 
@@ -74,8 +71,8 @@ Adopt **Option 3: Software Mock Signer and Esper Test Root CA with Explicit Veri
 ### Positive
 - 100% automated test coverage in Linux and macOS CI without physical hardware dependencies.
 - Swift engineers can develop and debug the full capture-to-verification pipeline in the iOS Simulator.
-- Complete parity of code paths: the verifier runs the identical cryptographic verification logic against mock certificates as it does against production certificates.
+- Identical Layer 1 Merkle, Layer 2 signature, and container parsing code paths execute for mock and hardware-signed captures; only the X.509 root-chain validator remains separate and pending full implementation.
 - Zero risk of mock attestations verifying in production environments.
 
 ### Negative & Mitigations
-- **Simulator Cannot Catch Hardware-Specific Timing Stalls:** Bus stalls, thermal throttling, or Secure Enclave latency cannot be measured on the mock signer. *Mitigation:* Milestone M0 includes Task `F-07` establishing a physical device lab with 3 iPhones (Pro with LiDAR, dual-camera, single-camera) for scheduled nightly integration runs.
+- **Simulator Cannot Catch Hardware-Specific Timing Stalls:** Bus stalls, thermal throttling, or Secure Enclave latency cannot be measured on the mock signer. *Mitigation:* Hardware timing, Secure Enclave `ML-DSA-65` latency, and camera/sensor pipelines require manual verification on physical iPhones because headless CI runners execute without attached iOS devices.

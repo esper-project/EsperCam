@@ -1,8 +1,7 @@
 //! High-level JUMBF (ISO/IEC 19566-5) description, content, and superbox processing.
 
 use crate::box_format::{
-    parse_raw_boxes, read_box_header, write_box, TYPE_CBOR, TYPE_FREE, TYPE_JUMB, TYPE_JUMD,
-    TYPE_UUID,
+    parse_raw_boxes, read_box_header, write_box, TYPE_CBOR, TYPE_JUMB, TYPE_JUMD, TYPE_UUID,
 };
 use crate::error::JumbfError;
 use esper_types::ESPER_JUMBF_UUID;
@@ -130,6 +129,13 @@ impl JumbfDescription {
             let mut sig_bytes = [0u8; 32];
             sig_bytes.copy_from_slice(sig_slice);
             signature = Some(sig_bytes);
+            cursor = needed;
+        }
+
+        if cursor != data.len() {
+            return Err(JumbfError::TrailingBytes {
+                trailing: data.len() - cursor,
+            });
         }
 
         Ok(JumbfDescription {
@@ -200,6 +206,11 @@ impl JumbfBox {
                     needed: header.total_size,
                     available: data.len(),
                 })?;
+        if total_size != data.len() {
+            return Err(JumbfError::TrailingBytes {
+                trailing: data.len() - total_size,
+            });
+        }
         let children = parse_raw_boxes(superbox_payload)?;
 
         if children.is_empty() {
@@ -218,6 +229,12 @@ impl JumbfBox {
 
         if children.len() < 2 {
             return Err(JumbfError::MissingContentBox);
+        }
+        if children.len() > 2 {
+            return Err(JumbfError::ExtraChildBoxes {
+                expected: 2,
+                found: children.len(),
+            });
         }
 
         let content_box = &children[1];
@@ -262,7 +279,7 @@ pub fn wrap_jumbf_manifest_with_label(manifest_cbor: &[u8], label: Option<&str>)
 /// - A standard JUMBF superbox (`jumb`)
 /// - An MP4 top-level `uuid` box wrapping a JUMBF superbox
 ///
-/// Supports content boxes with FourCC `cbor`, `uuid`, or generic payload containers.
+/// Supports content boxes with FourCC `cbor`, or `uuid` prefixed with `ESPER_JUMBF_UUID`.
 pub fn extract_jumbf_manifest(jumbf_bytes: &[u8]) -> Result<Vec<u8>, JumbfError> {
     if jumbf_bytes.is_empty() {
         return Err(JumbfError::TruncatedHeader {
@@ -279,6 +296,12 @@ pub fn extract_jumbf_manifest(jumbf_bytes: &[u8]) -> Result<Vec<u8>, JumbfError>
             offset: 0,
             size: header.total_size,
             min_required: header.header_size,
+        });
+    }
+    if total_size > jumbf_bytes.len() {
+        return Err(JumbfError::TruncatedBox {
+            needed: header.total_size,
+            available: jumbf_bytes.len(),
         });
     }
 
@@ -323,6 +346,12 @@ pub fn extract_jumbf_manifest(jumbf_bytes: &[u8]) -> Result<Vec<u8>, JumbfError>
             })?
     };
 
+    if total_size != jumbf_bytes.len() {
+        return Err(JumbfError::TrailingBytes {
+            trailing: jumbf_bytes.len() - total_size,
+        });
+    }
+
     let inner_header = read_box_header(superbox_slice, 0)?;
     if inner_header.fourcc != TYPE_JUMB {
         return Err(JumbfError::UnexpectedBoxType {
@@ -346,6 +375,11 @@ pub fn extract_jumbf_manifest(jumbf_bytes: &[u8]) -> Result<Vec<u8>, JumbfError>
             needed: inner_header.total_size,
             available: superbox_slice.len(),
         })?;
+    if inner_total_size != superbox_slice.len() {
+        return Err(JumbfError::TrailingBytes {
+            trailing: superbox_slice.len() - inner_total_size,
+        });
+    }
     let children = parse_raw_boxes(superbox_payload)?;
 
     if children.is_empty() {
@@ -374,21 +408,36 @@ pub fn extract_jumbf_manifest(jumbf_bytes: &[u8]) -> Result<Vec<u8>, JumbfError>
     if children.len() < 2 {
         return Err(JumbfError::MissingContentBox);
     }
+    if children.len() > 2 {
+        return Err(JumbfError::ExtraChildBoxes {
+            expected: 2,
+            found: children.len(),
+        });
+    }
 
     let content_box = &children[1];
     let fourcc = content_box.fourcc();
 
-    if fourcc == TYPE_CBOR || fourcc == TYPE_FREE {
+    if fourcc == TYPE_CBOR {
         Ok(content_box.payload.to_vec())
     } else if fourcc == TYPE_UUID {
-        // If content box is uuid, skip 16-byte UUID if present
-        if content_box.payload.len() >= 16 {
-            Ok(content_box.payload[16..].to_vec())
-        } else {
-            Ok(content_box.payload.to_vec())
+        if content_box.payload.len() < 16 {
+            return Err(JumbfError::TruncatedBox {
+                needed: 16,
+                available: content_box.payload.len(),
+            });
         }
+        if content_box.payload[..16] != ESPER_JUMBF_UUID {
+            return Err(JumbfError::InvalidContentTypeUuid {
+                expected: hex::encode(ESPER_JUMBF_UUID),
+                found: hex::encode(&content_box.payload[..16]),
+            });
+        }
+        Ok(content_box.payload[16..].to_vec())
     } else {
-        // Free-form or other content box
-        Ok(content_box.payload.to_vec())
+        Err(JumbfError::UnexpectedBoxType {
+            expected: "cbor",
+            actual: String::from_utf8_lossy(&fourcc).to_string(),
+        })
     }
 }

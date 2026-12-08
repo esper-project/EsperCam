@@ -1,4 +1,4 @@
-//! Dedicated Photo Segment Builder (L1-06, JPG-02; see docs/format/cddl/esper-v1.cddl).
+//! Dedicated Photo Segment Builder (see `docs/format/cddl/esper-v1.cddl`).
 //!
 //! Produces the 86-leaf Merkle tree for still photo captures:
 //! - Leaf 0: CBOR physical context scorecard

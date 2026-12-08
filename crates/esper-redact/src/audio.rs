@@ -1,5 +1,5 @@
 //! Canonical silent and phase-continuous beep AAC audio redaction and full
-//! `moof`/`trun`/`mdat` BMFF remuxing (RED-03 / Phase 2).
+//! `moof`/`trun`/`mdat` BMFF remuxing.
 
 use crate::error::RedactionError;
 use crate::plan::{AudioRedactionSlice, AudioSliceAction};

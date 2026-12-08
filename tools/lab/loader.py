@@ -10,15 +10,7 @@ from typing import Any
 
 import numpy as np
 
-BLANK_WALL_SUFFIXES = ("58412465", "6465ded5", "ac0c7432", "22c1bef4")
-
-DEFAULT_RAW_ROOTS = (
-    "FrontLogs/raw_captures",
-    "OutsideLogs/raw_captures",
-    "RearFlatScreenLogs/raw_captures",
-    "RearIndoorAndWall/raw_captures",
-    "tools/lab/sessions",
-)
+DEFAULT_RAW_ROOTS = ("tools/lab/sessions",)
 
 
 @dataclass
@@ -215,15 +207,6 @@ def _classify_rear(folder_group: str, bundle_id: str, meta: dict[str, Any]) -> t
             return "CURVED_SCREEN", False
         if sc in ("OUTDOOR_3D", "BLANK_WALL", "INDOOR_3D", "TRAP_BLINDS"):
             return sc, False
-    if "Outside" in folder_group:
-        return "OUTDOOR_3D", meta_label not in ("REAL_OUTDOOR_3D", "REAL_INDOOR_3D")
-    if "RearFlatScreen" in folder_group:
-        cls = "FLAT_DISPLAY_05X" if zoom_d10 <= 6 else "FLAT_DISPLAY_1X2X"
-        return cls, meta_label != "FLAT_DISPLAY"
-    if "RearIndoorAndWall" in folder_group:
-        if any(bundle_id.endswith(suffix) for suffix in BLANK_WALL_SUFFIXES):
-            return "BLANK_WALL", meta_label != "BLANK_WALL"
-        return "INDOOR_3D", meta_label != "REAL_INDOOR_3D"
     return meta_label, False
 
 

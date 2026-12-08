@@ -258,6 +258,21 @@ fn test_redacted_photo_verification_wiped_tiles() {
         esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1),
         esper_types::RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
 
     // Re-wrap and re-inject into wiped JPEG
     let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
@@ -310,6 +325,21 @@ fn test_tampered_untouched_tile_in_redacted_photo_fails() {
         esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1),
         esper_types::RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
 
     // Corrupt an untouched tile in the D_k table of the manifest (e.g. tile 2)
     manifest.segment_disclosures[0]
@@ -362,4 +392,152 @@ fn test_jpeg_missing_scorecard_fails_closed() {
         "Physical context verification failed or unverified.".to_string()
     );
     assert!(report.scorecard_summary.is_none());
+}
+
+#[test]
+fn test_redacted_photo_unpunctured_seed_fails_closed() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer);
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+    let wiped_stripped = wipe_tiles_lossless(&pre_redaction_stripped, &[1]).unwrap();
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+    manifest.redacted_leaves = Some(vec![
+        esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        esper_types::RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+
+    // 1. Seed present without punctured_nodes -> fail closed
+    let cbor_seed_only = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf_seed_only = esper_jumbf::wrap_jumbf_manifest(&cbor_seed_only);
+    let jpeg_seed_only = inject_app11_jumbf(&wiped_stripped, &jumbf_seed_only, 1).unwrap();
+    let rep_seed_only = verify_session(&jpeg_seed_only, true);
+    assert_eq!(
+        rep_seed_only.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(rep_seed_only
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Unpunctured root seed is forbidden"));
+
+    // 2. Both seed and punctured_nodes populated -> fail closed
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0]
+        .salt_disclosure
+        .punctured_nodes = Some(covering_nodes);
+    let cbor_both = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf_both = esper_jumbf::wrap_jumbf_manifest(&cbor_both);
+    let jpeg_both = inject_app11_jumbf(&wiped_stripped, &jumbf_both, 1).unwrap();
+    let rep_both = verify_session(&jpeg_both, true);
+    assert_eq!(
+        rep_both.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(rep_both
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Unpunctured root seed is forbidden"));
+}
+
+#[test]
+fn test_redacted_photo_without_final_flag_returns_incomplete() {
+    use esper_l2::chain::L2SessionEngine;
+    use esper_l2::signer::MockHardwareSigner;
+    use esper_types::{
+        CRYPTO_SUITE_P256_SW_MLDSA, FLAG_FINAL, PROFILE_STANDARD, T_MIN_TOKEN_RFC3161,
+    };
+
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockHardwareSigner::new_hybrid();
+    let eph = esper_crypto::EphemeralSigner::generate();
+    let seed = [0x66u8; 16];
+
+    let pre_stripped = strip_app11_markers(&raw_jpeg).unwrap();
+    let tile_digests = esper_jpeg::extract_tile_digests_from_jpeg(&pre_stripped).unwrap();
+    let leaf0_cbor = esper_telemetry::default_rear_3d_leaf0(1_700_000_000_000)
+        .to_cbor()
+        .unwrap();
+
+    let commitment = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_scorecard(leaf0_cbor)
+        .with_stripped_jpeg(&pre_stripped)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+    let seg_root = commitment.segment_root();
+
+    let anchor = esper_l2::anchor::build_anchor(
+        PROFILE_STANDARD,
+        CRYPTO_SUITE_P256_SW_MLDSA,
+        1_700_000_000_000,
+        T_MIN_TOKEN_RFC3161,
+        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00],
+        eph.pubkey(),
+        seg_root,
+        &signer,
+    )
+    .unwrap();
+    let mut engine = L2SessionEngine::new(anchor.clone(), eph).unwrap();
+    // Ephemeral-only segment (is_final = false -> FLAG_FINAL cleared)
+    let rec = engine
+        .step_segment(&seg_root, 100, false, Some(&signer))
+        .unwrap();
+    assert_eq!(rec.flags & FLAG_FINAL, 0);
+
+    let mut manifest = esper_manifest::ManifestBuilder::new([0x22; 16], anchor);
+    manifest.add_segment(rec, commitment.disclosure);
+    let mut m = manifest.build();
+
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_stripped);
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &m.segment_disclosures[0].dk_table.as_ref().unwrap().tiles[0],
+    );
+    m.redacted_leaves = Some(vec![
+        esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        esper_types::RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    m.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    m.segment_disclosures[0].dk_table.as_mut().unwrap().tiles[0].clear();
+
+    let wiped_stripped = wipe_tiles_lossless(&pre_stripped, &[1]).unwrap();
+    let cbor = esper_manifest::serialize_manifest(&m).unwrap();
+    let jumbf = esper_jumbf::wrap_jumbf_manifest(&cbor);
+    let nonfinal_redacted = inject_app11_jumbf(&wiped_stripped, &jumbf, 1).unwrap();
+
+    let rep = verify_session(&nonfinal_redacted, true);
+    assert_eq!(
+        rep.authenticity_status,
+        AuthenticityStatus::VerifiedIncomplete
+    );
 }

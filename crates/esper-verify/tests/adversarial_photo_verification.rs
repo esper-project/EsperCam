@@ -185,6 +185,15 @@ fn test_8c_arbitrary_tampering_of_unredacted_tile_masquerading_as_redaction() {
         RedactedLeafEntry::new(1, 1, orig_leaf_1),
         RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
 
     let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
     let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
@@ -493,6 +502,15 @@ fn test_8b_malicious_redaction_alter_unredacted_tile_coefficients_in_jpeg() {
         RedactedLeafEntry::new(1, 1, orig_leaf_1),
         RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
     // DkTable remains the authentic signed DkTable from capture:
     // (Tile 2's expected digest is the authentic un-wiped digest)
 
@@ -547,6 +565,15 @@ fn test_7_lossless_wiped_photo_verified_redacted_exact() {
         RedactedLeafEntry::new(1, 1, orig_leaf_1),
         RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
 
     let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
     let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
@@ -594,6 +621,15 @@ fn test_8_malicious_redaction_tampered_unredacted_tile_in_dk_table_fails() {
         RedactedLeafEntry::new(1, 1, orig_leaf_1),
         RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
 
     // Maliciously tamper with tile 2 digest in the disclosed D_k table
     manifest.segment_disclosures[0]
@@ -733,6 +769,15 @@ fn test_10_signed_and_redacted_256x256_jpegs_in_memory_verification() {
         RedactedLeafEntry::new(1, 1, orig_leaf_1),
         RedactedLeafEntry::new(1, 2, orig_leaf_2),
     ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
 
     let new_manifest_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
     let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
@@ -821,4 +866,201 @@ fn test_12_crafted_app11_deep_cbor_fails_closed() {
         .failure_reason
         .as_deref()
         .is_some_and(|r| r.contains("nesting depth")));
+}
+
+#[test]
+fn test_13_forged_nonzero_dct_in_redacted_tile_with_rewritten_dktable_fails_closed() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
+
+    let pre_redaction_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_redaction_stripped);
+    let orig_tile_0_digest = manifest.segment_disclosures[0]
+        .dk_table
+        .as_ref()
+        .unwrap()
+        .tiles[0]
+        .clone();
+    let orig_leaf_2 = esper_crypto::leaf_hash(&salts[2], &orig_tile_0_digest);
+
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+
+    // Attack A: keep original non-zero DCT pixels on tile 1 AND leave matching dk_table.tiles[0]
+    let cbor_leaked = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf_leaked = esper_jumbf::wrap_jumbf_manifest(&cbor_leaked);
+    let attack_a = inject_app11_jumbf(&pre_redaction_stripped, &jumbf_leaked, 1).unwrap();
+    let rep_a = verify_session(&attack_a, true);
+    assert_eq!(
+        rep_a.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // Attack B: clear dk_table.tiles[0] properly, but keep non-zero DCT pixels in redacted tile 1
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+    let cbor_cleared = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let jumbf_cleared = esper_jumbf::wrap_jumbf_manifest(&cbor_cleared);
+    let attack_b = inject_app11_jumbf(&pre_redaction_stripped, &jumbf_cleared, 1).unwrap();
+    let rep_b = verify_session(&attack_b, true);
+    assert_eq!(
+        rep_b.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(
+        rep_b
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("non-zero DCT coefficients"),
+        "expected non-zero DCT coefficient rejection, got {:?}",
+        rep_b.failure_reason
+    );
+}
+
+#[test]
+fn test_14_redacted_photo_retaining_plaintext_dktable_digest_fails_closed() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let orig_jumbf = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let orig_cbor = esper_jumbf::extract_jumbf_manifest(&orig_jumbf).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&orig_cbor).unwrap();
+
+    let pre_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_stripped);
+    let leaked_digest = manifest.segment_disclosures[0]
+        .dk_table
+        .as_ref()
+        .unwrap()
+        .tiles[0]
+        .clone();
+    let orig_leaf_2 = esper_crypto::leaf_hash(&salts[2], &leaked_digest);
+
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+
+    // Retaining the plaintext pre-redaction digest on a redacted tile must fail closed
+    let wiped_stripped = wipe_tiles_lossless(&pre_stripped, &[1]).unwrap();
+    let tampered_cbor = esper_manifest::serialize_manifest(&manifest).unwrap();
+    let tampered_jumbf = esper_jumbf::wrap_jumbf_manifest(&tampered_cbor);
+    let tampered_jpeg = inject_app11_jumbf(&wiped_stripped, &tampered_jumbf, 1).unwrap();
+    let rep = verify_session(&tampered_jpeg, true);
+    assert_eq!(rep.authenticity_status, AuthenticityStatus::TamperedInvalid);
+    assert!(
+        rep.failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("leaked plaintext digest in DkTable"),
+        "expected leaked digest failure reason, got {:?}",
+        rep.failure_reason
+    );
+}
+
+#[test]
+fn test_15_redacted_photo_rejects_duplicate_audio_and_invalid_redacted_leaves() {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let orig_jumbf = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let orig_cbor = esper_jumbf::extract_jumbf_manifest(&orig_jumbf).unwrap();
+    let mut base_manifest = esper_manifest::deserialize_manifest(&orig_cbor).unwrap();
+
+    let pre_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = base_manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_stripped);
+    let orig_digest_0 = base_manifest.segment_disclosures[0]
+        .dk_table
+        .as_ref()
+        .unwrap()
+        .tiles[0]
+        .clone();
+    let orig_leaf_2 = esper_crypto::leaf_hash(&salts[2], &orig_digest_0);
+
+    base_manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    base_manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    base_manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+
+    let wiped_stripped = wipe_tiles_lossless(&pre_stripped, &[1]).unwrap();
+
+    // 1. Duplicate (1, 2) entry
+    let mut dup = base_manifest.clone();
+    dup.redacted_leaves
+        .as_mut()
+        .unwrap()
+        .push(RedactedLeafEntry::new(1, 2, orig_leaf_2));
+    let dup_jpeg = inject_app11_jumbf(
+        &wiped_stripped,
+        &esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&dup).unwrap()),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_session(&dup_jpeg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 2. Invalid JPEG leaf indices: 0 (scorecard) and 66 (audio slice out of range for photo)
+    for bad_leaf in [0u8, 66u8] {
+        let mut bad = base_manifest.clone();
+        bad.redacted_leaves
+            .as_mut()
+            .unwrap()
+            .push(RedactedLeafEntry::new(1, bad_leaf, [0x55; 32]));
+        let bad_jpeg = inject_app11_jumbf(
+            &wiped_stripped,
+            &esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&bad).unwrap()),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_session(&bad_jpeg, true).authenticity_status,
+            AuthenticityStatus::TamperedInvalid
+        );
+    }
 }

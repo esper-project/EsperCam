@@ -53,12 +53,22 @@ impl Fmp4Index {
                 FourCc::FTYP if ftyp_box.is_none() => {
                     ftyp_box = Some(b);
                 }
-                FourCc::MOOV if moov_box.is_none() => {
+                FourCc::MOOV => {
+                    if moov_box.is_some() {
+                        return Err(BmffError::MalformedFragment(
+                            "Duplicate top-level 'moov' boxes".into(),
+                        ));
+                    }
                     moov_box = Some(b);
                 }
                 FourCc::UUID => {
                     if let Some(uuid) = b.uuid() {
                         if uuid == &ESPER_JUMBF_UUID {
+                            if esper_uuid_range.is_some() {
+                                return Err(BmffError::MalformedFragment(
+                                    "Duplicate top-level Esper 'uuid' boxes".into(),
+                                ));
+                            }
                             esper_uuid_range = Some(b.box_range());
                         }
                     }
@@ -212,7 +222,7 @@ impl Fmp4Index {
     }
 }
 
-/// Fragment indexer utility matching the Milestone M1 interface.
+/// Fragment indexer utility for ISO BMFF fMP4 segments.
 pub struct FragmentIndexer;
 
 impl FragmentIndexer {

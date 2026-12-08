@@ -72,9 +72,9 @@ pub fn check_tile_distance_default(
 }
 
 /// Checks that the distance between `d_orig` and `d_decoded` satisfies:
-/// - for j in 0..16: |d_orig[j] - d_decoded[j]| <= tau_y
-/// - for j in 16..24: |d_orig[j] - d_decoded[j]| <= tau_c
-/// - sum_{j=0..23} |d_orig[j] - d_decoded[j]| <= tau_l1_x24
+/// - for `j in 0..16`: `|d_orig[j] - d_decoded[j]| <= tau_y`
+/// - for `j in 16..24`: `|d_orig[j] - d_decoded[j]| <= tau_c`
+/// - `sum_{j=0..23} |d_orig[j] - d_decoded[j]| <= tau_l1_x24`
 pub fn check_tile_distance(
     d_orig: &[u8; 24],
     d_decoded: &[u8; 24],

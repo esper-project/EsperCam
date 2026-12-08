@@ -17,9 +17,9 @@ pub const P_LOW_BP: u16 = 1_000;
 pub const P_HIGH_BP: u16 = 1_800;
 
 /// Normative trust disclosure attached to every telemetry evaluation report.
-pub const TELEMETRY_TRUST_NOTE: &str = "Layer 1 physical telemetry evaluates single-shot Rear dual-camera epipolar planarity (0.2-3 m effective range) or Front unfiltered TrueDepth 3D geometry and outputs a signed 6x4 spatial tile map. PLANAR_CONSISTENT means no 3D depth step exceeded noise bounds (consistent with a flat surface, curved monitor ambiguity, or >4 m distant scene); it is physical scene context separate from Layer 0 hardware signing.";
+pub const TELEMETRY_TRUST_NOTE: &str = "Layer 1 physical telemetry evaluates single-shot Rear dual-camera epipolar planarity (0.2-3 m effective range) or Front unfiltered TrueDepth 3D geometry and outputs a signed 6x4 spatial tile map. PLANAR_CONSISTENT means no 3D depth step exceeded noise bounds (consistent with a flat surface, curved monitor ambiguity, or >4 m distant scene); it is physical scene context separate from Layer 2 hardware signing.";
 
-/// Court-admissible Layer 1 verdict.
+/// Deterministic Layer 1 telemetry verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Verdict {
     #[serde(rename = "3D_VERIFIED")]

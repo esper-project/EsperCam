@@ -78,6 +78,11 @@ public enum EsperCore {
         try _attachTmaxReceiptCore(path: url.path, receipt: receipt)
     }
 
+    /// Computes `Final_Chain_Hash` from an `.mp4` or `.jpg` container's embedded manifest.
+    public static func extractFinalChainHash(from data: Data) throws -> Data {
+        try _extractFinalChainHashCore(mediaBytes: data)
+    }
+
     /// Derives a 1,952-byte FIPS 204 ML-DSA-65 public key from a 32-byte seed.
     public static func mldsa65Pubkey(fromSeed seed: Data) throws -> Data {
         try _mldsa65PubkeyFromSeedCore(seed)
@@ -100,6 +105,10 @@ private func _capturePhotoCore(
 
 private func _attachTmaxReceiptCore(path: String, receipt: Data) throws {
     try attachTmaxReceipt(path: path, receipt: receipt)
+}
+
+private func _extractFinalChainHashCore(mediaBytes: Data) throws -> Data {
+    try extractFinalChainHash(mediaBytes: mediaBytes)
 }
 
 private func _mldsa65PubkeyFromSeedCore(_ seed: Data) throws -> Data {
@@ -129,7 +138,7 @@ public enum EsperMediaClassification: String, CaseIterable, Equatable, Sendable 
     public var statusDescription: String {
         switch self {
         case .authentic:
-            return "Original, unedited capture with valid hardware signatures and verified Leaf 0 physical telemetry."
+            return "Valid Esper cryptographic proof chain; inspect verification details for session completeness, trust root, and Layer 1 physical context."
         case .altered:
             return "Esper manifest detected, but media content, signatures, or Leaf 0 commitments were tampered with."
         case .incompatible:

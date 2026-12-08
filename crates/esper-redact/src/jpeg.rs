@@ -1,4 +1,4 @@
-//! Lossless JPEG MCU wipe redaction end-to-end wrapper (RED-05).
+//! Lossless JPEG MCU wipe redaction end-to-end wrapper.
 
 use crate::error::RedactionError;
 use crate::plan::TileId;

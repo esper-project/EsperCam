@@ -199,34 +199,14 @@ public final class EsperStorageManager {
     }
 
     #if canImport(AVFoundation)
-    /// Produces a standard non-fragmented MP4 container via lossless passthrough remuxing for iOS Camera Roll import.
+    /// Returns the sealed fMP4 container URL for export and verification without altering container boxes.
+    ///
+    /// Esper preserves fragmented `moof`/`mdat` layout verbatim because flattening via
+    /// `AVAssetExportPresetPassthrough` discards fragment boundaries and breaks `Leaf 1` integrity.
     public func preparePhotosExport(paths: SessionPaths) async -> URL {
-        let sourceURL = FileManager.default.fileExists(atPath: paths.finalizedURL.path)
+        FileManager.default.fileExists(atPath: paths.finalizedURL.path)
             ? paths.finalizedURL
             : paths.captureURL
-        if FileManager.default.fileExists(atPath: paths.photosExportURL.path) {
-            try? FileManager.default.removeItem(at: paths.photosExportURL)
-        }
-
-        let asset = AVURLAsset(url: sourceURL)
-        guard let exportSession = AVAssetExportSession(
-            asset: asset,
-            presetName: AVAssetExportPresetPassthrough
-        ) else {
-            return sourceURL
-        }
-
-        exportSession.outputURL = paths.photosExportURL
-        exportSession.outputFileType = .mp4
-        exportSession.shouldOptimizeForNetworkUse = true
-        await exportSession.export()
-
-        if exportSession.status == .completed,
-           FileManager.default.fileExists(atPath: paths.photosExportURL.path) {
-            _ = try? recoverSession(journalURL: paths.journalURL, mediaURL: paths.photosExportURL)
-            return paths.photosExportURL
-        }
-        return sourceURL
     }
     #endif
 

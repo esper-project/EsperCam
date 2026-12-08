@@ -1,4 +1,4 @@
-//! Adversarial stress-testing suite for Milestone 4 (Redaction Engine & Video Layer 1 Verification).
+//! Adversarial stress tests for selective redaction and video Layer 1 verification.
 //!
 //! Empirically challenges:
 //! 1. Seed-tree puncturing: mathematical salt un-derivability & rejection of leaked salts (Leaf 1, tiles, audio).
@@ -153,6 +153,9 @@ fn build_redacted_test_session() -> (Vec<u8>, EsperManifest, [[u8; 24]; 64], [u8
 
     let covering_nodes = compute_covering_nodes(&seg2_seed, &[1, 2, 66]);
     disclosures[1].salt_disclosure = SaltDisclosure::punctured(covering_nodes);
+    if let Some(dk) = disclosures[1].dk_table.as_mut() {
+        dk.tiles[0].clear();
+    }
 
     let mut manifest_builder = ManifestBuilder::new(session_id, anchor);
     for (r, d) in chain_records.into_iter().zip(disclosures) {

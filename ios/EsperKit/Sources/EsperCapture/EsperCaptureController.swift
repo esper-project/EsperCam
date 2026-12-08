@@ -467,6 +467,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     // On-demand single-frame JPEG continuation used on shutter press when PhotoOutput is absent (Rear MultiCam).
     private var pendingStillJpegContinuation: CheckedContinuation<Data?, Never>?
+    private var pendingStillJpegToken: UUID?
 
     private var activeAudioChannelCount: Int = 1
     private var activeAudioSampleRate: Double = 48000
@@ -1772,17 +1773,25 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     private func captureNextPrimaryStillJpeg() async -> Data? {
         await withCheckedContinuation { continuation in
+            let requestToken = UUID()
             stateLock.lock()
             let prev = pendingStillJpegContinuation
             pendingStillJpegContinuation = continuation
+            pendingStillJpegToken = requestToken
             stateLock.unlock()
             prev?.resume(returning: nil)
 
             telemetryQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 guard let self else { return }
                 self.stateLock.lock()
-                let timedOut = self.pendingStillJpegContinuation
-                self.pendingStillJpegContinuation = nil
+                let timedOut: CheckedContinuation<Data?, Never>?
+                if self.pendingStillJpegToken == requestToken {
+                    timedOut = self.pendingStillJpegContinuation
+                    self.pendingStillJpegContinuation = nil
+                    self.pendingStillJpegToken = nil
+                } else {
+                    timedOut = nil
+                }
                 self.stateLock.unlock()
                 timedOut?.resume(returning: nil)
             }
@@ -2183,6 +2192,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         internalIsTransitioning = true
         let cancelledStillCont = pendingStillJpegContinuation
         pendingStillJpegContinuation = nil
+        pendingStillJpegToken = nil
         let oldSyncBox = SynchronizerBox(dataOutputSynchronizer)
         let oldPOut = primaryVideoOutput
         let oldSOut = shadowVideoOutput
@@ -4038,6 +4048,7 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         let writer = activeSegmentWriter
         let stillCont = pendingStillJpegContinuation
         pendingStillJpegContinuation = nil
+        pendingStillJpegToken = nil
         let isVideoOrRec = (internalCaptureMode == .video) || internalIsRecording
         if !isVideoOrRec {
             windowPrimaryFrameCount += 1
@@ -4223,6 +4234,7 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         let writer = activeSegmentWriter
         let stillCont = pendingStillJpegContinuation
         pendingStillJpegContinuation = nil
+        pendingStillJpegToken = nil
         let isVideoOrRec = (internalCaptureMode == .video) || internalIsRecording
         let pDev = primaryDevice
         if !isVideoOrRec {
@@ -4408,6 +4420,7 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             let writer = activeSegmentWriter
             let stillCont = pendingStillJpegContinuation
             pendingStillJpegContinuation = nil
+            pendingStillJpegToken = nil
             stateLock.unlock()
             writer?.appendVideoSampleBuffer(vSync.sampleBuffer)
             enqueueStillJpegEncoding(stillCont, sampleBuffer: vSync.sampleBuffer)

@@ -1,9 +1,11 @@
 # ADR-006: Pure-Rust Cryptographic Libraries, Explicit Secure Enclave Hardware Boundary
 
-- **Status:** Accepted
+- **Status:** Accepted (Partial)
 - **Date:** 2026-11-05
-- **Squad:** CORE, IOS-SEC
 - **Applies to:** `crates/esper-crypto`, `crates/esper-l2`, `ios/EsperKit/Sources/EsperSecurity`
+
+> [!NOTE]
+> **Implementation Status:** Core pure-Rust crates (`sha2`, `hmac`, `ed25519-dalek`, `p256`, `ml-dsa`, `zeroize`) and the `HardwareSigner` boundary are implemented. `blind-rsa-signatures`, `x509-cert`, `der`, and `cms` are planned additions (not yet declared in `Cargo.toml`) for Profile 2 Blind CA and full X.509/RFC 3161 chain verification.
 
 ---
 
@@ -11,7 +13,7 @@
 
 Cryptographic integrity in Esper v1 demands strict isolation between hardware-backed private keys and application memory.
 - In **Profile 1**, the device uses a permanent hardware Device Signing Key (DSK) inside the Secure Enclave.
-- In **Profile 2**, the device uses a single-use blind-certified keypair, also generated inside the Secure Enclave (or Keychain under suite `0x0002` fallback).
+- In **Profile 2**, the device uses a single-use blind-certified keypair, also generated inside the Secure Enclave (or Keychain fallback under Suite `0x0001` per ADR-013).
 - Across both profiles, each session generates an ephemeral in-memory **`Ed25519`** keypair for fast per-segment chain signing.
 
 If hardware private keys were extracted or handled within user-space application memory or the Rust heap, a buffer overrun or memory disclosure bug could compromise device identity or recording non-repudiation.
@@ -54,27 +56,19 @@ Adopt **Option 3: RustCrypto Suite with Explicit Hardware Boundary Trait**.
 | **Ed25519** | `ed25519-dalek` | Ephemeral session key generation, per-segment signing |
 | **ECDSA P-256** | `p256` | Hardware DSK signature verification, SEC1 point parsing |
 | **ML-DSA-65** | `ml-dsa` | FIPS 204 post-quantum signature verification (NIST ACVP validated) |
-| **Blind RSA** | `blind-rsa-signatures` | IETF RFC 9474 RSABSSA-SHA384-PSS-Randomized blinding & unblinding |
-| **X.509 / DER / CMS** | `x509-cert`, `der`, `cms` | Apple App Attest certificate chain verification, RFC 3161 tokens |
+| **Blind RSA** | `blind-rsa-signatures` *(planned)* | IETF RFC 9474 RSABSSA-SHA384-PSS-Randomized blinding & unblinding |
+| **X.509 / DER / CMS** | `x509-cert`, `der`, `cms` *(planned)* | Apple App Attest certificate chain verification, RFC 3161 tokens |
 | **Secret Zeroization** | `zeroize` | Secure RAM wiping for ephemeral keys upon session close |
-| **Entropy** | `getrandom` | OS-backed CSPRNG for seed trees and ephemeral keys |
+| **Entropy** | `rand_core` (`OsRng`) | OS-backed CSPRNG for seed trees and ephemeral keys |
 
-### Hardware Signer Trait (`crates/esper-l2`)
+### Hardware Signer Trait (`crates/esper-l2/src/signer.rs`)
 
 ```rust
 pub trait HardwareSigner: Send + Sync {
-    /// Request hardware signature over a domain-separated digest
-    fn sign_digest(
-        &self,
-        key_type: HardwareKeyType, // P256 or MLDSA65
-        digest: &[u8; 32],
-    ) -> Result<Signature, HardwareSignerError>;
-
-    /// Returns the public key bytes for inclusion in Session Anchor
-    fn public_key(&self, key_type: HardwareKeyType) -> Result<Vec<u8>, HardwareSignerError>;
-
-    /// Returns the signer certificate / attestation bundle
-    fn signer_certificate(&self) -> Result<(u8, Vec<u8>), HardwareSignerError>;
+    fn sign(&self, format: u32, payload: &[u8]) -> Result<Vec<u8>, SignerError>;
+    fn public_key(&self, format: u32) -> Result<Vec<u8>, SignerError>;
+    fn certificate(&self) -> Result<(u32, Vec<u8>), SignerError>;
+    fn destroy(&mut self) -> Result<(), SignerError>;
 }
 ```
 

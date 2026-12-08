@@ -1,32 +1,68 @@
-# EsperCam v1
+# EsperCam
 
 [![CI](https://github.com/StanWski/EsperCam/actions/workflows/ci.yml/badge.svg)](https://github.com/StanWski/EsperCam/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Swift](https://img.shields.io/badge/swift-5.9%2B-blue.svg)](https://swift.org)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-green.svg)](#license)
 
-**EsperCam (Esper v1)** is an end-to-end, format-compatible media provenance and reality attestation pipeline designed to run on existing commercial hardware (iOS, Android, and embedded Linux/RTOS cameras).
+**EsperCam** (`Esper v1` wire format) is a Rust and Swift media provenance, selective redaction, and physical-sensor attestation pipeline for fragmented MP4 (`.mp4`) and JPEG (`.jpg`) captures. It embeds deterministic CBOR manifests inside standard ISO/IEC 19566-5 JUMBF boxes so signed media remains playable in standard decoders.
 
-Esper proves that a photo, video, or audio recording was captured by a genuine physical device in a physical 3D environment—reliably rejecting flat-screen replays, synthetic deepfakes, and presentation attacks—while supporting selective redaction (e.g., blurring faces or muting audio with information-theoretic hiding) and recorder anonymity without breaking standard media playback.
+> **Status: Experimental / Pre-Audit (`0.1.0`, wire format `Esper v1`)**
+>
+> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, redaction, and Layer 1 telemetry are implemented and tested, while Apple App Attest X.509 chain verification and RFC 3161 CMS timestamp verification remain incomplete in `crates/esper-attest`. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
 
 ---
 
-## Key Pillars
+## Implementation Status
 
-1. **Deterministic Physical Reality Telemetry (`esper-l1-v1`)**
-   - **Rear MultiCam Epigeometry (`EXT_ID_REAR_V1`)**: Deterministic multi-scale Shi-Tomasi corners, epipolar ZNCC matching, essential-matrix orthogonality gating, and `SplitMix64` RANSAC homography with a `6x4` spatial tile map (`ADR-012`).
-   - **Front TrueDepth 3D Plane RANSAC (`EXT_ID_FRONT_V1`)**: Unfiltered `DepthFloat16` back-projection, radial `inverseLUT` undistortion, deterministic 3D plane RANSAC + `3x3` Jacobi polish, and `6x4` spatial tile classification.
-   - **Telemetry-Blind Video Mode (`EXT_ID_NONE`)**: Video segments emit `ext_id = 0` (`TELEMETRY_ABSENT`) while keeping full Layer 0 / Layer 2 cryptographic integrity and selective redaction intact.
+| Component | Status | Notes |
+|---|---|---|
+| Layer 1 Merkle & GGM seed-tree commitments | Implemented | 86-leaf salted Merkle trees, 7-level GGM seed trees, deterministic CBOR (`RFC 8949`) |
+| Layer 2 chain & hybrid `P-256 + ML-DSA-65` signatures | Implemented | Rolling SHA-256 segment chains; Suites `0x0001` (software PQ) and `0x0002` (`SecureEnclave.MLDSA65`) |
+| Selective redaction (`esper-redact`) | Implemented | GGM seed-tree puncturing, lossless JPEG DCT/MCU wipe, fMP4 audio muting & tile tolerance checks |
+| Container packaging (`esper-bmff`, `esper-jpeg`, `esper-jumbf`) | Implemented | Top-level MP4 `uuid` boxes and chunked JPEG `APP11` markers (`ISO/IEC 19566-5`) |
+| Layer 1 physical telemetry (`esper-l1-v1`) | Implemented | Deterministic `f64` Rear MultiCam epigeometry & Front TrueDepth 3D RANSAC; replayed offline on 84 `iPhone 15` `EsperLab` bundles ([ADR-012](./docs/adr/ADR-012-stage3-holistic-l1-v1.md)) |
+| Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 22 negative tamper vectors (`test-vectors/v1/`) |
+| iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); live `EsperCam` capture pending device validation |
+| Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
+| RFC 3161 TSA verification (`esper-attest`) | Partial | `TimeStampReq` DER builder & iOS HTTPS `PKIStatus` validation implemented; offline CMS signature & `TSTInfo.genTime` verification pending (`verified_offline: false`, `t_max: null`) |
+| Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |
+| Android & embedded Linux capture clients | Planned | Not implemented |
 
-2. **Dual-Commitment Framing & Selective Redaction**
-   - Employs deterministic Merkle hash trees and seed-tree puncturing to allow redaction (blurring faces or muting audio) while preserving verifiable mathematical integrity of unredacted media.
+---
 
-3. **Hardware-Backed Cryptographic Attestation**
-   - **Profile 1 (Standard)**: Pseudonymous hardware attestation via Apple App Attest / Secure Enclave or Android StrongBox/KeyAttestation.
-   - **Profile 2 (High-Assurance)**: Single-use blind-signed hardware certificates (RFC 9474 Blind RSA-3072) with post-quantum `ML-DSA-65` counter-signatures and ephemeral key zeroization on recording completion.
+## Quick Start
 
-4. **Standards & Codec Compatibility**
-   - Output wraps seamlessly into standard ISO BMFF / fragmented MP4 (`.mp4`) and JPEG (`.jpg`) containers with standard JUMBF (ISO/IEC 19566-5) boxes. Files remain playable on standard media players.
+### Prerequisites
+
+* **Rust**: 1.88 or later (`rustup default stable`)
+* **Python**: 3.12 or later (for dependency-rule and E2E scripts)
+* **macOS 26 / Xcode 26+** (only required for building `EsperCore.xcframework` and running Swift/iOS targets)
+
+### Build and Test the Rust Workspace
+
+```bash
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+python3 scripts/check-dependency-rules.py
+```
+
+### Run the `esper` CLI
+
+Verify the included synthetic conformance session (signed with the test root CA, which requires `--allow-test-roots`):
+
+```bash
+cargo run -q -p esper-cli -- verify --allow-test-roots test-vectors/v1/golden_session.mp4
+```
+
+Emit structured JSON verification output or inspect container structure:
+
+```bash
+cargo run -q -p esper-cli -- verify --json --allow-test-roots test-vectors/v1/golden_session.mp4
+cargo run -q -p esper-cli -- dump test-vectors/v1/golden_session.mp4
+```
+
+See [docs/verification.md](./docs/verification.md) for all subcommands (`verify`, `dump`, `redact`, `vectors gen`), exit codes, and field definitions.
 
 ---
 
@@ -34,100 +70,50 @@ Esper proves that a photo, video, or audio recording was captured by a genuine p
 
 | Document | Purpose |
 |---|---|
-| [**`AGENTS.md`**](./AGENTS.md) | **Engineering & Evidentiary Standards**: Court-admissible rigor, cryptographic hygiene, memory safety, and peer-review gates. |
-| [**`docs/adr/`**](./docs/adr/) | **Architecture Decision Records**: Formal ADRs (`ADR-001` through `ADR-013`) covering UniFFI, deterministic CBOR, PQC hybrid suites, and Layer 1 telemetry (`esper-l1-v1`). |
-| [**`docs/format/cddl/`**](./docs/format/cddl/) | **Normative Wire Schemas (RFC 8610 CDDL)**: [`esper-v1.cddl`](./docs/format/cddl/esper-v1.cddl) and Layer 1 [`scorecard.cddl`](./docs/format/cddl/scorecard.cddl). |
-| [**`docs/format/json-schema/verification-report.json`**](./docs/format/json-schema/verification-report.json) | **Verification Report Schema**: JSON Schema for `esper verify --json` outputs. |
-| [**`test-vectors/`**](./test-vectors/) | **Conformance Test Vectors**: Golden MP4/CBOR artifacts (`golden_session.mp4`, `tamper_01..22_*.mp4`, `format/scorecard.json`) validated by Rust and Swift tests. |
+| [docs/architecture.md](./docs/architecture.md) | 4-layer data model, Merkle/GGM seed trees, crate dependency DAG, and UniFFI bridge |
+| [docs/threat-model.md](./docs/threat-model.md) | Trust assumptions, what EsperCam proves vs. non-goals, and open verification gaps |
+| [docs/verification.md](./docs/verification.md) | `esper` CLI reference, verdicts, exit codes, and JSON output guide |
+| [docs/format/](./docs/format/README.md) | Normative RFC 8610 CDDL schemas and verification report JSON Schema |
+| [docs/adr/](./docs/adr/README.md) | Architecture Decision Records (`ADR-001` through `ADR-013`) |
+| [ios/README.md](./ios/README.md) | Building `EsperCore.xcframework`, running `EsperKit` tests, and deploying `EsperCam` |
+| [tools/lab/README.md](./tools/lab/README.md) | Offline Python telemetry replay and evaluation harness |
+| [SECURITY.md](./SECURITY.md) | Vulnerability reporting policy and pre-audit disclosure |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | Contributor workflow, synchronization invariants, and verification gates |
 
 ---
 
-## Repository Architecture
+## Repository Layout
 
-```
+```text
 EsperCam/
-├── AGENTS.md                       # Engineering & evidentiary standards
-├── Cargo.toml                      # Rust workspace manifest (16 workspace members)
-├── crates/                         # Shared Rust core libraries
-│   ├── esper-types/                # Wire types, deterministic CBOR, error types
-│   ├── esper-crypto/               # Hash trees, seed trees, Ed25519 / P-256 / ML-DSA-65
-│   ├── esper-l1/                   # Layer 1 commitment builder: Merkle trees, tile digests
-│   ├── esper-telemetry/            # Stage 3 epigeometry (Rear) & TrueDepth 3D RANSAC (Front)
-│   ├── esper-l2/                   # Layer 2 session engine: hash chaining, hardware signers
-│   ├── esper-bmff/                 # ISO BMFF / fMP4 segment parser and box injector
-│   ├── esper-jpeg/                 # JPEG MCU parser, APP11 JUMBF, DCT coefficient wipe
-│   ├── esper-jumbf/                # Minimal JUMBF (ISO/IEC 19566-5) reader/writer
-│   ├── esper-manifest/             # Layer 3 manifest serialization and sidecar journal
-│   ├── esper-attest/               # Apple App Attest, RFC 3161 TSA, blind certificates
-│   ├── esper-redact/               # Selective redaction engine: seed puncturing, DCT wipe
-│   ├── esper-verify/               # Standalone media verification engine & JSON reporter
-│   ├── esper-net/                  # Profile 2 network client scaffold (ADR-007)
-│   ├── esper-ffi/                  # UniFFI + C-ABI façade for mobile integration
-│   └── esper-cli/                  # Command-line verifier & conformance generator (`esper`)
-├── docs/                           # ADRs (`docs/adr/`) and normative CDDL/JSON schemas (`docs/format/`)
-├── ios/                            # iOS Swift platform workspace (`Esper.xcworkspace`)
-│   ├── EsperKit/                   # Swift package (Capture, Sensors, Security, Editing, Storage, Core)
-│   ├── EsperCam/                   # Production SwiftUI application for physical capture
-│   └── EsperLab/                   # Calibration capture app for lab bundles
-├── services/                       # Backend services
-│   └── blind-ca/                   # Profile 2 Blind Certificate Authority scaffold (ADR-007)
-├── test-vectors/                   # Golden conformance vectors (Rust & Swift)
-├── tools/lab/                      # Python telemetry research & replay harness (`ADR-010`, `ADR-012`)
-└── scripts/                        # XCFramework build and dependency validation scripts
+├── Cargo.toml                  # Rust workspace manifest (16 workspace members)
+├── crates/                     # Core Rust libraries and CLI
+│   ├── esper-types/            # Wire types, deterministic CBOR, domain tags, errors
+│   ├── esper-crypto/           # Salted Merkle trees, GGM seed trees, Ed25519 / P-256 / ML-DSA-65
+│   ├── esper-l1/               # Layer 1 segment commitment builder (video, photo, audio)
+│   ├── esper-telemetry/        # Deterministic Layer 1 telemetry (Rear epigeometry & Front TrueDepth)
+│   ├── esper-l2/               # Layer 2 anchor, rolling chain, checkpoints, HardwareSigner trait
+│   ├── esper-bmff/             # ISO BMFF / fMP4 box parser, fragment indexer, uuid box injector
+│   ├── esper-jpeg/             # Pure-Rust JPEG marker parser, APP11 JUMBF, DCT/MCU wipe
+│   ├── esper-jumbf/            # Minimal ISO/IEC 19566-5 JUMBF reader/writer
+│   ├── esper-manifest/         # Layer 3 manifest model, sidecar journal, compact/full export
+│   ├── esper-attest/           # App Attest CBOR parser, TSA request builder, trust store
+│   ├── esper-redact/           # Seed-tree puncturing, audio muting, JPEG wipe, fMP4 replacement
+│   ├── esper-verify/           # Verification state machine and JSON report builder
+│   ├── esper-net/              # Network client scaffold (TSA request re-export; OHTTP/Roughtime pending)
+│   ├── esper-ffi/              # UniFFI + C-ABI facade for mobile targets
+│   └── esper-cli/              # Command-line verifier, redactor, and conformance generator (esper)
+├── docs/                       # Architecture, threat model, CLI guide, schemas, and ADRs
+├── ios/                        # Xcode workspace (Esper.xcworkspace), EsperKit, EsperCam, EsperLab
+├── services/blind-ca/          # Blind Certificate Authority scaffold (placeholder)
+├── test-vectors/               # Golden session, 22 negative tamper vectors, scorecard vectors
+├── tools/lab/                  # Python telemetry replay harness
+├── tests/e2e/                  # Opaque-box E2E and repository hygiene test suite
+└── scripts/                    # XCFramework build and dependency layering checks
 ```
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- **Rust**: 1.80 or later (`rustup default stable`)
-- **Python**: 3.11 or later
-- **macOS / Xcode** (for iOS framework and app):
-  - Xcode 15+ / macOS 14+
-  - Apple targets for cross-compiling Rust:
-    ```bash
-    rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
-    ```
-
-### Building and Testing the Rust Core
-
-Run the entire workspace test suite:
-```bash
-cargo test --workspace --all-targets
-```
-
-Run linter checks and dependency direction enforcement:
-```bash
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-python3 scripts/check-dependency-rules.py
-```
-
-### Building the iOS Framework (`EsperCore.xcframework`)
-
-`ios/EsperKit/Frameworks/EsperCore.xcframework` is gitignored and is not checked into the repository. You must build it from the repository root before running `swift test` or opening `ios/Esper.xcworkspace` in Xcode:
-```bash
-./scripts/build-xcframework.sh release
-```
-This cross-compiles `esper-ffi` for macOS, iOS device, and iOS simulator, regenerates the Swift UniFFI bindings in `ios/EsperKit/Sources/EsperCore/Generated/`, and outputs `ios/EsperKit/Frameworks/EsperCore.xcframework`.
-
-### Running Swift Unit Tests
-
-After building `EsperCore.xcframework`:
-```bash
-swift test --package-path ios/EsperKit
-```
-
-### Physical iOS Device Validation
-
-To test physical reality attestation and screen replay rejection on an iPhone (iOS 17.0+, with hardware `SecureEnclave.MLDSA65` Suite `0x0002` supported on iOS 26+ capable devices per [`ADR-013`](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)):
-1. Build `EsperCore.xcframework` via `./scripts/build-xcframework.sh release`.
-2. Open `ios/Esper.xcworkspace` in Xcode, configure your Apple signing team for the `EsperCam` target, and deploy `ios/EsperCam` to a physical iPhone.
 
 ---
 
 ## License
 
-This project is dual-licensed under either the Apache License, Version 2.0 or the MIT License, in accordance with `Cargo.toml`.
+Licensing terms are pending final selection.

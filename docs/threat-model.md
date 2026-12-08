@@ -1,0 +1,63 @@
+# Threat Model
+
+This document defines the trust assumptions, security guarantees, explicit non-goals, and currently incomplete verification checks for **EsperCam (`Esper v1`)**.
+
+---
+
+## 1. Trust Assumptions
+
+EsperCam assumes:
+1. **Hardware Root Integrity:** The capture device's Secure Enclave (`P-256`, `SecureEnclave.MLDSA65` on iOS 26+) and OS attestation service (Apple App Attest) have not been compromised.
+2. **Capture Pipeline Integrity:** The OS camera/sensor stack delivers genuine frames, depth maps, and IMU samples to the signed `EsperCam` binary without kernel-level injection.
+3. **Standard Cryptographic Primitives:** SHA-256, HMAC-SHA256, Ed25519, ECDSA P-256, and FIPS 204 ML-DSA-65 remain secure under standard assumptions.
+4. **Verifier Execution Environment:** The verifier (`esper-verify` / `esper`) runs on a trusted host and parses untrusted media files fail-closed.
+
+---
+
+## 2. What EsperCam Proves (When Fully Verified)
+
+1. **Media Integrity & Segment Ordering:**
+   * Every byte of an unredacted MP4 fragment (`Leaf 1`) or JPEG image (`Leaf 1`) matches the signed Merkle root and rolling SHA-256 chain (`Chain_i`), rejecting dropped, reordered, duplicated, or modified segments.
+2. **Information-Theoretic Selective Redaction:**
+   * Redacted JPEG MCU regions have DCT coefficients zeroed; muted fMP4 audio slices are replaced with canonical silent/beep AAC-LC access units and remuxed (`moof`/`trun`/`mdat`).
+   * GGM seed-tree puncturing omits the root seed and releases only covering nodes for unredacted leaves, preventing derivation of redacted leaf salts while allowing independent verification of all unredacted tiles and audio slices.
+3. **Device Key Binding & Post-Quantum Hybrid Signing:**
+   * Still photos and completed sessions (`FLAG_FINAL`) are counter-signed by hybrid `P-256 + ML-DSA-65` keys (Suites `0x0001` and `0x0002`).
+   * Ephemeral `Ed25519` keys sign per-segment rolling chain records and are zeroized on session completion.
+4. **Physical Scene Consistency (`esper-l1-v1`):**
+   * Evaluates signed Leaf 0 telemetry (`6x4` tile map and `p_nonplanar_bp`) deterministically for single-shot captures:
+     * `3D_VERIFIED`: Rear dual-camera epipolar parallax or Front TrueDepth geometry exceeded planar noise bounds (`p_nonplanar_bp >= 1800`).
+     * `PLANAR_CONSISTENT`: No 3D depth step exceeded noise bounds (consistent with a flat display, curved screen ambiguity, or distant >4 m scene).
+     * `INCONCLUSIVE` / `TELEMETRY_ABSENT`: Gate failure, intermediate score, or telemetry-blind mode (such as Video Mode `ext_id = 0`).
+
+---
+
+## 3. Explicit Non-Goals & Residual Attack Surface
+
+1. **The Analog Hole (Physical 3D Spoofing):**
+   * EsperCam cannot distinguish a naturally occurring scene from a staged physical scene, a 3D physical model, or a stereoscopic/holographic display that reproduces true metric parallax and depth discontinuities.
+   * Video Mode (`ext_id = 0`) records `TELEMETRY_ABSENT` and provides cryptographic provenance without 3D physical-scene claims (`ADR-012`).
+2. **Compromised Kernel / Pre-Capture Sensor Injection:**
+   * If an attacker has kernel-level control over a jailbroken device and feeds synthetic frames into `AVFoundation` while running an attested binary, Layer 2 signatures will attest to the injected frames.
+3. **Crash-Truncated Video Tails:**
+   * Between hardware checkpoints, individual 1-second video segments are signed only by the ephemeral `Ed25519` key (`ADR-013`). Complete sessions (`FLAG_FINAL`) and still photos are unconditionally signed with `ML-DSA-65`.
+4. **Hardware Validation Scope:**
+   * Layer 1 telemetry thresholds (`esper-l1-v1`, [ADR-012](./adr/ADR-012-stage3-holistic-l1-v1.md)) were calibrated and deterministically replayed offline against `84` physical `iPhone 15` (`iPhone15,4`) `EsperLab` sensor bundles, and hardware `SecureEnclave.MLDSA65` Suite `0x0002` signing ([ADR-013](./adr/ADR-013-pqc-hybrid-activation-and-transport.md)) was verified on physical `iPhone 15` (`iOS 26+`). End-to-end live `EsperCam` camera capture on physical iPhone hardware, other hardware revisions, and `iOS 17–18` fallback behavior require separate on-device testing.
+
+---
+
+## 4. Known Incomplete Verification Checks in Current Code (`0.1.0`)
+
+Auditors and users must account for these unimplemented components in the current release:
+
+| Component | Current Behavior | Missing Verification |
+|---|---|---|
+| `crates/esper-attest/src/trust_store.rs` | Parses App Attest CBOR envelope & `authData`; fails closed on `cert_type` `2`, `3`, `16`; fails closed on `cert_type = 1` unless `--allow-test-roots` is passed (emitting `UNKNOWN_UNTRUSTED`). | Apple App Attestation Root CA X.509 signature-chain verification, `clientDataHash` nonce check against `_hardware_pubkeys`, and cryptographic validation of `cert_type` `2`, `3`, and `16`. |
+| `crates/esper-attest/src/time.rs` | Validates `t_min_token_type` and `receipt_type` identifiers; rejects empty non-test tokens/receipts and type `0` unless `--allow-test-roots` is passed; always sets `t_max = None` and `verified_offline = false`. | Offline RFC 3161 CMS signature verification and ASN.1 `TSTInfo.genTime` parsing. |
+| `ios/EsperKit/Sources/EsperSecurity/EsperSecurity.swift` (`fetchTMinToken`) | Queries the configured RFC 3161 TSA server with a static `0xaa...` 32-byte digest and caches the granted response in Keychain for up to 24 hours (`86_400` s) across offline captures. | Per-session nonce-bound `T_min` freshness (in `0.1.0`, `T_min` is a coarse wall-clock lower bound that can precede capture by up to 24 hours). |
+| `crates/esper-verify/src/verifier.rs` & `crates/esper-ffi/src/lib.rs` | `Leaf 1` commits to every fMP4 `moof || mdat` fragment payload, while `esper-ffi` sets `anchor.segment_0_root = [0u8; 32]` and the verifier does not authenticate `ftyp` or `moov`. | Commitment and verification of fMP4 `moov` presentation metadata (such as `elst` edit lists and `tkhd` transform matrices) via `segment_0_root`. |
+| `crates/esper-jpeg/src/dct.rs` & `crates/esper-verify/src/verifier.rs` | On redacted JPEGs (`VERIFIED_REDACTED_EXACT`), `Leaf 1` is punctured and verification checks quantized `i16` DCT coefficients via `DkTable`. | Authentication of `DQT` quantization tables, `SOF0` headers, `APP1`/EXIF metadata, `COM` segments, and trailing bytes after `EOI` when `Leaf 1` is redacted. |
+| `crates/esper-crypto/src/signature.rs` (software ML-DSA-65 fallback) | Zeroizes the 32-byte input `seed_buf` via `zeroize`, while production iOS 26+ hardware signing uses Secure Enclave / CryptoKit keys. | Expanded temporary `SigningKey<MlDsa65>` stack/heap state inside `ml-dsa 0.1.2` (software fallback only) is dropped without `ZeroizeOnDrop`. |
+| `services/blind-ca` & `crates/esper-net` | Minimal placeholder scaffolds. | RFC 9474 Blind RSA-3072 CA endpoints, signed key directory, OHTTP (`RFC 9458`) transport, and Roughtime client. |
+
+Until X.509 root-chain validation and RFC 3161 CMS verification are completed, `--allow-test-roots` is strictly a development/conformance toggle, and production hardware-root assertions fail closed.

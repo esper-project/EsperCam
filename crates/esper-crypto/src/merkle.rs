@@ -26,8 +26,8 @@ pub fn perfect_tree_64(leaves: &[[u8; 32]; 64]) -> [u8; 32] {
     let mut current = leaves.to_vec();
     while current.len() > 1 {
         let mut next = Vec::with_capacity(current.len() / 2);
-        for chunk in current.chunks_exact(2) {
-            next.push(node_hash(&chunk[0], &chunk[1]));
+        for [left, right] in current.as_chunks::<2>().0 {
+            next.push(node_hash(left, right));
         }
         current = next;
     }
@@ -44,8 +44,8 @@ pub fn perfect_tree_slice(leaves: &[[u8; 32]]) -> Result<[u8; 32], CryptoError> 
     let mut current = leaves.to_vec();
     while current.len() > 1 {
         let mut next = Vec::with_capacity(current.len() / 2);
-        for chunk in current.chunks_exact(2) {
-            next.push(node_hash(&chunk[0], &chunk[1]));
+        for [left, right] in current.as_chunks::<2>().0 {
+            next.push(node_hash(left, right));
         }
         current = next;
     }
@@ -55,9 +55,9 @@ pub fn perfect_tree_slice(leaves: &[[u8; 32]]) -> Result<[u8; 32], CryptoError> 
 /// Computes the Merkle Tree Hash according to RFC 6962 §2.1.
 ///
 /// For a sequence of n leaves:
-/// - If n = 1, MTH(D[0]) = D[0]
-/// - If n > 1, let k be the largest power of 2 strictly less than n.
-///   MTH(D) = Node(MTH(D[0..k]), MTH(D[k..n]))
+/// - If `n = 1`, `MTH(D[0]) = D[0]`
+/// - If `n > 1`, let `k` be the largest power of 2 strictly less than `n`:
+///   `MTH(D) = Node(MTH(D[0..k]), MTH(D[k..n]))`
 pub fn rfc6962_tree_hash(leaves: &[[u8; 32]]) -> Result<[u8; 32], CryptoError> {
     if leaves.is_empty() {
         return Err(CryptoError::MerkleError(

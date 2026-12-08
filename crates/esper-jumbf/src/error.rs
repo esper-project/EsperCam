@@ -37,4 +37,10 @@ pub enum JumbfError {
 
     #[error("Integer overflow")]
     IntegerOverflow,
+
+    #[error("Trailing bytes ({trailing}) after JUMBF structure")]
+    TrailingBytes { trailing: usize },
+
+    #[error("Unexpected extra JUMBF superbox children: expected {expected}, found {found}")]
+    ExtraChildBoxes { expected: usize, found: usize },
 }

@@ -20,7 +20,7 @@ ext_id_enum =
     0 ; EXT_ID_NONE      (telemetry-blind segment, e.g. video; ext_payload MUST be h'')
   / 1 ; EXT_ID_REAR_V1   (camera_facing == Rear; ext_payload encodes rear_ext_v1)
   / 2 ; EXT_ID_FRONT_V1  (camera_facing == Front; ext_payload encodes front_ext_v1)
-  ; 3..255 reserved for future extensions (verifiers report TelemetryAbsent without rejecting Layer 0)
+  ; 3..255 reserved for future extensions (verifiers report TelemetryAbsent without rejecting Layer 2)
 
 lens_pair_enum =
     0 ; LENS_PAIR_UW_W   (UltraWide primary + Wide shadow)

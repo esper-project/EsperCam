@@ -20,17 +20,17 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
-authors = ["Esper Program Team"]
+authors = ["StanWski"]
 repository = "https://github.com/StanWski/EsperCam"
 
 [workspace.dependencies]
 sha2 = "0.10"
 hmac = "0.12"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 ml-dsa = "0.1"
 minicbor = { version = "0.25", features = ["derive", "std"] }

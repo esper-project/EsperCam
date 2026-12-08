@@ -2,7 +2,6 @@
 
 - **Status:** Superseded by ADR-013
 - **Date:** 2026-11-05
-- **Squad:** IOS-SEC, CORE
 - **Applies to:** `ios/EsperKit/Sources/EsperSecurity`, `crates/esper-l2`, `crates/esper-types`
 
 > [!NOTE]
@@ -72,7 +71,7 @@ Adopt **Option 3: Runtime Silicon Detection with Fallback to Suite `0x0002`**.
    - The device creates a hardware `SecureEnclave.P256` Device Signing Key (DSK).
    - The device creates a software CryptoKit `MLDSA65` private key stored in the Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
    - The device requests an Apple App Attest attestation with:
-     $$\text{clientDataHash} = \text{SHA256}(\texttt{"Esper-v1-DSK-BIND"} \parallel \text{dsk\_p256\_pub} \parallel \text{dsk\_mldsa\_pub})$$
+     $$\text{clientDataHash} = \text{SHA256}(\texttt{"ESPER-v1-DSK-BIND"} \parallel \text{dsk\_p256\_pub} \parallel \text{dsk\_mldsa\_pub})$$
    - The resulting Apple attestation certificate chain guarantees that the software ML-DSA-65 key is permanently bound to that specific physical device.
 4. **Wire Format Agility:** The `crypto_suite_id` field in `L2_Session_Anchor` explicitly communicates `0x0001`, `0x0002`, or `0x0003`, allowing verifiers to apply the matching verification policies.
 

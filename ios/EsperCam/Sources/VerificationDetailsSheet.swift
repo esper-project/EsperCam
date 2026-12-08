@@ -3,7 +3,7 @@ import UIKit
 import EsperCore
 
 /// Expandable verification details sheet explicitly separating:
-/// - Layer 0 Cryptographic Authenticity (Merkle tree, SE/App Attest hardware identity, RFC 3161 time bounds)
+/// - Layer 2 Cryptographic Authenticity (Merkle tree, SE/App Attest hardware identity, RFC 3161 time bounds)
 /// - Layer 1 Physical Telemetry (`esper-l1-v1`, `<= 128 B` canonical Leaf 0 CBOR, signed `6x4` tile map)
 public struct VerificationDetailsSheet: View {
     public let report: VerificationReport
@@ -48,20 +48,16 @@ public struct VerificationDetailsSheet: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(summary.primaryLabel)
                                 .font(.headline)
-                            Text(
-                                (summary.isRedacted && report.mediaClassification == .authentic)
-                                    ? "Real iPhone capture with authorized privacy redactions; unredacted content remains cryptographically verified."
-                                    : report.mediaClassification.statusDescription
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            Text(headerSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
                 }
 
                 // Track 1: Cryptographic Authenticity
-                Section("Layer 0 — Cryptographic Authenticity") {
+                Section("Layer 2 — Cryptographic Authenticity") {
                     DetailRow(label: "Authenticity Status", value: report.authenticityStatus, systemImage: "checkmark.shield")
                     DetailRow(label: "Session Completeness", value: report.completeness, systemImage: "film.stack")
                     DetailRow(label: "Crypto Suite", value: report.cryptoSuite, systemImage: "key.fill")
@@ -74,10 +70,10 @@ public struct VerificationDetailsSheet: View {
                     DetailRow(label: "Hardware Trust Root", value: report.hardwareTrustRoot, systemImage: "cpu")
                     DetailRow(label: "Identity Mode", value: report.identityMode, systemImage: "person.badge.shield.checkmark")
                     DetailRow(label: "Manifest Device Model", value: summary.deviceModel, systemImage: "iphone")
-                    DetailRow(label: "T_min (RFC 3161 Start)", value: formatTimestamp(report.tMin), systemImage: "clock.arrow.circlepath")
+                    DetailRow(label: "T_min (\(summary.tMinSourceLabel))", value: formatTimestamp(report.tMin), systemImage: "clock.arrow.circlepath")
                     DetailRow(
                         label: "T_max (RFC 3161 Seal)",
-                        value: report.tMax != nil ? formatTimestamp(report.tMax) : "Pending (Offline Queue)",
+                        value: tMaxValueText,
                         systemImage: "clock.badge.checkmark"
                     )
                 }
@@ -121,7 +117,7 @@ public struct VerificationDetailsSheet: View {
                         } else {
                             DetailRow(
                                 label: "Camera Pipeline",
-                                value: leaf0.facing == "FRONT" ? "FRONT (TrueDepth)" : "REAR (\(leaf0.lensPair ?? "NONE"))",
+                                value: leaf0.facing.uppercased() == "FRONT" ? "FRONT (TrueDepth)" : "REAR (\(leaf0.lensPair ?? "NONE"))",
                                 systemImage: "camera.aperture"
                             )
                             CaptureStatusRow(
@@ -301,17 +297,39 @@ public struct VerificationDetailsSheet: View {
         }
     }
 
+    private var tMaxValueText: String {
+        if let tMax = report.tMax {
+            return formatTimestamp(tMax)
+        }
+        if let source = summary.tMaxSource, !source.isEmpty {
+            return "Attached (\(source), Offline Verification Pending)"
+        }
+        return "Pending (Offline Queue)"
+    }
+
+    private var headerSubtitle: String {
+        if report.mediaClassification == .authentic && summary.isTestRoot {
+            return summary.isRedacted
+                ? "Signed with an unverified or development key; integrity checked locally with authorized privacy redactions without production hardware attestation."
+                : "Signed with an unverified or development key; integrity checked locally without production hardware attestation."
+        }
+        if report.mediaClassification == .authentic && summary.isRedacted {
+            return "Real iPhone capture with authorized privacy redactions; unredacted content remains cryptographically verified."
+        }
+        return report.mediaClassification.statusDescription
+    }
+
     private var sealColor: Color {
         switch summary.sealState {
         case .verified: return .green
-        case .caution: return summary.overallVerdict == "PLANAR_CONSISTENT" ? .orange : .yellow
+        case .caution: return (summary.overallVerdict == "PLANAR_CONSISTENT" || summary.isTestRoot) ? .orange : .yellow
         case .unverified: return .red
         }
     }
 
-    private func formatTimestamp(_ seconds: UInt64?) -> String {
-        guard let seconds = seconds, seconds > 0 else { return "Not attached" }
-        let date = Date(timeIntervalSince1970: TimeInterval(seconds))
+    private func formatTimestamp(_ millis: UInt64?) -> String {
+        guard let millis = millis, millis > 0 else { return "Not attached" }
+        let date = Date(timeIntervalSince1970: TimeInterval(millis) / 1000.0)
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .medium
@@ -433,14 +451,14 @@ public enum EsperTelemetryFormatters {
     }
 
     public static func captureStatusCode(forLabel label: String) -> UInt8 {
-        switch label {
+        switch label.replacingOccurrences(of: "_", with: "").uppercased() {
         case "VALID": return 0
-        case "UNAVAILABLE_HARDWARE": return 1
-        case "UNSUPPORTED_CAPTURE_MODE": return 2
-        case "SENSOR_BLOCKED_OR_DROPPED": return 3
-        case "CLOCK_SKEW_EXCEEDED": return 4
-        case "UNOBSERVABLE_LOW_SIGNAL": return 5
-        case "CALIBRATION_VIOLATION": return 6
+        case "UNAVAILABLEHARDWARE": return 1
+        case "UNSUPPORTEDCAPTUREMODE": return 2
+        case "SENSORBLOCKEDORDROPPED": return 3
+        case "CLOCKSKEWEXCEEDED": return 4
+        case "UNOBSERVABLELOWSIGNAL": return 5
+        case "CALIBRATIONVIOLATION": return 6
         default: return 1
         }
     }

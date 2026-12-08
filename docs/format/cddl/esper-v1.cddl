@@ -46,12 +46,12 @@ L2_Session_Anchor = [
   profile_id: 1 / 2,                      ; 1 = Profile 1 (Standard), 2 = Profile 2 (Whistleblower Anonymous)
   crypto_suite_id: 1 / 2,                 ; 1 = P-256 SE + software ML-DSA-65, 2 = P-256 SE + SE ML-DSA-65
   capture_start_unix_ms: uint,            ; Hardware monotonic clock anchored to T_min
-  t_min_token_type: 1 / 2,                ; 1 = RFC 3161 TimeStampToken, 2 = Roughtime response
+  t_min_token_type: 0 / 1 / 2,            ; 0 = Test offline (dev/test roots only), 1 = RFC 3161 TimeStampToken, 2 = Roughtime response
   t_min_time_token: bstr,                 ; DER-encoded token or Roughtime packet
   ephemeral_pubkey: bstr .size 32,        ; Ed25519 public key (32 bytes)
   segment_0_root: bstr .size 32,          ; Opaque 32-byte root from Layer 1 Segment 0
   hardware_pubkeys: bstr,                 ; P-256 SEC1 compressed (33 bytes) + ML-DSA-65 pubkey (1,952 bytes) = 1,985 bytes
-  signer_certificate_type: 1 / 2 / 3 / 16,; 1 = App Attest DSK, 2 = Android KeyAttest, 3 = TPM/ATECC, 16 = RFC 9474 Blind
+  signer_certificate_type: 0 / 1 / 2 / 3 / 16 / 255, ; 0 / 255 = Mock test root (--allow-test-roots only), 1 = App Attest DSK, 2 = Android KeyAttest, 3 = TPM/ATECC, 16 = RFC 9474 Blind
   signer_certificate: bstr,               ; Certificate chain or Blind Certificate container
   anchor_hardware_sigs: [* Signature]     ; P-256 + ML-DSA-65 over "ESPER-v1-ANCHOR" || SHA256(Anchor_TBS)
 ]
@@ -63,12 +63,12 @@ Anchor_TBS = [
   profile_id: 1 / 2,
   crypto_suite_id: 1 / 2,
   capture_start_unix_ms: uint,
-  t_min_token_type: 1 / 2,
+  t_min_token_type: 0 / 1 / 2,
   t_min_time_token: bstr,
   ephemeral_pubkey: bstr .size 32,
   segment_0_root: bstr .size 32,
   hardware_pubkeys: bstr,
-  signer_certificate_type: 1 / 2 / 3 / 16,
+  signer_certificate_type: 0 / 1 / 2 / 3 / 16 / 255,
   signer_certificate: bstr
 ]
 
@@ -170,7 +170,7 @@ Esper_Manifest = {
   ? 6 => T_Max_Receipt,                   ; t_max_receipt
 
   ; Optional Recorder Diagnostics / Hardware Telemetry summary
-  ? 7 => { * (uint / tstr) => any }       ; diagnostics
+  ? 7 => { * tstr => tstr }               ; diagnostics
 }
 
 ; ==============================================================================
@@ -183,5 +183,7 @@ Sidecar_Journal_Entry = {
   ? 1 => L2_Session_Anchor,               ; session_anchor
   ? 2 => L2_Segment_Chain_Record,         ; chain_record
   ? 3 => Segment_L1_Disclosure,           ; disclosure
-  ? 4 => T_Max_Receipt                    ; t_max_receipt
+  ? 4 => T_Max_Receipt,                   ; t_max_receipt
+  ? 5 => tstr,                            ; device_model
+  ? 6 => bstr .size 16                    ; session_id
 }

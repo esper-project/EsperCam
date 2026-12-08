@@ -1,4 +1,4 @@
-//! Video segment replacement orchestration via SegmentReencoder and BMFF surgery (RED-04).
+//! Video segment replacement orchestration via `SegmentReencoder` and BMFF surgery.
 
 use crate::audio::redact_fragment_audio_for_track;
 use crate::error::RedactionError;

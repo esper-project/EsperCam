@@ -162,7 +162,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "blind-ca"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-types",
 ]
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "esper-attest"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-crypto",
  "esper-types",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "esper-bmff"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-types",
  "thiserror",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "esper-cli"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "esper-bmff",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "esper-crypto"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "esper-types",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "esper-ffi"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-attest",
  "esper-bmff",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "esper-jpeg"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "sha2",
  "thiserror",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "esper-jumbf"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-types",
  "hex",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "esper-l1"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-crypto",
  "esper-types",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "esper-l2"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-crypto",
  "esper-types",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "esper-manifest"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-bmff",
  "esper-jumbf",
@@ -670,14 +670,14 @@ dependencies = [
 
 [[package]]
 name = "esper-net"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-attest",
 ]
 
 [[package]]
 name = "esper-redact"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-bmff",
  "esper-crypto",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "esper-telemetry"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-types",
  "libm",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "esper-types"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "minicbor",
  "proptest",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "esper-verify"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "esper-attest",
  "esper-bmff",

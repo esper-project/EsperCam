@@ -43,6 +43,7 @@ from stage2_holistic import (
     _bucket_front,
     _bucket_rear,
     _load_wide_inverse_lut,
+    _resolve_roots,
     _render_front_tile_png,
     _render_rear_tile_png,
     _verdict_from_fraction,
@@ -1247,15 +1248,18 @@ def main() -> None:
     img_dir.mkdir(parents=True, exist_ok=True)
 
     wide_lut = _load_wide_inverse_lut(repo_root)
-    rear_bundles, front_bundles = discover_bundles(repo_root, roots=ALL_ROOTS)
+    rear_bundles, front_bundles = discover_bundles(repo_root, roots=_resolve_roots())
+    if not rear_bundles and not front_bundles:
+        print("No local capture bundles found under tools/lab/sessions (or ESPER_LAB_DATA_DIRS). Skipping.")
+        return
 
     rear_recs = [evaluate_rear_deterministic(b, wide_lut, img_dir) for b in rear_bundles]
     front_recs = [evaluate_front_deterministic(f, img_dir) for f in front_bundles]
     records = rear_recs + front_recs
 
-    # Bit-for-bit determinism assertion across 2 Rear + 1 Front bundle
-    det_rear = [rear_bundles[0], rear_bundles[-1]]
-    det_front = [front_bundles[0]]
+    # Bit-for-bit determinism assertion across available Rear and Front bundles
+    det_rear = [rear_bundles[0], rear_bundles[-1]] if len(rear_bundles) >= 2 else rear_bundles
+    det_front = [front_bundles[0]] if front_bundles else []
     for b in det_rear:
         r_a = evaluate_rear_deterministic(b, wide_lut, None)
         r_b = evaluate_rear_deterministic(b, wide_lut, None)

@@ -8,12 +8,12 @@
 
 ## 1. Context
 
-Experimental field testing (`E2Logs`–`E5Logs`, `OutsideLogs`, `FrontLogs`, `RearFlatScreenLogs`, `RearIndoorAndWall`; 84 real-hardware bundles total) showed that the legacy 4-stage Layer 1 design (4-DOF vs. 8-DOF homography heuristic, bezel orthogonal corner SNR, short-shutter PWM rolling-shutter FFT / 2D Radon, fixed-point lookup scaling, and 1.0 s video segment telemetry) suffered from:
+Experimental field testing across 84 real-hardware iPhone 15 calibration bundles (spanning indoor 3D, outdoor 3D, flat monitors, printed photos, slatted blinds, blank walls, and front TrueDepth captures) showed that the legacy 4-stage Layer 1 design (4-DOF vs. 8-DOF homography heuristic, bezel orthogonal corner SNR, short-shutter PWM rolling-shutter FFT / 2D Radon, fixed-point lookup scaling, and 1.0 s video segment telemetry) suffered from:
 1. False positives on high-contrast structural edges, slatted blinds, and curved monitor edges or narrow parallax regions.
 2. High maintenance burden from device-model lookup tables, `CalibrationLogger` raw diagnostics plumbing, and short-shutter Auto Exposure locking.
 3. Noisy or constrained Video Mode capture paths where multi-cam co-capture restricts frame rate and resolution without delivering reliable rebroadcast evidence.
 
-Because Esper v1 is not yet published externally, this architectural reset keeps the entire protocol on a **clean-slate v1** wire format (`LEAF0_SCHEMA_VER = 1`, `RULE_SET_ID = "esper-l1-v1"`, `EXT_ID_NONE = 0`, `EXT_ID_REAR_V1 = 1`, `EXT_ID_FRONT_V1 = 2`, `test-vectors/v1/`).
+This architectural reset keeps the entire protocol on a **clean-slate v1** wire format (`LEAF0_SCHEMA_VER = 1`, `RULE_SET_ID = "esper-l1-v1"`, `EXT_ID_NONE = 0`, `EXT_ID_REAR_V1 = 1`, `EXT_ID_FRONT_V1 = 2`, `test-vectors/v1/`).
 
 ---
 
@@ -29,9 +29,9 @@ Because Esper v1 is not yet published externally, this architectural reset keeps
    - **3-Constant Holistic Rule:**
      - If `ext_id == 0` -> `TELEMETRY_ABSENT`.
      - Else if hardware/mode/skew/calibration/observability gates fail -> `INCONCLUSIVE`.
-     - Else if `p_nonplanar_bp < 1000` (`0.100`) -> `PLANAR_CONSISTENT`.
+     - Else if `p_nonplanar_bp <= 1000` (`0.100`) -> `PLANAR_CONSISTENT`.
      - Else if `p_nonplanar_bp >= 1800` (`0.180`) -> `3D_VERIFIED`.
-     - Else (`1000..1799` bp) -> `INCONCLUSIVE`.
+     - Else (`1001..=1799` bp) -> `INCONCLUSIVE`.
 3. **Wire Format & Forward Compatibility (`scorecard.cddl`, `LEAF0_MAX_BYTES = 128`):**
    - Leaf 0 raises its hard CBOR cap from `55 B` to `128 B` canonical CBOR to carry the signed `6x4` tile map (`24` 2-bit tile codes packed into `6` bytes) plus holistic metrics (`p_nonplanar_bp`, `center_p_nonplanar_bp`, `sigma_perp_urad`, `tau_epi_urad`, `tau_mm_x10`).
    - Unknown future integer CBOR keys (`>= N`) and unknown future `ext_id > 2` extensions decode deterministically and evaluate fail-safe to `TELEMETRY_ABSENT` rather than breaking old verifiers.
@@ -45,6 +45,6 @@ Because Esper v1 is not yet published externally, this architectural reset keeps
 - **84-Bundle Real-Hardware Replay (`cargo run --release --offline -p esper-telemetry --example replay_lab_bundles`):**
   - Executed `65` Rear bundles (`72.3 ms/photo` average, `0/23` flat-screen false positives: `21 PLANAR_CONSISTENT`, `2 INCONCLUSIVE`, `0 3D_VERIFIED`; `6/6` `MONITOR_IN_3D_ROOM` detected `3D_VERIFIED` with background/frame context visible in tile map) and `19` Front bundles (`7.6 ms/photo` average, `0/5` flat-screen false positives, `12/12` selfie 3D detected `3D_VERIFIED`).
   - Bit-for-bit determinism across repeated evaluations passed (`0` mismatches); Rear indoor `AUC = 1.000`, Rear all-obs `AUC = 0.981`, Front `AUC = 1.000`.
-- **Residual Hardware Verification Gap (`AGENTS.md §1.4`):**
+- **Residual Hardware Verification Gap (`AGENTS.md §1`):**
   - Offline conformance, Rust workspace tests (`esper-verify`, `esper-ffi`, `esper-cli`), `EsperKit` Swift tests (`82/82` `EsperKitTests` + `6/6` `EsperCoreTests`), and `EsperCam` iOS compilation succeeded on macOS.
   - End-to-end live capture on physical iPhone hardware (`EsperCam` startup `builtInDualWideCamera` `inverseLUT` probe + live Rear MultiCam / Front TrueDepth `6x4` HUD and photo sealing) remains unverified in simulator/macOS CI and requires physical iPhone execution before production release.

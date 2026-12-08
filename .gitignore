@@ -24,14 +24,3 @@ tools/lab/sessions/
 *.xcresult
 .swiftpm/
 ios/EsperKit/Frameworks/EsperCore.xcframework/
-
-# Local real-hardware lab captures (personal media / raw sensor dumps)
-E2Logs/
-E3Logs/
-E4Logs/
-E5Logs/
-EsperLab_*/
-FrontLogs/
-OutsideLogs/
-RearFlatScreenLogs/
-RearIndoorAndWall/

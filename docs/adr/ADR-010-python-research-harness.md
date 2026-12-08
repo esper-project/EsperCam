@@ -1,18 +1,17 @@
-# ADR-010: Python Research Harness in `tools/`
+# ADR-010: Python Research Harness in `tools/lab/`
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
-- **Squad:** MEDIA, CORE
 - **Applies to:** `tools/`, `crates/esper-l1`, `crates/esper-telemetry`, `test-vectors/`
 
 ---
 
 ## Context & Problem Statement
 
-Developing the physical telemetry and commitment algorithms in Esper v1 involves rapid experimentation, heuristic calibration, and numerical analysis across diverse recorded datasets:
-1. **Structural Tile Digest ($D_k$):** Integer cell averaging, quantization to 6 bits (`q = mean >> 2`), and calibration of the dual tolerance thresholds ($\tau_Y=3, \tau_C=4, \tau_{L1}=1.5$) against generation-2 re-encoding artifacts.
-2. **Physical Context Telemetry:** 32-point Lucas-Kanade optical flow, IMU gyroscope angular velocity correlation, depth map planarity metrics, and stereo microphone TDOA/RT60 algorithms.
-3. **Cryptographic Reference Verification:** Independent mathematical reference implementations of the 86-leaf Salted Merkle Tree, the 7-level GGM seed tree, and RFC 6962 tree hash structures.
+Developing the Layer 1 physical telemetry algorithms (`esper-l1-v1`) involves parameter evaluation and numerical analysis across captured sensor bundles:
+1. **Stage 0 Oracle (`stage0_oracle.py`):** Unconstrained floating-point visual forensics and ROC evaluation on captured multi-camera and TrueDepth streams.
+2. **Stage 2 Holistic Geometry (`stage2_holistic.py`):** 3-constant holistic epipolar and TrueDepth 3D plane-RANSAC calibration with a `6x4` spatial tile map.
+3. **Stage 3 Deterministic Reference (`stage3_deterministic.py`):** Zero-SIFT, zero-library-RNG deterministic Python reference implementation ported 1-to-1 to `crates/esper-telemetry`.
 
 If research and parameter tuning were conducted directly in production Rust or Swift code:
 - Compilation cycles and strict type systems would slow down data exploration and visual plotting.
@@ -37,44 +36,37 @@ Conversely, research scripts must never leak into shipping client applications o
    - *Rejected:* Slower prototyping iteration; lack of dynamic plotting, visual overlay inspection, and exploratory data science tooling; high development overhead for throwaway experiments.
 2. **Conduct Research in Swift Playgrounds:**
    - *Rejected:* Swift lacks equivalent scientific/numerical computing ecosystems; Playgrounds do not run in headless Linux CI; cannot easily generate cross-platform test fixtures.
-3. **Dedicated Python Research & Reference Harness in `tools/`:**
-   - Establish `tools/ref` for independent reference implementations of the Merkle tree, seed tree, and tile digests.
-   - Establish `tools/harness` for telemetry analysis, threshold tuning, and dataset evaluation.
-   - Establish `tools/datasets` for loading and labeling multi-modal test recordings.
-   - Use Python scripts to generate golden test vectors in `test-vectors/conformance/`.
-   - Never ship Python code in production iOS or CLI distribution artifacts.
-   - *Chosen.*
+- **Dedicated Python Research & Replay Harness in `tools/lab/`:**
+  - `loader.py` discovers and parses local `EsperLab` raw capture bundles.
+  - `stage0_oracle.py`, `stage2_holistic.py`, and `stage3_deterministic.py` run offline ROC, determinism, and telemetry evaluations.
+  - Conformance vectors in `test-vectors/v1/` are generated directly in Rust via `esper vectors gen`.
+  - Python code never ships in production iOS or CLI distribution artifacts.
+  - *Chosen.*
 
 ---
 
 ## Decision Outcome
 
-Adopt **Option 3: Python Research Harness in `tools/`**.
+Adopt **Option 3: Python Research Harness in `tools/lab/`**.
 
-### Structure of `tools/`
+### Structure of `tools/lab/`
 
-```
-tools/
-├── ref/
-│   ├── seed_tree.py           # Independent GGM 7-level seed tree reference
-│   ├── merkle_tree.py         # 86-leaf Salted Merkle tree + RFC 6962 audio tree
-│   ├── tile_digest.py         # 64-tile video (24B) & disjoint MCU JPEG (32B) digest
-│   └── cbor_canonical.py      # Reference RFC 8949 §4.2.1 CBOR emitter
-├── harness/
-│   ├── sweep_tau.py           # Tolerance parameter sweep over re-encoded video clips
-│   ├── telemetry_eval.py      # Optical flow vs Gyro correlation evaluation
-│   └── depth_planarity.py     # Multi-plane depth analysis evaluation
-├── datasets/
-│   ├── loader.py              # Loader for multi-modal raw sensor streams
-│   └── labels.json            # Ground truth classifications (real 3D, monitor, replay)
-└── gen_vectors.py             # Generates test-vectors/conformance/ golden files
+```text
+tools/lab/
+├── pyproject.toml           # Python environment and dependencies (uv-managed)
+├── uv.lock                  # Locked dependency versions
+├── README.md                # Setup and local capture instructions
+├── loader.py                # Raw sensor stream and metadata bundle loader
+├── stage0_oracle.py         # Unconstrained float64 visual forensics oracle
+├── stage2_holistic.py       # 3-constant holistic geometry + 6x4 tile map
+└── stage3_deterministic.py  # Deterministic Python reference matching crates/esper-telemetry
 ```
 
 ### Invariants & Boundaries
 
 1. **Non-Shipped Code:** The `tools/` directory is excluded from `Cargo.toml` workspace members, `Package.swift` targets, and Xcode build phases.
-2. **Reference Oracle Role:** When developing Rust primitives (`L1-02`, `CRY-03`, `CRY-04`), unit tests run comparisons against outputs produced by the Python reference scripts across 100+ randomized inputs.
-3. **Reproducibility:** A pinned `requirements.txt` / `pyproject.toml` in `tools/` specifies exact versions of Python dependencies (`numpy`, `opencv-python-headless`, `scipy`, `cbor2`).
+2. **Reference Oracle Role:** `stage3_deterministic.py` serves as the Python reference compared against `crates/esper-telemetry` (`examples/replay_lab_bundles.rs`).
+3. **Reproducibility:** `pyproject.toml` and `uv.lock` pin exact dependency versions (`numpy`, `opencv-python-headless`, `scipy`, `matplotlib`, `pillow`).
 
 ---
 
@@ -86,4 +78,4 @@ tools/
 - Keeps production Rust and Swift codebases clean and focused on hardened implementation.
 
 ### Negative & Mitigations
-- **Maintaining Dual Implementations:** Changes to the spec require updating both Rust and Python reference code. *Mitigation:* The Python reference scope is strictly limited to mathematical algorithms (Merkle, seed, tile digest, telemetry formulas) and frozen at Milestone M0 format freeze.
+- **Maintaining Dual Implementations:** Changes to the spec require updating both Rust and Python reference code. *Mitigation:* The Python reference scope is strictly limited to telemetry replay and mathematical verification, kept synchronized with the Esper v1 wire format and `crates/esper-telemetry`.

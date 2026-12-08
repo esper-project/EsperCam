@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
-- **Squad:** CORE & Architecture
 - **Applies to:** `crates/esper-types`, `docs/format/cddl/*`, Verifier
 
 ---
@@ -67,7 +66,7 @@ Adopt **Option 3: Deterministic CBOR (RFC 8949 §4.2.1) via `minicbor` and CDDL 
 
 ### Positive
 - Cryptographic signatures and Merkle leaf hashes are 100% deterministic and portable across all operating systems and architectures.
-- CDDL serves as a single, unambiguous formal contract for all engineering squads.
+- CDDL serves as a single, unambiguous formal contract across all crates and platform bindings.
 - High-speed zero-copy decoding without memory allocations on constrained devices.
 - Prevents signature malleability and parser-differential attacks.
 

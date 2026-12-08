@@ -1,4 +1,4 @@
-//! Adversarial Challenge Test Harness for Milestone 3/Milestone 4.
+//! Adversarial verification tests for manifest integrity and redaction invariants.
 //!
 //! Specifically stress-tests the verifier against:
 //! 1. Truncation exploits (disclosures < chain_records, disclosures > chain_records, fragment count mismatch).
@@ -151,6 +151,9 @@ fn build_redacted_test_session() -> (Vec<u8>, EsperManifest, [[u8; 24]; 64]) {
 
     let covering_nodes = compute_covering_nodes(&seg2_seed, &[1, 2, 66]);
     disclosures[1].salt_disclosure = SaltDisclosure::punctured(covering_nodes);
+    if let Some(dk) = disclosures[1].dk_table.as_mut() {
+        dk.tiles[0].clear();
+    }
 
     let mut manifest_builder = ManifestBuilder::new(session_id, anchor);
     for (r, d) in chain_records.into_iter().zip(disclosures) {

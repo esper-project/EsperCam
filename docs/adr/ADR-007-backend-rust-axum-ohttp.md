@@ -1,9 +1,11 @@
 # ADR-007: Backend in Rust (`axum`) with Oblivious HTTP (OHTTP)
 
-- **Status:** Accepted
+- **Status:** Accepted (Design — Scaffold Only)
 - **Date:** 2026-11-05
-- **Squad:** BACKEND, CORE
 - **Applies to:** `services/blind-ca`, `crates/esper-net`, `crates/esper-attest`
+
+> [!NOTE]
+> **Implementation Status:** `services/blind-ca` and `crates/esper-net` are currently minimal scaffolds. The `axum` server endpoints, RFC 9474 blind issuance, and Oblivious HTTP (RFC 9458) client/gateway transport are not yet implemented.
 
 ---
 

@@ -1,4 +1,4 @@
-//! App Attest verification logic, nonce binding, and CBOR envelope helpers (ATT-01; see docs/format/cddl/esper-v1.cddl).
+//! App Attest verification logic, nonce binding, and CBOR envelope helpers (see `docs/format/cddl/esper-v1.cddl`).
 
 use crate::error::AttestError;
 use esper_types::TAG_DSK_BIND;
@@ -67,17 +67,34 @@ impl ParsedAuthData {
         let mut credential_id = Vec::new();
         let mut credential_pubkey = Vec::new();
 
-        if bytes.len() >= 53 {
+        if bytes.len() > 37 {
+            if bytes.len() < 53 {
+                return Err(AttestError::InvalidCertificate(format!(
+                    "authData truncated inside AAGUID: {} bytes",
+                    bytes.len()
+                )));
+            }
             aaguid.copy_from_slice(&bytes[37..53]);
 
+            if bytes.len() == 54 {
+                return Err(AttestError::InvalidCertificate(
+                    "authData truncated inside credentialIdLength (54 bytes)".into(),
+                ));
+            }
             if bytes.len() >= 55 {
                 let cred_id_len = u16::from_be_bytes([bytes[53], bytes[54]]) as usize;
-                if let Some(end) = 55usize.checked_add(cred_id_len) {
-                    if let (Some(cid), Some(cpk)) = (bytes.get(55..end), bytes.get(end..)) {
-                        credential_id = cid.to_vec();
-                        credential_pubkey = cpk.to_vec();
-                    }
+                let end = 55usize.checked_add(cred_id_len).ok_or_else(|| {
+                    AttestError::InvalidCertificate("authData credentialIdLength overflow".into())
+                })?;
+                if end > bytes.len() {
+                    return Err(AttestError::InvalidCertificate(format!(
+                        "authData truncated inside credentialId: need {} bytes, have {}",
+                        end,
+                        bytes.len()
+                    )));
                 }
+                credential_id = bytes[55..end].to_vec();
+                credential_pubkey = bytes[end..].to_vec();
             }
         }
 
@@ -128,10 +145,16 @@ impl AppAttestEnvelope {
         let mut x5c: Vec<Vec<u8>> = Vec::new();
         let mut receipt: Option<Vec<u8>> = None;
 
+        let mut seen_outer = std::collections::HashSet::with_capacity(map_len as usize);
         for _ in 0..map_len {
             let key = decoder
                 .str()
                 .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
+            if !seen_outer.insert(key) {
+                return Err(AttestError::InvalidCertificate(format!(
+                    "Duplicate CBOR map key '{key}' in AppAttestEnvelope"
+                )));
+            }
             match key {
                 "fmt" => {
                     fmt = Some(
@@ -156,10 +179,17 @@ impl AppAttestEnvelope {
                         .ok_or_else(|| {
                             AttestError::InvalidCertificate("Indefinite attStmt map".into())
                         })?;
+                    let mut seen_inner =
+                        std::collections::HashSet::with_capacity(inner_len as usize);
                     for _ in 0..inner_len {
                         let inner_key = decoder
                             .str()
                             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
+                        if !seen_inner.insert(inner_key) {
+                            return Err(AttestError::InvalidCertificate(format!(
+                                "Duplicate CBOR map key '{inner_key}' in attStmt"
+                            )));
+                        }
                         match inner_key {
                             "x5c" => {
                                 let arr_len = decoder
@@ -203,6 +233,13 @@ impl AppAttestEnvelope {
                         .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
                 }
             }
+        }
+
+        if decoder.position() != bytes.len() {
+            return Err(AttestError::InvalidCertificate(format!(
+                "Trailing bytes ({}) after AppAttestEnvelope CBOR",
+                bytes.len() - decoder.position()
+            )));
         }
 
         let fmt = fmt.ok_or_else(|| AttestError::InvalidCertificate("Missing fmt field".into()))?;
@@ -283,6 +320,11 @@ impl AppAttestEnvelope {
 }
 
 /// Extracts the 32-byte App Attest nonce from the X.509 extension (OID `1.2.840.113635.100.8.2`).
+///
+/// # Security Limitations
+/// Scans raw DER bytes for the OID sequence rather than performing full ASN.1 X.509 certificate
+/// parsing or extension signature validation. Do not treat a bare extraction pass as cryptographic
+/// authenticity proof of the certificate chain.
 pub fn extract_app_attest_nonce(cert_der: &[u8]) -> Result<[u8; 32], AttestError> {
     // Scan for the OID sequence: 06 09 2a 86 48 86 f7 63 64 08 02
     let needle = [
@@ -391,7 +433,14 @@ pub fn verify_app_attest_binding(
     Ok(())
 }
 
-/// Verifies an App Attest envelope against the given DSK public keys.
+/// Parses an App Attest CBOR envelope, checks environment/format fields, and verifies nonce binding.
+///
+/// # Security Limitations
+/// This function checks envelope structure, `authData` flags, and `ESPER-v1-DSK-BIND` nonce
+/// equality only. It does **not** verify the `x5c` X.509 certificate chain against the Apple App
+/// Attestation Root CA, nor does it validate `rp_id_hash` or `credential_id`. Production callers
+/// must use [`TrustStore::validate_signer_cert`](crate::TrustStore::validate_signer_cert) with
+/// `allow_test_roots = false`.
 pub fn verify_app_attest_envelope(
     envelope: &AppAttestEnvelope,
     dsk_p256_pub: &[u8],
@@ -514,7 +563,9 @@ mod tests {
     #[test]
     fn test_envelope_roundtrip_and_verification() {
         let p256_pub = vec![0x02; 33];
-        let auth_data = vec![0x55; 55];
+        let mut auth_data = vec![0x55; 37 + 16 + 2 + 10];
+        auth_data[37..53].copy_from_slice(&AAGUID_APP_ATTEST_DEV);
+        auth_data[53..55].copy_from_slice(&10u16.to_be_bytes());
         let cdh = compute_client_data_hash(&p256_pub, None);
         let nonce = compute_app_attest_nonce(&auth_data, &cdh);
 
@@ -530,6 +581,94 @@ mod tests {
         // Verify envelope
         let res = verify_app_attest_envelope(&decoded, &p256_pub, None, true);
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn test_strict_auth_data_and_envelope_reject_truncation_duplicates_and_trailing() {
+        // 1. Truncated AAGUID (40 bytes)
+        assert!(matches!(
+            ParsedAuthData::parse(&[0u8; 40]),
+            Err(AttestError::InvalidCertificate(_))
+        ));
+        // 2. Truncated credentialIdLength (54 bytes)
+        assert!(matches!(
+            ParsedAuthData::parse(&[0u8; 54]),
+            Err(AttestError::InvalidCertificate(_))
+        ));
+        // 3. credentialIdLength exceeds remaining bytes
+        let mut short_cred = vec![0u8; 37 + 16 + 2 + 4];
+        short_cred[53..55].copy_from_slice(&10u16.to_be_bytes());
+        assert!(matches!(
+            ParsedAuthData::parse(&short_cred),
+            Err(AttestError::InvalidCertificate(_))
+        ));
+
+        // 4. Trailing bytes after AppAttestEnvelope CBOR
+        let mut auth_data = vec![0u8; 37 + 16 + 2 + 4];
+        auth_data[53..55].copy_from_slice(&4u16.to_be_bytes());
+        let env = build_mock_app_attest_envelope(auth_data.clone(), &[0x11; 32], None);
+        let mut with_trailing = env.encode().unwrap();
+        with_trailing.extend_from_slice(&[0x00, 0x01]);
+        assert!(matches!(
+            AppAttestEnvelope::parse(&with_trailing),
+            Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Trailing bytes")
+        ));
+
+        // 5. Duplicate outer key ("fmt") in AppAttestEnvelope CBOR
+        let mut dup_outer = Vec::new();
+        {
+            let mut enc = minicbor::encode::Encoder::new(&mut dup_outer);
+            enc.map(3)
+                .unwrap()
+                .str("fmt")
+                .unwrap()
+                .str("apple-appattest")
+                .unwrap()
+                .str("fmt")
+                .unwrap()
+                .str("apple-appattest")
+                .unwrap()
+                .str("authData")
+                .unwrap()
+                .bytes(&auth_data)
+                .unwrap();
+        }
+        assert!(matches!(
+            AppAttestEnvelope::parse(&dup_outer),
+            Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Duplicate CBOR map key")
+        ));
+
+        // 6. Duplicate inner attStmt key ("x5c")
+        let mut dup_inner = Vec::new();
+        {
+            let mut enc = minicbor::encode::Encoder::new(&mut dup_inner);
+            enc.map(3)
+                .unwrap()
+                .str("fmt")
+                .unwrap()
+                .str("apple-appattest")
+                .unwrap()
+                .str("authData")
+                .unwrap()
+                .bytes(&auth_data)
+                .unwrap()
+                .str("attStmt")
+                .unwrap()
+                .map(2)
+                .unwrap()
+                .str("x5c")
+                .unwrap()
+                .array(0)
+                .unwrap()
+                .str("x5c")
+                .unwrap()
+                .array(0)
+                .unwrap();
+        }
+        assert!(matches!(
+            AppAttestEnvelope::parse(&dup_inner),
+            Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Duplicate CBOR map key")
+        ));
     }
 
     #[test]

@@ -519,6 +519,11 @@ RustBuffer uniffi_esper_ffi_fn_func_esper_version(RustCallStatus *_Nonnull out_s
 RustBuffer uniffi_esper_ffi_fn_func_evaluate_leaf0_cbor(RustBuffer leaf0_cbor, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_EXTRACT_FINAL_CHAIN_HASH
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_EXTRACT_FINAL_CHAIN_HASH
+RustBuffer uniffi_esper_ffi_fn_func_extract_final_chain_hash(RustBuffer media_bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_MLDSA65_PUBKEY_FROM_SEED
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_MLDSA65_PUBKEY_FROM_SEED
 RustBuffer uniffi_esper_ffi_fn_func_mldsa65_pubkey_from_seed(RustBuffer seed, RustCallStatus *_Nonnull out_status
@@ -885,6 +890,12 @@ uint16_t uniffi_esper_ffi_checksum_func_esper_version(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_EVALUATE_LEAF0_CBOR
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_EVALUATE_LEAF0_CBOR
 uint16_t uniffi_esper_ffi_checksum_func_evaluate_leaf0_cbor(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_EXTRACT_FINAL_CHAIN_HASH
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_EXTRACT_FINAL_CHAIN_HASH
+uint16_t uniffi_esper_ffi_checksum_func_extract_final_chain_hash(void
     
 );
 #endif

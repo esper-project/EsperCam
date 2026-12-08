@@ -662,7 +662,7 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
                     }
                 }
                 #else
-                // On physical hardware, never synthesize artificial frames (honest telemetry / court defensibility)
+                // On physical hardware, never synthesize artificial frames (honest telemetry / evidentiary integrity)
                 if !self.sessionStarted || self.appendedVideoFrameCount < 5 {
                     self.recordingAbortedTooShort = true
                 }

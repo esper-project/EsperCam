@@ -5,7 +5,7 @@ import CryptoKit
 @testable import EsperSecurity
 @testable import EsperStorage
 
-final class Milestone2StressTests: XCTestCase {
+final class SessionLifecycleStressTests: XCTestCase {
 
     /// Tests zero-duration / minimal recording session lifecycle and in-app verification.
     func testZeroDurationRecordingSession() async throws {

@@ -1,4 +1,4 @@
-//! Disjoint MCU Coordinate Math for 8x8 Grid Partitioning (ITU-T T.81; L1-05, JPG-02, F-17).
+//! Disjoint MCU Coordinate Math for 8x8 Grid Partitioning (ITU-T T.81).
 //!
 //! Partitions the JPEG image strictly in MCU coordinates rather than pixel space to guarantee
 //! zero boundary overlap across tiles during lossless DCT MCU wiping.

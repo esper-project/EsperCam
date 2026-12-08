@@ -1,5 +1,4 @@
-//! Empirical Adversarial Challenge Test Suite for esper-redact.
-//! Authored by Challenger 2 (`teamwork_preview_challenger`).
+//! Empirical adversarial test suite for `esper-redact`.
 //!
 //! Objectives:
 //! 1. Punctured Seed Tree Secrecy: Test whether ANY redacted salt (Leaf 1, redacted tiles, redacted audio)

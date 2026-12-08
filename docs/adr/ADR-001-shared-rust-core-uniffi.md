@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
-- **Squad:** CORE & Architecture
 - **Applies to:** Shared Rust Core (`crates/*`), iOS Shell (`ios/EsperKit`), CLI Verifier (`crates/esper-cli`)
 
 ---

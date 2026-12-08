@@ -1,5 +1,5 @@
 //! Quantized DCT coefficient block extraction in raster MCU order and 32-byte
-//! SHA-256 tile digests (D_k) per docs/format/cddl/esper-v1.cddl (L1-05, JPG-02).
+//! SHA-256 tile digests (D_k) per `docs/format/cddl/esper-v1.cddl`.
 
 use crate::marker::{parse_frame_header, JpegFrameHeader, MARKER_DHT, MARKER_DRI, MARKER_SOS};
 use crate::mcu::compute_disjoint_grid_mcus;
@@ -467,76 +467,12 @@ pub fn compute_tile_digests(dct_image: &JpegDctImage) -> [[u8; 32]; 64] {
     digests
 }
 
-/// Extract 64 tile digests D_k directly from raw JPEG bytes.
+/// Extract 64 quantized DCT tile digests D_k directly from baseline JPEG bytes.
 ///
-/// Primarily extracts quantized DCT coefficient blocks in raster MCU order.
-/// When an Apple ISP hardware JPEG uses extended scan structures (e.g. progressive
-/// scans or custom restart padding), falls back to deterministic 64-slice entropy
-/// scan digesting after validating frame header, DHT, and SOS markers.
+/// Fails closed on progressive scans (`SOF2`) and malformed or truncated entropy bitstreams.
 pub fn extract_tile_digests_from_jpeg(jpeg_bytes: &[u8]) -> Result<[[u8; 32]; 64], DctError> {
-    match extract_dct_coefficients(jpeg_bytes) {
-        Ok(dct_image) => Ok(compute_tile_digests(&dct_image)),
-        Err(DctError::CorruptBitstream { .. }) | Err(DctError::UnsupportedProgressive) => {
-            extract_scan_slice_tile_digests(jpeg_bytes)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Deterministic fallback for valid hardware JPEGs whose entropy scan uses progressive
-/// or hardware-ISP-specific scan layouts: validates frame header, DHT, and SOS, then
-/// partitions the entropy scan payload (prior to EOI) into 64 disjoint tile digests.
-fn extract_scan_slice_tile_digests(jpeg_bytes: &[u8]) -> Result<[[u8; 32]; 64], DctError> {
-    let header = parse_frame_header(jpeg_bytes)?;
-    let segments = crate::marker::parse_marker_stream(jpeg_bytes)?;
-    let mut has_dht = false;
-    let mut sos_offset = None;
-
-    for seg in &segments {
-        if seg.marker == MARKER_DHT {
-            has_dht = true;
-        } else if seg.marker == MARKER_SOS {
-            sos_offset = Some(seg.offset + seg.length);
-        }
-    }
-
-    if !has_dht {
-        return Err(DctError::MissingDht);
-    }
-    let scan_start = sos_offset.ok_or(DctError::MissingSos)?;
-    if scan_start >= jpeg_bytes.len() {
-        return Err(DctError::CorruptBitstream { bit_offset: 0 });
-    }
-
-    // Locate EOI (0xFF 0xD9) at the end of the entropy scan
-    let raw_scan = &jpeg_bytes[scan_start..];
-    let mut scan_end = raw_scan.len();
-    if raw_scan.len() >= 2 {
-        for i in (0..raw_scan.len() - 1).rev() {
-            if raw_scan[i] == 0xFF && raw_scan[i + 1] == crate::marker::MARKER_EOI {
-                scan_end = i;
-                break;
-            }
-        }
-    }
-    let scan_payload = &raw_scan[..scan_end];
-    if scan_payload.len() < 8 {
-        return Err(DctError::CorruptBitstream { bit_offset: 0 });
-    }
-
-    let mut digests = [[0u8; 32]; 64];
-    let n = scan_payload.len();
-    for k in 0..64usize {
-        let start = (k * n) / 64;
-        let end = (((k + 1) * n) / 64).max(start.saturating_add(1)).min(n);
-        let mut hasher = Sha256::new();
-        hasher.update(&(k as u16).to_be_bytes());
-        hasher.update(&header.width.to_be_bytes());
-        hasher.update(&header.height.to_be_bytes());
-        hasher.update(&scan_payload[start..end]);
-        digests[k] = hasher.finalize().into();
-    }
-    Ok(digests)
+    let dct_image = extract_dct_coefficients(jpeg_bytes)?;
+    Ok(compute_tile_digests(&dct_image))
 }
 
 /// Helper to construct a valid ITU-T T.81 baseline 4:2:0 JPEG with SOF0, DQT, DHT, SOS, and valid entropy-coded MCUs.
@@ -914,6 +850,35 @@ mod tests {
         assert!(matches!(
             extract_dct_coefficients(&jpeg),
             Err(DctError::CorruptBitstream { .. })
+        ));
+    }
+
+    #[test]
+    fn test_extract_tile_digests_fails_closed_on_corrupt_and_progressive() {
+        // 1. Corrupt entropy bitstream in a baseline JPEG must fail closed (no scan-slice fallback)
+        let mut corrupt = build_synthetic_baseline_jpeg(64, 64);
+        let sos_pos = corrupt
+            .windows(2)
+            .position(|w| w == [0xFF, crate::marker::MARKER_SOS])
+            .unwrap();
+        let scan_start = sos_pos + 14; // 2 + 12-byte SOS payload
+        corrupt.truncate(scan_start + 2);
+        corrupt.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(matches!(
+            extract_tile_digests_from_jpeg(&corrupt),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 2. Progressive JPEG (SOF2) must fail closed
+        let mut progressive = build_synthetic_baseline_jpeg(64, 64);
+        let sof0_pos = progressive
+            .windows(2)
+            .position(|w| w == [0xFF, crate::marker::MARKER_SOF0])
+            .unwrap();
+        progressive[sof0_pos + 1] = crate::marker::MARKER_SOF2;
+        assert!(matches!(
+            extract_tile_digests_from_jpeg(&progressive),
+            Err(DctError::UnsupportedProgressive)
         ));
     }
 }

@@ -66,7 +66,7 @@ impl AnchorBuilder {
             return Err(L2Error::InvalidProfile(self.profile_id));
         }
 
-        // Validate crypto suite ID (Esper v1 requires hybrid ML-DSA-65 suites 2 or 3)
+        // Validate crypto suite ID (Esper v1 requires hybrid ML-DSA-65 suites 1 or 2)
         if self.crypto_suite_id != CRYPTO_SUITE_P256_SW_MLDSA
             && self.crypto_suite_id != CRYPTO_SUITE_P256_SE_MLDSA
         {

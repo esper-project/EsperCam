@@ -162,9 +162,10 @@ fn test_wire_types_roundtrip() {
     let decoded_tmax = TMaxReceipt::from_cbor_strict(&cbor_tmax).unwrap();
     assert_eq!(t_max, decoded_tmax);
 
-    // 10. EsperManifest
+    // 10. EsperManifest (multi-key diagnostics sorted per RFC 8949 §4.2.1 length-first)
     let mut diag = BTreeMap::new();
     diag.insert("device_model".to_string(), "iPhone15,4".to_string());
+    diag.insert("os".to_string(), "iOS 26.0".to_string());
     let manifest = EsperManifest {
         spec_version: SPEC_VERSION_U8,
         session_id: [0x55; 16],
@@ -176,8 +177,40 @@ fn test_wire_types_roundtrip() {
         diagnostics: Some(diag),
     };
     let cbor_manifest = manifest.to_cbor().unwrap();
+    let os_pos = cbor_manifest
+        .windows(2)
+        .position(|w| w == b"os")
+        .expect("'os' key present");
+    let dev_pos = cbor_manifest
+        .windows(12)
+        .position(|w| w == b"device_model")
+        .expect("'device_model' key present");
+    assert!(
+        os_pos < dev_pos,
+        "RFC 8949 canonical order requires shorter key 'os' before 'device_model'"
+    );
     let decoded_manifest = EsperManifest::from_cbor_strict(&cbor_manifest).unwrap();
     assert_eq!(manifest, decoded_manifest);
+
+    // 10b. EsperManifest with diagnostics: None must omit key 7 rather than emitting 7 => null
+    let mut manifest_no_diag = manifest.clone();
+    manifest_no_diag.diagnostics = None;
+    let cbor_no_diag = manifest_no_diag.to_cbor().unwrap();
+    let mut d = minicbor::Decoder::new(&cbor_no_diag);
+    let top_len = d.map().unwrap().expect("definite manifest map");
+    let mut saw_key_7 = false;
+    for _ in 0..top_len {
+        let key = d.u64().unwrap();
+        if key == 7 {
+            saw_key_7 = true;
+        }
+        d.skip().unwrap();
+    }
+    assert!(!saw_key_7, "key 7 (diagnostics) must be omitted when None");
+    assert_eq!(
+        EsperManifest::from_cbor_strict(&cbor_no_diag).unwrap(),
+        manifest_no_diag
+    );
 
     // 11. SidecarJournalEntry
     let journal = SidecarJournalEntry {
@@ -187,6 +220,7 @@ fn test_wire_types_roundtrip() {
         disclosure: Some(disclosure),
         t_max_receipt: Some(t_max),
         device_model: Some("iPhone15,4".to_string()),
+        session_id: Some([0x55; 16]),
     };
     let cbor_journal = journal.to_cbor().unwrap();
     let decoded_journal = SidecarJournalEntry::from_cbor_strict(&cbor_journal).unwrap();

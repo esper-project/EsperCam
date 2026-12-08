@@ -1,9 +1,11 @@
 # ADR-008: Time Anchoring via RFC 3161 in Phase 1 with Roughtime in Profile 2
 
-- **Status:** Accepted
+- **Status:** Accepted (Partial)
 - **Date:** 2026-11-05
-- **Squad:** CORE, IOS-SEC, BACKEND
 - **Applies to:** `crates/esper-attest`, `crates/esper-l2`, `crates/esper-net`, `crates/esper-verify`
+
+> [!NOTE]
+> **Implementation Status:** `TimeStampReq` DER encoding (`crates/esper-attest/src/tsa.rs`) and iOS HTTPS TSA requests (`EsperSecurity`) are implemented. Offline RFC 3161 CMS signature verification, `TSTInfo.genTime` parsing in `crates/esper-attest/src/time.rs`, and Profile 2 Roughtime support are not yet implemented.
 
 ---
 
@@ -40,7 +42,7 @@ Selecting the time anchoring protocols must balance ecosystem availability, offl
    - **Phase 1 Baseline:** Use IETF RFC 3161 `TimeStampToken` structures for both $T_{\min}$ and $T_{\max}$.
      - $T_{\min}$: Captured at or cached within 24 hours of recording start, embedded directly inside `L2_Session_Anchor`.
      - $T_{\max}$: Created after recording by timestamping ONLY the blind 32-byte `Final_Chain_Hash` (`Chain_N`) and attached to the JUMBF manifest.
-   - **Profile 2 Extension (M5):** Add multi-server Roughtime support (querying $\ge 2$ independent Roughtime servers) for low-latency, lightweight lower bounds while preserving anonymity.
+   - **Profile 2 Extension:** Add multi-server Roughtime support (querying $\ge 2$ independent Roughtime servers) for low-latency, lightweight lower bounds while preserving anonymity.
    - *Chosen.*
 
 ---
@@ -76,4 +78,4 @@ Adopt **Option 3: RFC 3161 in Phase 1, Expanding to Roughtime in Profile 2**.
 - Prevents retroactive backdating attacks with retired hardware.
 
 ### Negative & Mitigations
-- **DER Token Size:** RFC 3161 tokens include full X.509 certificate chains, measuring $1.5\text{ KB} - 6\text{ KB}$. *Mitigation:* Addressed in ADR-004 / Friction F-04 by replacing fixed buffers with variable-length CBOR byte strings. Roughtime multi-server queries will offer sub-kilobyte tokens for Profile 2 in Milestone M5.
+- **DER Token Size:** RFC 3161 tokens include full X.509 certificate chains, measuring $1.5\text{ KB} - 6\text{ KB}$. *Mitigation:* Addressed in ADR-004 by replacing fixed buffers with variable-length CBOR byte strings. Roughtime multi-server queries are planned for Profile 2.

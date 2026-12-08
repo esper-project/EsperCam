@@ -1,4 +1,4 @@
-//! RFC 3161 TimeStampReq builder (ATT-04; see docs/adr/ADR-008-time-anchoring-rfc3161-roughtime.md).
+//! RFC 3161 TimeStampReq builder (see `docs/adr/ADR-008-time-anchoring-rfc3161-roughtime.md`).
 
 use sha2::{Digest, Sha256};
 

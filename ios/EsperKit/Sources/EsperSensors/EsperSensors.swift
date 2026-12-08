@@ -549,7 +549,7 @@ public final class EsperSensorManager: @unchecked Sendable {
         let skewMs = Double(skewNs) / 1_000_000.0
         #if canImport(os)
         logger.warning(
-            "[FORENSIC-CLOCK-SKEW] CMDeviceMotion vs host clock drift \(skewMs, format: .fixed(precision: 3)) ms (\(skewNs) ns) exceeded 5 ms; re-anchored offset \(oldOffsetNs) -> \(newOffsetNs) ns (reanchor #\(reanchorCount), dropped=\(droppedForMonotonicity))"
+            "[SYNC-CLOCK-SKEW] CMDeviceMotion vs host clock drift \(skewMs, format: .fixed(precision: 3)) ms (\(skewNs) ns) exceeded 5 ms; re-anchored offset \(oldOffsetNs) -> \(newOffsetNs) ns (reanchor #\(reanchorCount), dropped=\(droppedForMonotonicity))"
         )
         #endif
     }

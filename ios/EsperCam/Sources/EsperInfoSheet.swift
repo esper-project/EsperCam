@@ -44,7 +44,7 @@ public struct EsperInfoSheet: View {
                             icon: "checkmark.shield.fill",
                             color: .blue,
                             title: "The Esper Seal",
-                            description: "A green seal means Layer 0 cryptographic signing passed. In Photo Mode, Layer 1 reports 3D_VERIFIED (non-planar 3D depth steps), PLANAR_CONSISTENT (consistent with a flat surface or distant scene), or INCONCLUSIVE. Video Mode is telemetry-blind (TELEMETRY_ABSENT)."
+                            description: "A green seal means Layer 2 cryptographic signing passed. In Photo Mode, Layer 1 reports 3D_VERIFIED (non-planar 3D depth steps), PLANAR_CONSISTENT (consistent with a flat surface or distant scene), or INCONCLUSIVE. Video Mode is telemetry-blind (TELEMETRY_ABSENT)."
                         )
 
                         Divider()
@@ -71,7 +71,7 @@ public struct EsperInfoSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Developer Telemetry Mode")
                                     .font(.headline)
-                                Text("Shows Layer 1 (`esper-l1-v1`) Leaf 0 size (`<= 128 B`), Rear epipolar / Front TrueDepth Stage 3 metrics, `p_3D`, and the signed `6x4` spatial tile map.")
+                                Text("Shows Layer 1 (`esper-l1-v1`) Leaf 0 size (`<= 128 B`), Rear epipolar / Front TrueDepth metrics, `p_3D`, and the signed `6x4` spatial tile map.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

@@ -98,6 +98,11 @@ pub fn mldsa65_pubkey_from_seed(seed: &[u8; 32]) -> Vec<u8> {
 
 /// Signs `message` with a 32-byte FIPS 204 ML-DSA-65 seed (empty context `""`),
 /// returning the 3,309-byte encoded signature and zeroizing the local seed buffer.
+///
+/// # Note on Expanded Key Lifetime
+/// `ml-dsa 0.1.2` is configured without its `zeroize` feature, so while `seed_buf` is
+/// explicitly zeroized before returning, the temporary expanded `SigningKey<MlDsa65>`
+/// dropped at function exit does not implement `ZeroizeOnDrop`.
 pub fn mldsa65_sign_with_seed(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
     let mut seed_buf = MlDsaSeed::default();
     seed_buf.as_mut_slice().copy_from_slice(seed);

@@ -696,7 +696,7 @@ public final class EsperPipelineHealthMonitor: @unchecked Sendable {
             case .rearMultiCamPair, .frontTrueDepthPair:
                 return EsperPipelineAlert(
                     title: "Camera Clock Sync Failed",
-                    message: "Camera sensor frames are arriving out of synchronization (\(skewMs) ms skew, above the forensic bound).\(retryNote) Tap Restart Camera to reinitialize the sensors.",
+                    message: "Camera sensor frames are arriving out of synchronization (\(skewMs) ms skew, above the sync skew bound).\(retryNote) Tap Restart Camera to reinitialize the sensors.",
                     technicalDetail: "CLOCK_SKEW_EXCEEDED (\(source.rawValue), \(skewUs) µs)",
                     severity: .error,
                     primaryAction: .retryPipelineReboot,

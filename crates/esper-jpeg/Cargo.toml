@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "JPEG markers, APP11 JUMBF, DCT coefficient digests, MCU wipe (libjpeg-turbo FFI)"
+description = "Pure-Rust JPEG marker parser, APP11 JUMBF injector, DCT coefficient digests, and lossless MCU wipe"
 
 [dependencies]
 sha2 = { workspace = true }

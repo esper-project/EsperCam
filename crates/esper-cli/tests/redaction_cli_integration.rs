@@ -1,4 +1,4 @@
-//! End-to-end Integration tests connecting esper-redact and esper-verify (INT-03).
+//! End-to-end integration tests connecting `esper-redact` and `esper-verify`.
 
 use esper_jpeg::{
     build_synthetic_baseline_jpeg, extract_tile_digests_from_jpeg, inject_app11_jumbf,
@@ -110,7 +110,11 @@ fn test_end_to_end_apply_redaction_facade_photo() {
     plan.blurred_tiles.push(TileId::new(0, 0));
     plan.blurred_tiles.push(TileId::new(1, 1)); // Tiles 1 and 10
 
-    let (redacted_jpeg, _manifest) = apply_redaction(&signed_jpeg, &plan, None).unwrap();
+    let (redacted_jpeg, manifest) = apply_redaction(&signed_jpeg, &plan, None).unwrap();
+    let dk = manifest.segment_disclosures[0].dk_table.as_ref().unwrap();
+    assert!(dk.tiles[0].is_empty());
+    assert!(dk.tiles[9].is_empty());
+    assert!(!dk.tiles[1].is_empty());
 
     let report = verify_session(&redacted_jpeg, true);
     assert_eq!(

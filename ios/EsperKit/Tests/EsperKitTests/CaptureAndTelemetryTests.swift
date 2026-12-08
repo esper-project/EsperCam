@@ -18,7 +18,7 @@ import ImageIO
 @testable import EsperStorage
 @testable import EsperEditing
 
-final class Phase3Tests: XCTestCase {
+final class CaptureAndTelemetryTests: XCTestCase {
 
     // MARK: - RearTelemetryScheduler (ADR-012)
 
@@ -192,7 +192,7 @@ final class Phase3Tests: XCTestCase {
         XCTAssertEqual(signedBytes.prefix(2), Data([0xFF, 0xD8]))
 
         let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("phase3_photo_\(UUID().uuidString).jpg")
+            .appendingPathComponent("test_photo_\(UUID().uuidString).jpg")
         defer { try? FileManager.default.removeItem(at: tempURL) }
         try signedBytes.write(to: tempURL)
 
@@ -241,7 +241,7 @@ final class Phase3Tests: XCTestCase {
 
     func testEsperStorageOfflineTMaxQueuePersistenceAndDelayedAttachment() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("esper_phase3_storage_\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("esper_storage_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let security = EsperSecurityManager()
@@ -275,7 +275,7 @@ final class Phase3Tests: XCTestCase {
         XCTAssertEqual(persisted.first?.masterURL, masterURL)
         XCTAssertEqual(persisted.first?.manifestDigest, digest)
 
-        let fakeReceipt = Data("MOCK-RFC3161-TMAX-RECEIPT".utf8)
+        let fakeReceipt = Data([0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00])
         let upgraded = await storage2.processPendingTMaxQueue(
             securityManager: security,
             receiptProvider: { _ in fakeReceipt }

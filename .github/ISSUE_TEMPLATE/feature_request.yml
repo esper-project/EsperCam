@@ -1,0 +1,26 @@
+name: Feature or Protocol Proposal
+description: Propose an enhancement, wire-format change, or ADR
+title: "[proposal]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & Proposal
+      description: What problem does this solve and what change do you propose?
+    validations:
+      required: true
+  - type: textarea
+    id: spec_impact
+    attributes:
+      label: Schema, Threat Model & ADR Impact
+      description: Does this affect `docs/format/cddl/`, `docs/threat-model.md`, or require an ADR?
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Testing & Verification Plan
+      description: Positive conformance tests and negative/adversarial tests required.
+    validations:
+      required: false

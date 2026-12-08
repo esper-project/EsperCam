@@ -1,4 +1,4 @@
-//! Segment commitment and disclosure builder (L1-01; see docs/format/cddl/esper-v1.cddl).
+//! Segment commitment and disclosure builder (see `docs/format/cddl/esper-v1.cddl`).
 //!
 //! Takes seed, scorecard bytes, segment bytes (streaming or slice), 64 tile digests,
 //! and 20 audio slices. Computes all 86 leaf hashes, Grid Root, Audio Root, Branch A,

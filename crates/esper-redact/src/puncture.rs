@@ -1,4 +1,4 @@
-//! Seed-tree puncturing and manifest rewriting (RED-02).
+//! Seed-tree puncturing and manifest rewriting.
 
 use crate::error::RedactionError;
 use crate::plan::TileId;
@@ -51,47 +51,50 @@ pub fn puncture_manifest_segment(
     new_redacted_leaves.push(RedactedLeafEntry::new(segment_index, 1, orig_leaf_1));
 
     // Redacted tiles: leaf index = k + 2
-    let dk_table = disclosure
-        .dk_table
-        .as_ref()
-        .ok_or_else(|| RedactionError::InvalidParameters("Missing DkTable for redaction".into()))?;
+    let mut redacted_tile_indices = Vec::new();
+    {
+        let dk_table = disclosure.dk_table.as_ref().ok_or_else(|| {
+            RedactionError::InvalidParameters("Missing DkTable for redaction".into())
+        })?;
 
-    if dk_table.tiles.len() != 64 {
-        return Err(RedactionError::InvalidParameters(format!(
-            "DkTable must have 64 tiles, got {}",
-            dk_table.tiles.len()
-        )));
-    }
-
-    let mut seen_tiles = HashSet::new();
-    for tile in blurred_tiles {
-        if tile.row >= 8 || tile.col >= 8 {
-            return Err(RedactionError::InvalidTileCoordinates {
-                row: tile.row,
-                col: tile.col,
-            });
+        if dk_table.tiles.len() != 64 {
+            return Err(RedactionError::InvalidParameters(format!(
+                "DkTable must have 64 tiles, got {}",
+                dk_table.tiles.len()
+            )));
         }
-        if seen_tiles.insert(tile.to_tile_number()) {
-            let leaf_idx = tile.to_leaf_index();
-            redacted_indices.push(leaf_idx);
 
-            let k = tile.to_tile_index();
-            let salt = salts.get(leaf_idx as usize).ok_or_else(|| {
-                RedactionError::InvalidParameters(format!(
-                    "Tile leaf index {leaf_idx} out of bounds for salts"
-                ))
-            })?;
-            let tile_digest = dk_table.tiles.get(k).ok_or_else(|| {
-                RedactionError::InvalidParameters(format!(
-                    "Tile index {k} out of bounds for DkTable"
-                ))
-            })?;
-            let orig_tile_leaf_hash = leaf_hash(salt, tile_digest);
-            new_redacted_leaves.push(RedactedLeafEntry::new(
-                segment_index,
-                leaf_idx,
-                orig_tile_leaf_hash,
-            ));
+        let mut seen_tiles = HashSet::new();
+        for tile in blurred_tiles {
+            if tile.row >= 8 || tile.col >= 8 {
+                return Err(RedactionError::InvalidTileCoordinates {
+                    row: tile.row,
+                    col: tile.col,
+                });
+            }
+            if seen_tiles.insert(tile.to_tile_number()) {
+                let leaf_idx = tile.to_leaf_index();
+                redacted_indices.push(leaf_idx);
+
+                let k = tile.to_tile_index();
+                let salt = salts.get(leaf_idx as usize).ok_or_else(|| {
+                    RedactionError::InvalidParameters(format!(
+                        "Tile leaf index {leaf_idx} out of bounds for salts"
+                    ))
+                })?;
+                let tile_digest = dk_table.tiles.get(k).ok_or_else(|| {
+                    RedactionError::InvalidParameters(format!(
+                        "Tile index {k} out of bounds for DkTable"
+                    ))
+                })?;
+                let orig_tile_leaf_hash = leaf_hash(salt, tile_digest);
+                new_redacted_leaves.push(RedactedLeafEntry::new(
+                    segment_index,
+                    leaf_idx,
+                    orig_tile_leaf_hash,
+                ));
+                redacted_tile_indices.push(k);
+            }
         }
     }
 
@@ -134,8 +137,11 @@ pub fn puncture_manifest_segment(
     // 3. Update salt disclosure to punctured
     disclosure.salt_disclosure = SaltDisclosure::punctured(covering_nodes);
 
-    // 4. Ensure Branch B is present
+    // 4. Ensure Branch B is present (computed using pre-redaction DkTable entries)
     if disclosure.branch_b.is_none() {
+        let dk_table = disclosure.dk_table.as_ref().ok_or_else(|| {
+            RedactionError::InvalidParameters("Missing DkTable for redaction".into())
+        })?;
         // Recompute Branch B from DkTable and audio leaves
         let mut grid_leaves = [[0u8; 32]; 64];
         for k in 0..64 {
@@ -153,6 +159,15 @@ pub fn puncture_manifest_segment(
         }
         let audio_root = rfc6962_tree_20(&audio_leaves);
         disclosure.branch_b = Some(node_hash(&grid_root, &audio_root));
+    }
+
+    // 4b. Wipe plaintext DkTable digests/thumbnails for redacted tiles to prevent dictionary leakage
+    if let Some(dk_table) = disclosure.dk_table.as_mut() {
+        for k in redacted_tile_indices {
+            if let Some(slot) = dk_table.tiles.get_mut(k) {
+                slot.clear();
+            }
+        }
     }
 
     // 5. Append new redacted leaves to manifest
@@ -258,6 +273,12 @@ mod tests {
         assert!(leaves
             .iter()
             .any(|e| e.leaf_index == 1 && e.leaf_hash == orig_leaf_1));
+
+        // Verify redacted tile digests in DkTable were cleared while unredacted ones stay intact
+        let dk = disc.dk_table.as_ref().unwrap();
+        assert!(dk.tiles[0].is_empty(), "Tile (0,0) digest must be wiped");
+        assert!(dk.tiles[9].is_empty(), "Tile (1,1) digest must be wiped");
+        assert_eq!(dk.tiles[1], vec![1, 2, 3]);
     }
 
     #[test]

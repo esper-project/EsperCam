@@ -2,15 +2,13 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-04
-- **Squad:** IOS-SEC, CORE
 - **Applies to:** `crates/esper-crypto`, `crates/esper-ffi`, `ios/EsperKit/Sources/EsperSecurity`, `ios/EsperKit/Sources/EsperCore`, `ios/EsperKit/Sources/EsperCapture`, `ios/EsperCam/Sources`
 
 ---
 
 ## Context & Problem Statement
 
-Industry and standards guidance accelerated post-quantum timelines in 2026:
-- **Cloudflare "Project Quantum Leap" (Dec 2026):** Pulled full deprecation of classical RSA and ECC in signatures, certificates, and tokens forward to **end of 2027**, citing AI-accelerated cryptanalysis and joint NSA/CISA/ONCD advisories.
+Post-quantum standards guidance drives EsperCam's hybrid signature design:
 - **NIST IR 8547:** Uniformly deprecates RSA, ECDSA, Ed25519, and ECDH after **2030** and disallows them after **2035**, specifying **FIPS 203 (`ML-KEM`)** and **FIPS 204 (`ML-DSA`)**.
 - **Apple iOS 26 Native PQC:** Introduced hardware-isolated `SecureEnclave.MLDSA65` (gated by `@available(iOS 26.0, *)` and `SecureEnclave.isAvailable` in Apple CryptoKit; Apple does not publish a per-SoC allowlist and hardware support is probed at runtime in `sepOS`), software `CryptoKit.MLDSA65` (all iOS 26+ devices), `XWingMLKEM768X25519` HPKE, and OS-level `X25519MLKEM768` TLS 1.3 for HTTPS connections.
 

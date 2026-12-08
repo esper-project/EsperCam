@@ -34,34 +34,38 @@ pub fn build_esper_uuid_box(payload: &[u8]) -> Vec<u8> {
     build_uuid_box(&ESPER_JUMBF_UUID, payload)
 }
 
-/// Locates the byte range of the top-level Esper `uuid` box in an fMP4 buffer.
+/// Locates the byte range of the single top-level Esper `uuid` box in an fMP4 buffer.
 pub fn find_esper_uuid_box(buffer: &[u8]) -> Result<Option<Range<usize>>, BmffError> {
     let boxes = parse_sequential(buffer)?;
+    let mut found: Option<Range<usize>> = None;
     for b in boxes {
-        if b.fourcc() == FourCc::UUID {
-            if let Some(uuid) = b.uuid() {
-                if uuid == &ESPER_JUMBF_UUID {
-                    return Ok(Some(b.box_range()));
-                }
+        if b.fourcc() == FourCc::UUID && b.uuid() == Some(&ESPER_JUMBF_UUID) {
+            if found.is_some() {
+                return Err(BmffError::MalformedFragment(
+                    "Duplicate top-level Esper 'uuid' boxes".into(),
+                ));
             }
+            found = Some(b.box_range());
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
-/// Extracts the payload of the top-level Esper `uuid` box from an fMP4 buffer.
+/// Extracts the payload of the single top-level Esper `uuid` box from an fMP4 buffer.
 pub fn extract_esper_uuid(buffer: &[u8]) -> Result<Option<&[u8]>, BmffError> {
     let boxes = parse_sequential(buffer)?;
+    let mut found: Option<&[u8]> = None;
     for b in boxes {
-        if b.fourcc() == FourCc::UUID {
-            if let Some(uuid) = b.uuid() {
-                if uuid == &ESPER_JUMBF_UUID {
-                    return Ok(Some(b.data));
-                }
+        if b.fourcc() == FourCc::UUID && b.uuid() == Some(&ESPER_JUMBF_UUID) {
+            if found.is_some() {
+                return Err(BmffError::MalformedFragment(
+                    "Duplicate top-level Esper 'uuid' boxes".into(),
+                ));
             }
+            found = Some(b.data);
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Appends an Esper `uuid` box to the end of a buffer.

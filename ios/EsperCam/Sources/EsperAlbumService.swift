@@ -86,34 +86,18 @@ public final class EsperAlbumService: ObservableObject {
         return localId
     }
 
-    /// Saves an MP4 video file URL to the `Esper` album in `PHPhotoLibrary`.
-    /// Attempts direct save first (preserving fMP4 fragments + Esper `uuid` box on supported iOS versions)
-    /// and transparently falls back to a passthrough `.mp4` export if `PHPhotoLibrary` rejects fragmented MP4.
+    /// Saves a sealed MP4 video file URL to the `Esper` album in `PHPhotoLibrary`.
+    /// Preserves the sealed fMP4 container verbatim and never falls back to an unsealed or flattened copy.
     @discardableResult
-    public func saveVideo(fileURL: URL, fallbackPassthroughURL: URL? = nil) async throws -> String {
+    public func saveVideo(fileURL: URL) async throws -> String {
         guard await ensureAuthorization() else {
             throw EsperAlbumError.permissionDenied
         }
         let album = try await ensureEsperAlbum()
 
-        do {
-            let localId = try await performSaveVideoChange(fileURL: fileURL, album: album)
-            await refreshAlbum()
-            return localId
-        } catch {
-            if let fallback = fallbackPassthroughURL, fallback != fileURL {
-                let localId = try await performSaveVideoChange(fileURL: fallback, album: album)
-                await refreshAlbum()
-                return localId
-            }
-            if let passthrough = await makePassthroughCopyIfPossible(from: fileURL) {
-                defer { try? FileManager.default.removeItem(at: passthrough) }
-                let localId = try await performSaveVideoChange(fileURL: passthrough, album: album)
-                await refreshAlbum()
-                return localId
-            }
-            throw error
-        }
+        let localId = try await performSaveVideoChange(fileURL: fileURL, album: album)
+        await refreshAlbum()
+        return localId
     }
 
     private func performSaveVideoChange(fileURL: URL, album: PHAssetCollection) async throws -> String {
@@ -136,27 +120,6 @@ public final class EsperAlbumService: ObservableObject {
             throw EsperAlbumError.assetNotFound
         }
         return localId
-    }
-
-    private func makePassthroughCopyIfPossible(from sourceURL: URL) async -> URL? {
-        let asset = AVURLAsset(url: sourceURL)
-        guard let exportSession = AVAssetExportSession(
-            asset: asset,
-            presetName: AVAssetExportPresetPassthrough
-        ) else {
-            return nil
-        }
-        let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("esper_passthrough_\(UUID().uuidString).mp4")
-        exportSession.outputURL = outURL
-        exportSession.outputFileType = .mp4
-        exportSession.shouldOptimizeForNetworkUse = true
-        await exportSession.export()
-        if exportSession.status == .completed,
-           FileManager.default.fileExists(atPath: outURL.path) {
-            return outURL
-        }
-        return nil
     }
 
     /// Refreshes `albumAssets` (newest first) and `latestThumbnail` from the `Esper` album.

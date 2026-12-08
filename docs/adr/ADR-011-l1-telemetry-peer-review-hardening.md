@@ -2,7 +2,7 @@
 
 **Status:** Superseded by ADR-012  
 **Date:** 2026-11-25  
-**Normative References:** `AGENTS.md` (§1.1–§1.4, §3), `docs/format/cddl/scorecard.cddl` (`schema_ver = 1`), [ADR-012](./ADR-012-stage3-holistic-l1-v1.md) (superseding ADR)
+**Normative References:** `AGENTS.md` (§1, §3), `docs/format/cddl/scorecard.cddl` (`schema_ver = 1`), [ADR-012](./ADR-012-stage3-holistic-l1-v1.md) (superseding ADR)
 
 > [!NOTE]
 > **Superseded:** [ADR-012](./ADR-012-stage3-holistic-l1-v1.md) supersedes the legacy 4-stage Layer 1 telemetry pipeline hardened in this ADR with Stage 3 deterministic single-shot Photo `6x4` epigeometry and `ext_id = 0` telemetry-blind Video Mode (`esper-l1-v1`).

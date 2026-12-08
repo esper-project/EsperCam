@@ -125,7 +125,7 @@ impl L2SessionEngine {
         let ephemeral_sig = ephem.sign_segment(&chain_i);
 
         let mut flags: u32 = 0;
-        if segment_index % 5 == 0 {
+        if segment_index.is_multiple_of(5) {
             flags |= FLAG_CHECKPOINT;
         }
         if is_final {

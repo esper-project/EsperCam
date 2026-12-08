@@ -1,4 +1,4 @@
-//! Seed-tree puncturing, audio mute, JPEG wipe, segment replacement (Milestone 4).
+//! Seed-tree puncturing, audio mute, JPEG MCU wipe, and fMP4 segment replacement.
 #![forbid(unsafe_code)]
 
 pub mod audio;

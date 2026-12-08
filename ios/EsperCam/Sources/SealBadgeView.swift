@@ -25,7 +25,7 @@ public struct EsperSessionTelemetryEvaluationInfo: Equatable {
         EsperSessionTelemetryEvaluationInfo(
             ruleSetId: (dict["rule_set_id"] as? String) ?? "esper-l1-v1",
             trustNote: (dict["trust_note"] as? String)
-                ?? "Layer 1 physical telemetry evaluates single-shot Rear dual-camera epipolar planarity (0.2-3 m effective range) or Front unfiltered TrueDepth 3D geometry and outputs a signed 6x4 spatial tile map. PLANAR_CONSISTENT means no 3D depth step exceeded noise bounds (consistent with a flat surface, curved monitor ambiguity, or >4 m distant scene); it is physical scene context separate from Layer 0 hardware signing.",
+                ?? "Layer 1 physical telemetry evaluates single-shot Rear dual-camera epipolar planarity (0.2-3 m effective range) or Front unfiltered TrueDepth 3D geometry and outputs a signed 6x4 spatial tile map. PLANAR_CONSISTENT means no 3D depth step exceeded noise bounds (consistent with a flat surface, curved monitor ambiguity, or >4 m distant scene); it is physical scene context separate from Layer 2 hardware signing.",
             overallVerdict: (dict["overall_verdict"] as? String) ?? "INCONCLUSIVE",
             totalSegments: (dict["total_segments"] as? NSNumber)?.intValue ?? 0,
             verified3DSegments: (dict["verified_3d_segments"] as? NSNumber)?.intValue ?? 0,
@@ -141,6 +141,9 @@ public struct EsperVerificationSummary {
     public let primaryLabel: String
     public let isRedacted: Bool
     public let isTestRoot: Bool
+    public let tMinSourceLabel: String
+    public let tMinVerifiedOffline: Bool
+    public let tMaxSource: String?
 
     public let overallVerdict: String
     public let verdictCode: UInt8
@@ -158,6 +161,8 @@ public struct EsperVerificationSummary {
         let isTest = report.hardwareTrustRoot.contains("MOCK")
             || report.hardwareTrustRoot.contains("DEV")
             || report.hardwareTrustRoot.contains("SOFTWARE")
+            || report.hardwareTrustRoot.contains("UNTRUSTED")
+            || report.hardwareTrustRoot.contains("UNKNOWN")
         self.isTestRoot = isTest
         self.isRedacted = report.isVerifiedRedactedExact
 
@@ -166,6 +171,9 @@ public struct EsperVerificationSummary {
         var parsedRedactions: [EsperRedactedSegmentInfo] = []
         var parsedDuration: Double?
         var parsedSegCount: UInt64?
+        var parsedTMinSource = ""
+        var parsedVerifiedOffline = false
+        var parsedTMaxSource: String? = nil
 
         if let evalJson = report.telemetryEvalJson,
            let data = evalJson.data(using: .utf8),
@@ -208,6 +216,28 @@ public struct EsperVerificationSummary {
             }
             parsedDuration = root["duration_seconds"] as? Double
             parsedSegCount = (root["segment_count"] as? NSNumber)?.uint64Value
+            if let timeBounds = root["time_bounds"] as? [String: Any] {
+                parsedTMinSource = (timeBounds["t_min_source"] as? String) ?? ""
+                parsedVerifiedOffline = (timeBounds["verified_offline"] as? Bool) ?? false
+                if let maxSrc = timeBounds["t_max_source"] as? String, !maxSrc.isEmpty {
+                    parsedTMaxSource = maxSrc
+                }
+            }
+        }
+
+        self.tMaxSource = parsedTMaxSource
+
+        self.tMinVerifiedOffline = parsedVerifiedOffline
+        if parsedVerifiedOffline {
+            self.tMinSourceLabel = parsedTMinSource == "RFC3161_TSA"
+                ? "RFC 3161 Start"
+                : (parsedTMinSource.isEmpty ? "Verified Start" : parsedTMinSource)
+        } else if parsedTMinSource == "TEST_OFFLINE" {
+            self.tMinSourceLabel = "Anchor Clock (Test / Unverified)"
+        } else if !parsedTMinSource.isEmpty {
+            self.tMinSourceLabel = "Anchor Clock (\(parsedTMinSource), Unverified)"
+        } else {
+            self.tMinSourceLabel = "Anchor Clock (Unverified)"
         }
 
         let resolvedVerdict = report.overallVerdict.isEmpty
@@ -218,7 +248,7 @@ public struct EsperVerificationSummary {
         self.ruleSetId = report.ruleSetId.isEmpty ? (parsedSessionEval?.ruleSetId ?? "esper-l1-v1") : report.ruleSetId
         self.deviceModel = report.deviceModel.isEmpty ? "UnknownDevice" : report.deviceModel
         self.trustNote = parsedSessionEval?.trustNote
-            ?? "Layer 1 physical telemetry evaluates single-shot Rear dual-camera epipolar planarity (0.2-3 m effective range) or Front unfiltered TrueDepth 3D geometry and outputs a signed 6x4 spatial tile map. PLANAR_CONSISTENT means no 3D depth step exceeded noise bounds (consistent with a flat surface, curved monitor ambiguity, or >4 m distant scene); it is physical scene context separate from Layer 0 hardware signing."
+            ?? "Layer 1 physical telemetry evaluates single-shot Rear dual-camera epipolar planarity (0.2-3 m effective range) or Front unfiltered TrueDepth 3D geometry and outputs a signed 6x4 spatial tile map. PLANAR_CONSISTENT means no 3D depth step exceeded noise bounds (consistent with a flat surface, curved monitor ambiguity, or >4 m distant scene); it is physical scene context separate from Layer 2 hardware signing."
         self.sessionEvaluation = parsedSessionEval
         self.latestLeaf0 = report.latestLeaf0 ?? parsedSegments.last?.leaf0 ?? fallbackLeaf0
         self.segmentLeaf0s = parsedSegments
@@ -226,32 +256,40 @@ public struct EsperVerificationSummary {
         self.durationSeconds = parsedDuration
         self.segmentCount = parsedSegCount
 
+        let isIncomplete = report.isVerifiedIncomplete
         switch report.mediaClassification {
         case .authentic:
-            switch resolvedVerdict {
-            case "3D_VERIFIED":
-                self.sealState = .verified
-                self.primaryLabel = isRedacted
-                    ? "Verified Edited (3D Scene)"
-                    : "Verified 3D Scene"
-            case "TELEMETRY_ABSENT":
-                self.sealState = .verified
-                self.primaryLabel = isRedacted
-                    ? "Verified Edited (No L1 Telemetry)"
-                    : "Verified Capture (No L1 Telemetry)"
-            case "PLANAR_CONSISTENT":
-                let msg = isRedacted
-                    ? "Verified Edited (Planar / Distant)"
-                    : "Planar Surface / Distant Scene"
-                self.sealState = .caution(msg)
-                self.primaryLabel = msg
-            default:
-                let msg = isRedacted
-                    ? "Verified Edited (Inconclusive L1)"
-                    : "Inconclusive Physical Context"
-                self.sealState = .caution(msg)
-                self.primaryLabel = msg
+            let computedLabel: String
+            let baseCaution: Bool
+            if isIncomplete {
+                computedLabel = isRedacted
+                    ? "Verified Edited (Truncated)"
+                    : "Verified (Truncated Session)"
+                baseCaution = true
+            } else {
+                switch resolvedVerdict {
+                case "3D_VERIFIED":
+                    computedLabel = isRedacted ? "Verified Edited (3D Scene)" : "Verified 3D Scene"
+                    baseCaution = false
+                case "TELEMETRY_ABSENT":
+                    computedLabel = isRedacted
+                        ? "Verified Edited (No L1 Telemetry)"
+                        : "Verified Capture (No L1 Telemetry)"
+                    baseCaution = false
+                case "PLANAR_CONSISTENT":
+                    computedLabel = isRedacted
+                        ? "Verified Edited (Planar / Distant)"
+                        : "Planar Surface / Distant Scene"
+                    baseCaution = true
+                default:
+                    computedLabel = isRedacted
+                        ? "Verified Edited (Inconclusive L1)"
+                        : "Inconclusive Physical Context"
+                    baseCaution = true
+                }
             }
+            self.primaryLabel = computedLabel
+            self.sealState = (baseCaution || isTest) ? .caution(computedLabel) : .verified
         case .altered, .incompatible:
             self.sealState = .unverified
             self.primaryLabel = "No Esper proof / Altered"
@@ -286,16 +324,20 @@ public struct SealBadgeView: View {
                         .foregroundColor(.white)
                         .lineLimit(1)
 
-                    if summary.isRedacted && summary.sealState != .unverified {
+                    if summary.isRedacted && summary.isTestRoot && summary.sealState != .unverified {
+                        Text("Redacted • Dev / Unverified Key")
+                            .font(.caption2)
+                            .foregroundColor(.orange.opacity(0.95))
+                    } else if summary.isTestRoot && summary.sealState != .unverified {
+                        Text("Dev / Unverified Key • Tap for Layer 1/2 proof")
+                            .font(.caption2)
+                            .foregroundColor(.orange.opacity(0.95))
+                    } else if summary.isRedacted && summary.sealState != .unverified {
                         Text("Redacted • \(summary.ruleSetId)")
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.85))
-                    } else if summary.isTestRoot && summary.sealState != .unverified {
-                        Text("Dev / Test Key • Tap for Layer 0/1 proof")
-                            .font(.caption2)
-                            .foregroundColor(.orange.opacity(0.95))
                     } else {
-                        Text("Tap for Layer 0 / Layer 1 proof details")
+                        Text("Tap for Layer 1 / Layer 2 proof details")
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.75))
                     }
@@ -332,7 +374,7 @@ public struct SealBadgeView: View {
         case .verified:
             return .green
         case .caution:
-            return summary.overallVerdict == "PLANAR_CONSISTENT" ? .orange : .yellow
+            return (summary.overallVerdict == "PLANAR_CONSISTENT" || summary.isTestRoot) ? .orange : .yellow
         case .unverified:
             return .red
         }

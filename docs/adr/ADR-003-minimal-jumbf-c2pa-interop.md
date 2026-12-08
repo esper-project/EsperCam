@@ -1,9 +1,11 @@
 # ADR-003: Minimal JUMBF Implementation (`esper-jumbf`) with `c2pa-rs` Interop
 
-- **Status:** Accepted
+- **Status:** Accepted (Partial)
 - **Date:** 2026-11-05
-- **Squad:** CORE, MEDIA
 - **Applies to:** `crates/esper-jumbf`, `crates/esper-manifest`, `crates/esper-verify`
+
+> [!NOTE]
+> **Implementation Status:** `crates/esper-jumbf` is implemented and unit-tested for MP4 (`uuid`) and JPEG (`APP11`) JUMBF box packaging. Automated `c2pa-rs` interop tests, `cargo-fuzz` targets, and `.wav` chunk embedding are planned and not yet present in the repository.
 
 ---
 
@@ -55,11 +57,9 @@ Adopt **Option 3: Minimal Dedicated JUMBF Implementation (`esper-jumbf`) with `c
   - MP4 `uuid` box header wrapping (`0x75756964`).
 - **Security & Quality:**
   - `#![forbid(unsafe_code)]` enabled.
-  - Dedicated fuzzing targets under `fuzz/fuzz_targets/jumbf_reader.rs`.
-  - Comprehensive rejection of cyclic box references, out-of-bounds offsets, and invalid box lengths.
-- **Interop Validation:**
-  - In integration tests (`crates/esper-manifest/tests/c2pa_interop.rs`), media files carrying Esper JUMBF boxes are loaded into `c2pa-rs::Reader`.
-  - The test verifies that `c2pa-rs` recognizes valid JUMBF box structures, correctly skips non-colliding Esper boxes, and does not encounter parse-level panics or container corruption.
+  - Bounds-checked box lengths and nesting limits to reject cyclic box references, out-of-bounds offsets, and malformed sizes (unit-tested in `crates/esper-jumbf/src/tests.rs`; dedicated `cargo-fuzz` targets planned).
+- **Planned Interop Validation:**
+  - Future integration tests will load media files carrying Esper JUMBF boxes into `c2pa-rs::Reader` to verify C2PA structural coexistence without parse panics.
 
 ---
 
@@ -68,7 +68,7 @@ Adopt **Option 3: Minimal Dedicated JUMBF Implementation (`esper-jumbf`) with `c
 ### Positive
 - Small binary footprint ($<50\text{ KB}$ compiled size vs several megabytes for full C2PA).
 - Complete architectural freedom to evolve Esper's multi-layered attestation structures.
-- Verified structural coexistence with C2PA-enabled software and media workflows.
+- Designed for structural coexistence with C2PA-enabled software and media workflows (automated `c2pa-rs` interop tests planned).
 - Fully auditable and fuzzable parser.
 
 ### Negative & Mitigations

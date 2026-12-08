@@ -43,8 +43,9 @@ fn create_synthetic_fmp4(num_fragments: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
 
     for i in 0..num_fragments {
         let mut seg_bytes = Vec::new();
-        let moof_payload = format!("moof_fragment_content_{}", i);
-        let moof = make_box(b"moof", moof_payload.as_bytes());
+        let mfhd_payload = format!("mfhd_content_{}", i);
+        let mfhd = make_box(b"mfhd", mfhd_payload.as_bytes());
+        let moof = make_box(b"moof", &mfhd);
         seg_bytes.extend_from_slice(&moof);
 
         let mdat_payload = format!("mdat_video_samples_payload_{}", i);
@@ -172,6 +173,18 @@ fn test_uuid_append_replace_remove_roundtrip() {
     let removed = remove_esper_uuid(&replaced).expect("remove failed");
     // Verify restored file is bit-identical to original_copy!
     assert_eq!(removed, original_copy);
+
+    // Duplicate top-level Esper UUID boxes must fail closed everywhere
+    let mut dup_fmp4 = replaced.clone();
+    append_esper_uuid(&mut dup_fmp4, payload1);
+    assert!(extract_esper_uuid(&dup_fmp4).is_err());
+    assert!(find_esper_uuid_box(&dup_fmp4).is_err());
+    assert!(Fmp4Index::parse(&dup_fmp4).is_err());
+
+    // Duplicate top-level moov boxes must fail closed in Fmp4Index::parse
+    let mut dup_moov = original_copy;
+    dup_moov.extend_from_slice(&make_box(b"moov", b"extra_moov"));
+    assert!(Fmp4Index::parse(&dup_moov).is_err());
 }
 
 #[test]
@@ -416,4 +429,34 @@ fn test_extract_fragment_audio_units_rejects_duration_overflow() {
 
     let err = extract_fragment_audio_units(&init, &fragment).unwrap_err();
     assert_eq!(err, BmffError::IntegerOverflow);
+}
+
+#[test]
+fn test_parse_hierarchical_and_merge_reencoded_fail_closed_on_malformed() {
+    // 1. Corrupt child box inside moov container must fail closed in parse_hierarchical
+    let bad_moov = make_box(b"moov", &[0x00, 0x00, 0x00, 0x20, b't', b'r', b'a', b'k']);
+    assert!(parse_hierarchical(&bad_moov).is_err());
+
+    // 2. Truncated or moof/mdat-less re-encoded fragment must fail closed in merge_reencoded_video_preserve_audio
+    let init = [make_box(b"ftyp", b"isommp42"), make_box(b"moov", b"")].concat();
+    let (orig_fmp4, segs) = create_synthetic_fmp4(1);
+    let _ = orig_fmp4;
+    let orig_frag = &segs[0];
+
+    assert!(crate::merge_reencoded_video_preserve_audio(
+        &init,
+        orig_frag,
+        &[0x00, 0x00, 0x00, 0x10]
+    )
+    .is_err());
+    let no_mdat = make_box(b"moof", b"moof_only");
+    assert!(matches!(
+        crate::merge_reencoded_video_preserve_audio(&init, orig_frag, &no_mdat),
+        Err(BmffError::MalformedFragment(_))
+    ));
+    let no_moof = make_box(b"mdat", b"mdat_only");
+    assert!(matches!(
+        crate::merge_reencoded_video_preserve_audio(&init, orig_frag, &no_moof),
+        Err(BmffError::MalformedFragment(_))
+    ));
 }

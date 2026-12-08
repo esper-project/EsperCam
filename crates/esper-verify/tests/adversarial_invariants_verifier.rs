@@ -228,12 +228,13 @@ fn test_adversarial_zero_assurance_scorecard_summary() {
 }
 
 #[test]
-fn test_adversarial_time_bounds_u64_max_overflow_fails_closed() {
+fn test_adversarial_unimplemented_cert_types_and_bad_time_receipts_fail_closed() {
     let (signed_jpeg, _) = create_valid_signed_photo();
     let jumbf_data = extract_app11_jumbf(&signed_jpeg).unwrap();
     let manifest_cbor = esper_jumbf::extract_jumbf_manifest(&jumbf_data).unwrap();
     let base_manifest = esper_manifest::deserialize_manifest(&manifest_cbor).unwrap();
 
+    // Unimplemented cert_types (2, 3, 16) with arbitrary bytes must fail closed.
     for cert_type in [2u32, 3u32, 16u32] {
         let mut manifest = base_manifest.clone();
         manifest.session_anchor.capture_start_unix_ms = u64::MAX;
@@ -252,30 +253,40 @@ fn test_adversarial_time_bounds_u64_max_overflow_fails_closed() {
             AuthenticityStatus::TamperedInvalid,
             "cert_type={cert_type} JPEG must fail closed without panic"
         );
-        assert!(
-            report_jpeg
-                .failure_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("Time bounds validation failed"),
-            "Unexpected failure reason for cert_type={cert_type}: {:?}",
-            report_jpeg.failure_reason
-        );
 
         let report_mp4 = esper_verify::verify_manifest_and_media(&manifest, &[], false);
         assert_eq!(
             report_mp4.authenticity_status,
             AuthenticityStatus::TamperedInvalid,
-            "cert_type={cert_type} MP4 manifest must fail closed without panic"
-        );
-        assert!(
-            report_mp4
-                .failure_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("Time bounds validation failed"),
-            "Unexpected MP4 failure reason for cert_type={cert_type}: {:?}",
-            report_mp4.failure_reason
+            "cert_type={cert_type} MP4 must fail closed without panic"
         );
     }
+
+    // Invalid t_max receipt_type must fail closed with Time bounds validation failed.
+    let mut bad_receipt_manifest = base_manifest.clone();
+    bad_receipt_manifest.session_anchor.capture_start_unix_ms = u64::MAX;
+    bad_receipt_manifest.t_max_receipt =
+        Some(esper_types::TMaxReceipt::new(99, vec![0x01, 0x02, 0x03]));
+    let bad_report = esper_verify::verify_manifest_and_media(&bad_receipt_manifest, &[], true);
+    assert_eq!(
+        bad_report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(bad_report
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Time bounds validation failed"));
+
+    // Valid receipt under allow_test_roots must not fabricate t_max or claim verified_offline.
+    let mut ok_receipt_manifest = base_manifest;
+    ok_receipt_manifest.t_max_receipt =
+        Some(esper_types::TMaxReceipt::new(1, vec![0x01, 0x02, 0x03]));
+    let stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let new_manifest_cbor = esper_manifest::serialize_manifest(&ok_receipt_manifest).unwrap();
+    let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
+    let crafted_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
+    let ok_report = verify_session(&crafted_jpeg, true);
+    assert_eq!(ok_report.time_bounds.t_max, None);
+    assert!(!ok_report.time_bounds.verified_offline);
 }

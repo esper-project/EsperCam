@@ -27,20 +27,21 @@ fn challenge_empty_cert_bytes_never_accepted() {
 
     for profile in [PROFILE_STANDARD, PROFILE_ANONYMOUS] {
         for suite in [CRYPTO_SUITE_P256_SW_MLDSA, CRYPTO_SUITE_P256_SE_MLDSA] {
-            // Test 1: Empty slice with strict store
-            let res_strict = strict_store.validate_signer_cert(profile, suite, 1, &[], b"pubkey");
-            assert!(
-                matches!(res_strict, Err(AttestError::UntrustedRoot(_))),
-                "Strict store must reject empty cert bytes for profile {profile}, suite {suite}, got: {res_strict:?}"
-            );
+            for cert_type in [1u32, 2u32, 3u32, 16u32] {
+                let res_strict =
+                    strict_store.validate_signer_cert(profile, suite, cert_type, &[], b"pubkey");
+                assert!(
+                    matches!(res_strict, Err(AttestError::UntrustedRoot(_))),
+                    "Strict store must reject empty cert bytes for cert_type {cert_type}, profile {profile}, suite {suite}, got: {res_strict:?}"
+                );
 
-            // Test 2: Empty slice with dev store (allow_test_roots = true)
-            // Even in dev mode, empty certificate bytes MUST NOT be accepted as AppleSepAttested
-            let res_dev = dev_store.validate_signer_cert(profile, suite, 1, &[], b"pubkey");
-            assert!(
-                matches!(res_dev, Err(AttestError::UntrustedRoot(_))),
-                "Dev store must also reject empty cert bytes for profile {profile}, suite {suite}, got: {res_dev:?}"
-            );
+                let res_dev =
+                    dev_store.validate_signer_cert(profile, suite, cert_type, &[], b"pubkey");
+                assert!(
+                    matches!(res_dev, Err(AttestError::UntrustedRoot(_))),
+                    "Dev store must reject empty cert bytes for cert_type {cert_type}, profile {profile}, suite {suite}, got: {res_dev:?}"
+                );
+            }
         }
     }
 }
@@ -91,7 +92,6 @@ fn challenge_truncated_auth_data_cannot_bypass_validation() {
     let strict_store = TrustStore::new(false);
     let dev_store = TrustStore::new(true);
 
-    // Minimum required size for authData header is 37 bytes (32 rp_id_hash + 1 flags + 4 sign_count)
     let test_lengths = [0, 1, 10, 20, 32, 35, 36];
 
     for len in test_lengths {
@@ -126,7 +126,6 @@ fn challenge_dev_environment_aaguid_strict_rejection() {
 
     let dev_cbor = make_envelope_with_aaguid(AAGUID_APP_ATTEST_DEV);
 
-    // 1. In strict mode (allow_test_roots: false), dev AAGUID MUST be rejected
     let res_strict = strict_store.validate_signer_cert(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -139,7 +138,6 @@ fn challenge_dev_environment_aaguid_strict_rejection() {
         "Strict store must reject development AAGUID, got: {res_strict:?}"
     );
 
-    // 2. In dev mode (allow_test_roots: true), dev AAGUID is permitted as AppleSepAttested
     let res_dev = dev_store.validate_signer_cert(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -152,17 +150,16 @@ fn challenge_dev_environment_aaguid_strict_rejection() {
         "Dev store should permit dev AAGUID, got: {res_dev:?}"
     );
     let ver = res_dev.unwrap();
-    assert_eq!(ver.hardware_trust_root, HardwareTrustRoot::AppleSepAttested);
+    assert_eq!(ver.hardware_trust_root, HardwareTrustRoot::UnknownUntrusted);
 }
 
 #[test]
-fn challenge_prod_environment_aaguid_always_accepted() {
+fn challenge_prod_environment_aaguid_fails_closed_without_x509_verification() {
     let strict_store = TrustStore::new(false);
     let dev_store = TrustStore::new(true);
 
     let prod_cbor = make_envelope_with_aaguid(AAGUID_APP_ATTEST_PROD);
 
-    // 1. Strict mode must accept production AAGUID
     let res_strict = strict_store.validate_signer_cert(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -171,15 +168,10 @@ fn challenge_prod_environment_aaguid_always_accepted() {
         b"pubkey",
     );
     assert!(
-        res_strict.is_ok(),
-        "Strict store must accept prod AAGUID, got: {res_strict:?}"
-    );
-    assert_eq!(
-        res_strict.unwrap().hardware_trust_root,
-        HardwareTrustRoot::AppleSepAttested
+        matches!(res_strict, Err(AttestError::UntrustedRoot(ref msg)) if msg.contains("X.509")),
+        "Strict store must fail closed without X.509 chain verification, got: {res_strict:?}"
     );
 
-    // 2. Dev mode also accepts production AAGUID
     let res_dev = dev_store.validate_signer_cert(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -189,21 +181,21 @@ fn challenge_prod_environment_aaguid_always_accepted() {
     );
     assert!(
         res_dev.is_ok(),
-        "Dev store must accept prod AAGUID, got: {res_dev:?}"
+        "Dev store should return UnknownUntrusted when allow_test_roots is true, got: {res_dev:?}"
     );
     assert_eq!(
         res_dev.unwrap().hardware_trust_root,
-        HardwareTrustRoot::AppleSepAttested
+        HardwareTrustRoot::UnknownUntrusted
     );
 }
 
 #[test]
 fn challenge_envelope_truncation_fuzzing() {
     let strict_store = TrustStore::new(false);
+    let dev_store = TrustStore::new(true);
     let prod_cbor = make_envelope_with_aaguid(AAGUID_APP_ATTEST_PROD);
 
-    // Verify baseline passes
-    assert!(strict_store
+    assert!(dev_store
         .validate_signer_cert(
             PROFILE_STANDARD,
             CRYPTO_SUITE_P256_SW_MLDSA,
@@ -213,34 +205,65 @@ fn challenge_envelope_truncation_fuzzing() {
         )
         .is_ok());
 
-    // Truncate at every single byte index from 1 to len - 1
     for trunc_len in 1..prod_cbor.len() {
         let truncated = &prod_cbor[..trunc_len];
-        let res = strict_store.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            truncated,
-            b"pubkey",
-        );
-        assert!(
-            res.is_err(),
-            "Truncation at length {trunc_len}/{} must fail, but succeeded!",
-            prod_cbor.len()
-        );
+        for store in [&strict_store, &dev_store] {
+            let res = store.validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                1,
+                truncated,
+                b"pubkey",
+            );
+            assert!(
+                res.is_err(),
+                "Truncation at length {trunc_len}/{} must fail, but succeeded!",
+                prod_cbor.len()
+            );
+        }
     }
 }
 
 #[test]
-fn challenge_unknown_aaguid_behavior() {
+fn challenge_unknown_aaguid_and_unimplemented_cert_types_fail_closed() {
     let strict_store = TrustStore::new(false);
+    let dev_store = TrustStore::new(true);
+
     let unknown_cbor = make_envelope_with_aaguid([0xAAu8; 16]);
-    let res = strict_store.validate_signer_cert(
+    let res_strict = strict_store.validate_signer_cert(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
         1,
         &unknown_cbor,
         b"pubkey",
     );
-    println!("Result of unknown AAGUID: {:?}", res);
+    assert!(matches!(res_strict, Err(AttestError::UntrustedRoot(_))));
+
+    let res_dev = dev_store.validate_signer_cert(
+        PROFILE_STANDARD,
+        CRYPTO_SUITE_P256_SW_MLDSA,
+        1,
+        &unknown_cbor,
+        b"pubkey",
+    );
+    assert_eq!(
+        res_dev.unwrap().hardware_trust_root,
+        HardwareTrustRoot::UnknownUntrusted
+    );
+
+    for cert_type in [2u32, 3u32, 16u32] {
+        for store in [&strict_store, &dev_store] {
+            let res = store.validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                cert_type,
+                b"UNVERIFIED-BYTES",
+                b"pubkey",
+            );
+            assert!(
+                matches!(res, Err(AttestError::UntrustedRoot(_))),
+                "Unimplemented cert_type {cert_type} must fail closed, got: {res:?}"
+            );
+        }
+    }
 }

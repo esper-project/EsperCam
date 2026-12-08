@@ -1,4 +1,4 @@
-//! Redaction plan model, validation, and 8-pixel guard-band calculation (RED-01).
+//! Redaction plan model, validation, and 8-pixel guard-band calculation.
 
 use crate::error::RedactionError;
 use std::collections::BTreeSet;
@@ -187,7 +187,7 @@ pub fn compute_tile_insets(tile: TileId, all_redacted_tiles: &[TileId]) -> TileG
 }
 
 /// Auto-expands the set of redacted tiles when target bounding box falls within 8 pixels
-/// of an unredacted neighbor's boundary (RED-01; docs/format/cddl/esper-v1.cddl).
+/// of an unredacted neighbor's boundary (`docs/format/cddl/esper-v1.cddl`).
 pub fn expand_guard_band_tiles(
     tiles: &[TileId],
     width: u32,

@@ -26,7 +26,7 @@ fn test_jpeg_dct_extraction_and_wipe_invariance() {
     let wiped_digests = extract_tile_digests_from_jpeg(&wiped_jpeg)
         .expect("Failed to extract tile digests from wiped JPEG");
 
-    // 4. Verify JPG-03 Invariants:
+    // 4. Verify JPEG MCU wipe invariants:
     // a) The wiped tile (index 10) must change digest
     assert_ne!(
         orig_digests[(wiped_tile - 1) as usize],
