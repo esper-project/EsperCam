@@ -105,7 +105,8 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: advisories licenses bans sources
+          arguments: ""
+          command-arguments: advisories licenses bans sources
 
   ios-xcframework-swift:
     name: iOS XCFramework & Swift Tests

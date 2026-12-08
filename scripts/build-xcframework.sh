@@ -49,6 +49,7 @@ if [ ! -f "${HOST_DYLIB}" ]; then
 fi
 
 cargo run -p esper-ffi --bin uniffi-bindgen generate \
+    --no-format \
     --library "${HOST_DYLIB}" \
     --language swift \
     --out-dir "${GENERATED_DIR}"
