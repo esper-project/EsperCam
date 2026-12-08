@@ -83,15 +83,6 @@ public final class CaptureViewModel: ObservableObject {
     @Published public private(set) var isCapturingPhoto: Bool = false
 
     private static let developerModeDefaultsKey = "esperDeveloperModeEnabled"
-
-    /// Compile-time Debug flag. Debug device builds label unenrolled Secure Enclave keys with an
-    /// explicit `ESPER-MOCK-CERT:DEV-UNENROLLED:` certificate (`SOFTWARE_MOCK_ROOT`, rejected by
-    /// strict verifiers). Release builds never emit mock certificates from a hardware signer.
-    #if DEBUG
-    static let isDebugBuild = true
-    #else
-    static let isDebugBuild = false
-    #endif
     private var liveTelemetryTask: Task<Void, Never>?
     private var isEvaluatingLiveTelemetry: Bool = false
 
@@ -373,15 +364,13 @@ public final class CaptureViewModel: ObservableObject {
 
             #if DEBUG
             let isDev = true
+            let useTestSigner = true
             #else
             let isDev = isSimulator || allowDevTestRoots
+            let useTestSigner = isSimulator
             #endif
 
-            let signer = securityManager.createSigner(
-                testMode: isSimulator,
-                ephemeral: isAnonymousMode,
-                devMockCertificateWhenUnenrolled: Self.isDebugBuild
-            )
+            let signer = securityManager.createSigner(testMode: useTestSigner, ephemeral: isAnonymousMode)
             self.activeSigner = signer
 
             let tMin: TimeToken
@@ -591,15 +580,13 @@ public final class CaptureViewModel: ObservableObject {
 
             #if DEBUG
             let isDev = true
+            let useTestSigner = true
             #else
             let isDev = isSimulator || allowDevTestRoots
+            let useTestSigner = isSimulator
             #endif
 
-            let signer = securityManager.createSigner(
-                testMode: isSimulator,
-                ephemeral: isAnonymousMode,
-                devMockCertificateWhenUnenrolled: Self.isDebugBuild
-            )
+            let signer = securityManager.createSigner(testMode: useTestSigner, ephemeral: isAnonymousMode)
             defer {
                 if isAnonymousMode {
                     try? signer.destroy()
