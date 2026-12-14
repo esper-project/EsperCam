@@ -1,0 +1,4 @@
+// Default signing configuration (keeps personal Apple Team IDs out of Git).
+// Create a gitignored LocalSigning.xcconfig in this directory to persist your
+// Apple Development Team for local device builds without editing project.pbxproj.
+#include? "LocalSigning.xcconfig"

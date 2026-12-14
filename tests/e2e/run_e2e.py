@@ -788,7 +788,7 @@ class PublishHygieneTests(unittest.TestCase):
                     "EsperCore.xcframework/",
                 )
             )
-            or line.endswith((".pyc", ".xcuserstate"))
+            or line.endswith((".pyc", ".xcuserstate", "LocalSigning.xcconfig"))
             or line.startswith("tools/lab/sessions/")
         ]
         self.assertEqual(bad_tracked, [], f"Disallowed tracked files in git index: {bad_tracked}")
@@ -806,6 +806,7 @@ class PublishHygieneTests(unittest.TestCase):
         ign_dir = run_cmd(["git", "check-ignore", "-q", f"{xcframework_rel}/"])
         ign_child = run_cmd(["git", "check-ignore", "-q", f"{xcframework_rel}/Info.plist"])
         ign_sessions = run_cmd(["git", "check-ignore", "-q", "tools/lab/sessions/"])
+        ign_signing = run_cmd(["git", "check-ignore", "-q", "ios/EsperCam/Config/LocalSigning.xcconfig"])
         self.assertEqual(
             ign_dir.returncode,
             0,
@@ -821,6 +822,11 @@ class PublishHygieneTests(unittest.TestCase):
             0,
             "git check-ignore failed for tools/lab/sessions/ (not ignored in .gitignore)",
         )
+        self.assertEqual(
+            ign_signing.returncode,
+            0,
+            "git check-ignore failed for ios/EsperCam/Config/LocalSigning.xcconfig (not ignored in .gitignore)",
+        )
 
         gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         for required_pattern in (
@@ -831,6 +837,7 @@ class PublishHygieneTests(unittest.TestCase):
             ".swiftpm",
             "EsperCore.xcframework",
             "tools/lab/sessions/",
+            "LocalSigning.xcconfig",
         ):
             self.assertIn(
                 required_pattern,
@@ -896,6 +903,7 @@ class PublishHygieneTests(unittest.TestCase):
                     "EsperCore.xcframework" in path.parts
                     or "xcuserdata" in path.parts
                     or ".build" in path.parts
+                    or path.name == "LocalSigning.xcconfig"
                     or path.suffix in {".a", ".png", ".jpg", ".xcuserstate"}
                 ):
                     continue

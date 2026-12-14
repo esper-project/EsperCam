@@ -41,11 +41,14 @@ swift test --package-path ios/EsperKit
 ## 4. Run on a Physical iPhone
 
 1. For `EsperCam`, open `ios/Esper.xcworkspace` in Xcode. For `EsperLab` (calibration & raw sensor bundle capture), open `ios/EsperLab/EsperLab.xcodeproj`.
-2. Select the `EsperCam` (or `EsperLab`) target under **Signing & Capabilities**.
-3. Choose your own Apple Development Team and adjust `PRODUCT_BUNDLE_IDENTIFIER` if needed.
-4. Build and run on a physical iPhone (`iOS 17.0+`).
+2. To keep your Apple Development Team out of Git, create `ios/EsperCam/Config/LocalSigning.xcconfig` (gitignored and included automatically by `ios/EsperCam/Config/Signing.xcconfig`):
+   ```xcconfig
+   DEVELOPMENT_TEAM = <YOUR_TEAM_ID>
+   ```
+   Or select your team in Xcode under **Signing & Capabilities** without committing personal Team IDs to `project.pbxproj`. Adjust `PRODUCT_BUNDLE_IDENTIFIER` if needed.
+3. Build and run on a physical iPhone (`iOS 17.0+`).
 
-> **Note on Physical-Device App Attest Enrollment (`0.1.0`):** `EsperHardwareSigner.enrollWithAppAttest()` requires Apple's `App Attest` capability (a paid Apple Developer Program membership) and is not yet wired into the `EsperCam` app UI. On a physical iPhone without prior App Attest enrollment, `EsperCam` signs with Secure Enclave keys (`testMode: false`) and attaches an empty certificate envelope that `esper-verify` rejects fail-closed even in Debug builds. iOS Simulator builds use `testMode: true` (`SOFTWARE_MOCK_ROOT`) with `allowDevTestRoots = true` in Debug for local end-to-end testing.
+> **Note on Physical-Device App Attest Enrollment (`0.1.0`):** `EsperHardwareSigner.enrollWithAppAttest()` requires Apple's `App Attest` capability (a paid Apple Developer Program membership) and is not yet wired into the `EsperCam` app UI. `Debug` builds (physical device and iOS Simulator) use `testMode: true` (`SOFTWARE_MOCK_ROOT`) with `allowDevTestRoots = true` so you can test locally with a free Apple Personal Team. `Release` physical-device builds use `testMode: false` and attach an empty certificate envelope that `esper-verify` rejects fail-closed without prior App Attest enrollment.
 
 ### Runtime Post-Quantum Key Selection (`ADR-013`)
 

@@ -38,6 +38,7 @@
 		02000C /* SealBadgeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SealBadgeView.swift; sourceTree = "<group>"; };
 		02000D /* VerificationDetailsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerificationDetailsSheet.swift; sourceTree = "<group>"; };
 		02000E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		02000F /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -57,6 +58,7 @@
 			children = (
 				210002 /* Sources */,
 				210003 /* Resources */,
+				210005 /* Config */,
 				020004 /* EsperKit */,
 				210004 /* Products */,
 			);
@@ -95,6 +97,14 @@
 				020000 /* EsperCam.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		210005 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				02000F /* Signing.xcconfig */,
+			);
+			path = Config;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -186,12 +196,12 @@
 /* Begin XCBuildConfiguration section */
 		610001 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 02000F /* Signing.xcconfig */;
 			buildSettings = {
 				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 4W58NU579Y;
 				ENABLE_PREVIEWS = YES;
 				EXCLUDED_ARCHS = x86_64;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -209,12 +219,12 @@
 		};
 		610002 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 02000F /* Signing.xcconfig */;
 			buildSettings = {
 				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 4W58NU579Y;
 				ENABLE_PREVIEWS = YES;
 				EXCLUDED_ARCHS = x86_64;
 				GENERATE_INFOPLIST_FILE = NO;

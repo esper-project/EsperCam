@@ -24,3 +24,4 @@ tools/lab/sessions/
 *.xcresult
 .swiftpm/
 ios/EsperKit/Frameworks/EsperCore.xcframework/
+LocalSigning.xcconfig
