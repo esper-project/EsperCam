@@ -630,3 +630,109 @@ fn test_tampered_unredacted_audio_slice_fails_closed() {
         "Tampering an unredacted audio slice MUST fail closed with TAMPERED_INVALID"
     );
 }
+
+#[test]
+fn test_redacted_video_rejects_excessive_audio_duration_and_duplicate_audio_traf() {
+    use esper_bmff::{
+        parse_moof_children, rebuild_fragment_moof_mdat, replace_segment, MoofChild, TrafChild,
+        TrunSample,
+    };
+
+    let mp4 = build_signed_dual_track_mp4(1, 2);
+    // Legitimately redact slice 19 (final slice) on segment 2
+    let mut plan = RedactionPlan::new(2);
+    plan.audio_slice_actions = vec![AudioRedactionSlice {
+        slice_index: 19,
+        action: AudioSliceAction::Mute,
+    }];
+    let (redacted_mp4, _manifest) = apply_redaction(&mp4, &plan, None).unwrap();
+
+    let decoder = UniformDecoder {
+        luma_val: 32,
+        chroma_val: 32,
+    };
+    let ok_report = verify_session_with_decoder(&redacted_mp4, true, Some(&decoder));
+    assert_eq!(
+        ok_report.authenticity_status,
+        AuthenticityStatus::VerifiedRedactedExact
+    );
+
+    // 1. Append an extra 500ms audio sample inside slice 19 so total audio duration exceeds
+    // max(delta_time_ms=1000, 1000) + 100ms bound (blocks hidden forged speech in redacted slice 19).
+    let index = Fmp4Index::parse(&redacted_mp4).unwrap();
+    let frag2 = index.segment_bytes(&redacted_mp4, 1).unwrap();
+    let boxes = parse_sequential(frag2).unwrap();
+    let moof = boxes.iter().find(|b| b.fourcc() == FourCc::MOOF).unwrap();
+    let mdat = boxes.iter().find(|b| b.fourcc() == FourCc::MDAT).unwrap();
+    let mdat_start = mdat.header.offset + mdat.header.header_size;
+    let mut moof_children = parse_moof_children(moof, mdat_start, frag2).unwrap();
+
+    for mc in &mut moof_children {
+        if let MoofChild::Traf(t) = mc {
+            if t.tfhd().is_some_and(|h| h.track_id == 2) {
+                for tc in &mut t.children {
+                    if let TrafChild::Trun(trun) = tc {
+                        trun.samples.push(TrunSample {
+                            duration: Some(48_000), // +1000 ms on top of existing ~1000 ms
+                            size: Some(4),
+                            flags: None,
+                            cto: None,
+                            resolved_duration: 48_000,
+                            resolved_size: 4,
+                            orig_offset: 0,
+                            new_payload: vec![0x01, 0x18, 0x20, 0x07],
+                        });
+                        trun.sample_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    let inflated_frag = rebuild_fragment_moof_mdat(
+        &frag2[..moof.header.offset],
+        &[],
+        &[],
+        mdat.header.offset,
+        moof_children,
+        false,
+    );
+    let inflated_mp4 = replace_segment(&redacted_mp4, 1, &inflated_frag).unwrap();
+    let inflated_rep = verify_session_with_decoder(&inflated_mp4, true, Some(&decoder));
+    assert_eq!(
+        inflated_rep.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 2. Duplicate audio traf in fragment 2 must fail closed
+    let mut dup_children = parse_moof_children(moof, mdat_start, frag2).unwrap();
+    let extra_audio_traf = {
+        let orig_audio = dup_children
+            .iter()
+            .find_map(|c| match c {
+                MoofChild::Traf(t) if t.tfhd().is_some_and(|h| h.track_id == 2) => {
+                    let tfhd = t.tfhd().unwrap().clone();
+                    Some(MoofChild::Traf(esper_bmff::TrafParsed {
+                        children: vec![TrafChild::Tfhd(tfhd)],
+                    }))
+                }
+                _ => None,
+            })
+            .unwrap();
+        orig_audio
+    };
+    dup_children.push(extra_audio_traf);
+    let dup_frag = rebuild_fragment_moof_mdat(
+        &frag2[..moof.header.offset],
+        &[],
+        &[],
+        mdat.header.offset,
+        dup_children,
+        false,
+    );
+    let dup_mp4 = replace_segment(&redacted_mp4, 1, &dup_frag).unwrap();
+    let dup_rep = verify_session_with_decoder(&dup_mp4, true, Some(&decoder));
+    assert_eq!(
+        dup_rep.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+}

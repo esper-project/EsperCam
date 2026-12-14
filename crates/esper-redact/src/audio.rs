@@ -148,17 +148,14 @@ pub fn redact_aac_units(
     let mut out = Vec::with_capacity(units.len());
 
     for unit in units {
-        let raw_slice = unit.pts_ms / 50;
-        if raw_slice < 20 {
-            let slice_idx = raw_slice as u8;
-            if let Some(entry) = slices.iter().find(|s| s.slice_index == slice_idx) {
-                let replacement = match entry.action {
-                    AudioSliceAction::Mute => silence,
-                    AudioSliceAction::Beep => beep,
-                };
-                out.push(AacAccessUnit::new(unit.pts_ms, replacement.to_vec()));
-                continue;
-            }
+        let slice_idx = (unit.pts_ms / 50).min(19) as u8;
+        if let Some(entry) = slices.iter().find(|s| s.slice_index == slice_idx) {
+            let replacement = match entry.action {
+                AudioSliceAction::Mute => silence,
+                AudioSliceAction::Beep => beep,
+            };
+            out.push(AacAccessUnit::new(unit.pts_ms, replacement.to_vec()));
+            continue;
         }
         out.push(unit.clone());
     }
@@ -229,13 +226,34 @@ pub fn redact_fragment_audio_for_track(
     }
 
     let boxes = parse_sequential(fragment_bytes).map_err(RedactionError::Bmff)?;
-    let moof_idx = match boxes.iter().position(|b| b.fourcc() == FourCc::MOOF) {
-        Some(idx) => idx,
-        None => return Ok(fragment_bytes.to_vec()),
+    let mut moof_idx: Option<usize> = None;
+    let mut mdat_idx: Option<usize> = None;
+    for (idx, b) in boxes.iter().enumerate() {
+        if b.fourcc() == FourCc::MOOF {
+            if moof_idx.is_some() {
+                return Err(RedactionError::Bmff(
+                    esper_bmff::BmffError::MalformedFragment(
+                        "Multiple 'moof' boxes in fragment".into(),
+                    ),
+                ));
+            }
+            moof_idx = Some(idx);
+        } else if b.fourcc() == FourCc::MDAT {
+            if mdat_idx.is_some() {
+                return Err(RedactionError::Bmff(
+                    esper_bmff::BmffError::MalformedFragment(
+                        "Multiple 'mdat' boxes in fragment".into(),
+                    ),
+                ));
+            }
+            mdat_idx = Some(idx);
+        }
+    }
+    let Some(moof_idx) = moof_idx else {
+        return Ok(fragment_bytes.to_vec());
     };
-    let mdat_idx = match boxes.iter().position(|b| b.fourcc() == FourCc::MDAT) {
-        Some(idx) => idx,
-        None => return Ok(fragment_bytes.to_vec()),
+    let Some(mdat_idx) = mdat_idx else {
+        return Ok(fragment_bytes.to_vec());
     };
 
     let moof = &boxes[moof_idx];
@@ -248,6 +266,23 @@ pub fn redact_fragment_audio_for_track(
 
     let mut parsed_moof_children = parse_moof_children(moof, mdat_payload_start, fragment_bytes)
         .map_err(RedactionError::Bmff)?;
+
+    if let Some(tid) = audio_track_id {
+        let matching_count = parsed_moof_children
+            .iter()
+            .filter(|c| match c {
+                MoofChild::Traf(t) => t.tfhd().is_some_and(|h| h.track_id == tid),
+                _ => false,
+            })
+            .count();
+        if matching_count > 1 {
+            return Err(RedactionError::Bmff(
+                esper_bmff::BmffError::MalformedFragment(format!(
+                    "Duplicate audio 'traf' boxes for track_id {tid}"
+                )),
+            ));
+        }
+    }
 
     let audio_traf_idx = match find_audio_traf_index(&parsed_moof_children, audio_track_id) {
         Some(idx) => idx,
@@ -284,21 +319,16 @@ pub fn redact_fragment_audio_for_track(
                         )
                     })?;
 
-                    let raw_slice = pts_ms / 50;
-                    if raw_slice < 20 {
-                        let slice_idx = raw_slice as u8;
-                        if let Some(entry) =
-                            audio_slices.iter().find(|s| s.slice_index == slice_idx)
-                        {
-                            let replacement = match entry.action {
-                                AudioSliceAction::Mute => silence,
-                                AudioSliceAction::Beep => beep,
-                            };
-                            sample.new_payload = replacement.to_vec();
-                            sample.size = Some(replacement.len() as u32);
-                            trun_modified = true;
-                            any_modified = true;
-                        }
+                    let slice_idx = (pts_ms / 50).min(19) as u8;
+                    if let Some(entry) = audio_slices.iter().find(|s| s.slice_index == slice_idx) {
+                        let replacement = match entry.action {
+                            AudioSliceAction::Mute => silence,
+                            AudioSliceAction::Beep => beep,
+                        };
+                        sample.new_payload = replacement.to_vec();
+                        sample.size = Some(replacement.len() as u32);
+                        trun_modified = true;
+                        any_modified = true;
                     }
                 }
                 if trun_modified {

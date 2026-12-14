@@ -36,7 +36,7 @@ public struct CameraViewfinderView: View {
 
             // Live Camera Preview (or Simulator Viewfinder)
             Group {
-                if viewModel.isSimulator {
+                if viewModel.shouldUseSimulatorFeed {
                     SimulatorViewfinder(
                         isRecording: viewModel.captureState == .recording,
                         recordingSeconds: viewModel.recordingSeconds,

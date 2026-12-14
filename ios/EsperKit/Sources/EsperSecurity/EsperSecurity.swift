@@ -21,18 +21,35 @@ private enum AppAttestKeychainStore {
     private static let tsaTokenKey = "dsk_cached_tsa_token"
     private static let tsaTimestampKey = "dsk_cached_tsa_timestamp"
 
-    private static func saveData(_ data: Data, account: String) {
+    @discardableResult
+    private static func saveData(_ data: Data, account: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        let updateAttributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus != errSecItemNotFound {
+            fputs("[EsperSecurity] Keychain SecItemUpdate failed for '\(account)': \(updateStatus)\n", stderr)
+            return false
+        }
 
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(attributes as CFDictionary, nil)
+        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            fputs("[EsperSecurity] Keychain SecItemAdd failed for '\(account)': \(addStatus)\n", stderr)
+            return false
+        }
+        return true
     }
 
     private static func loadData(account: String) -> Data? {
@@ -230,27 +247,34 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
 
         let p256Compressed: Data
         #if !targetEnvironment(simulator) && !os(macOS)
-        if !testMode && SecureEnclave.isAvailable {
-            let loadedSeP256: SecureEnclave.P256.Signing.PrivateKey? = {
-                if !ephemeral, let saved = AppAttestKeychainStore.loadP256SeData(),
-                   let restored = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: saved) {
-                    return restored
-                }
-                if let created = try? SecureEnclave.P256.Signing.PrivateKey() {
-                    if !ephemeral {
-                        AppAttestKeychainStore.saveP256SeData(created.dataRepresentation)
+        if !testMode {
+            if SecureEnclave.isAvailable {
+                let loadedSeP256: SecureEnclave.P256.Signing.PrivateKey? = {
+                    if !ephemeral, let saved = AppAttestKeychainStore.loadP256SeData(),
+                       let restored = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: saved) {
+                        return restored
                     }
-                    return created
-                }
-                return nil
-            }()
+                    if let created = try? SecureEnclave.P256.Signing.PrivateKey() {
+                        if !ephemeral {
+                            AppAttestKeychainStore.saveP256SeData(created.dataRepresentation)
+                        }
+                        return created
+                    }
+                    return nil
+                }()
 
-            if let seKey = loadedSeP256 {
-                self.secureEnclaveKey = seKey
-                self.softwareKey = nil
-                p256Compressed = seKey.publicKey.compressedRepresentation
+                if let seKey = loadedSeP256 {
+                    self.secureEnclaveKey = seKey
+                    self.softwareKey = nil
+                    p256Compressed = seKey.publicKey.compressedRepresentation
+                } else {
+                    // Fail closed when Secure Enclave P-256 hardware key creation/restoration fails in non-test mode.
+                    self.secureEnclaveKey = nil
+                    self.softwareKey = nil
+                    p256Compressed = Data()
+                }
             } else {
-                // Fail closed when Secure Enclave P-256 hardware key creation/restoration fails in non-test mode.
+                // Fail closed on non-test physical iOS builds when Secure Enclave is unavailable.
                 self.secureEnclaveKey = nil
                 self.softwareKey = nil
                 p256Compressed = Data()
@@ -270,7 +294,7 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         var resolvedSuite: UInt16 = 0x0001
 
         #if !targetEnvironment(simulator) && !os(macOS)
-        if !testMode {
+        if !testMode && !p256Compressed.isEmpty {
             if #available(iOS 26.0, *) {
                 var configuredHardwareMldsa = false
                 if SecureEnclave.isAvailable && !p256Compressed.isEmpty {

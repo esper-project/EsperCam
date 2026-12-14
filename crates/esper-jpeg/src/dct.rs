@@ -1,7 +1,9 @@
 //! Quantized DCT coefficient block extraction in raster MCU order and 32-byte
 //! SHA-256 tile digests (D_k) per `docs/format/cddl/esper-v1.cddl`.
 
-use crate::marker::{parse_frame_header, JpegFrameHeader, MARKER_DHT, MARKER_DRI, MARKER_SOS};
+use crate::marker::{
+    parse_frame_header, JpegFrameHeader, MARKER_DHT, MARKER_DRI, MARKER_EOI, MARKER_SOS,
+};
 use crate::mcu::compute_disjoint_grid_mcus;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -199,7 +201,9 @@ impl<'a> BitReader<'a> {
 
             while b == 0xFF {
                 if self.byte_pos >= self.data.len() {
-                    break;
+                    return Err(DctError::CorruptBitstream {
+                        bit_offset: self.bit_pos,
+                    });
                 }
                 let next = self.data[self.byte_pos];
                 if next == 0x00 {
@@ -220,8 +224,10 @@ impl<'a> BitReader<'a> {
                     // Fill 0xFF byte: advance and keep checking
                     self.byte_pos += 1;
                 } else {
-                    // Another marker (e.g., EOI 0xD9) encountered inside scan
-                    break;
+                    // Unexpected marker (e.g., premature EOI 0xD9 or extra SOS) inside coded scan
+                    return Err(DctError::CorruptBitstream {
+                        bit_offset: self.bit_pos,
+                    });
                 }
             }
 
@@ -233,6 +239,28 @@ impl<'a> BitReader<'a> {
         self.bit_pos += 1;
         let bit = (self.current_byte >> self.bits_left) & 1;
         Ok(bit)
+    }
+
+    /// Verifies that Scan 1 ends directly at an `EOI` (`0xFF 0xD9`) marker with no extra scans or
+    /// marker segments before `EOI`, returning the byte offset immediately after `EOI` within `scan_data`.
+    pub fn finish_scan_and_expect_eoi(&mut self) -> Result<usize, DctError> {
+        self.bits_left = 0;
+        let mut pos = self.byte_pos;
+        if pos >= self.data.len() || self.data[pos] != 0xFF {
+            return Err(DctError::CorruptBitstream {
+                bit_offset: self.bit_pos,
+            });
+        }
+        while pos < self.data.len() && self.data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= self.data.len() || self.data[pos] != MARKER_EOI {
+            return Err(DctError::CorruptBitstream {
+                bit_offset: self.bit_pos,
+            });
+        }
+        self.byte_pos = pos + 1;
+        Ok(self.byte_pos)
     }
 
     pub fn read_bits(&mut self, n: u8) -> Result<u16, DctError> {
@@ -266,8 +294,11 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// Extract all quantized DCT coefficient blocks from baseline JPEG bytes.
-pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctError> {
+/// Extract all quantized DCT coefficient blocks from baseline JPEG bytes, enforcing strict
+/// single-scan sequential termination (`EOI` immediately after Scan 1) and returning `(image, eoi_end_offset)`.
+pub fn extract_dct_coefficients_with_eoi_offset(
+    jpeg_bytes: &[u8],
+) -> Result<(JpegDctImage, usize), DctError> {
     let header = parse_frame_header(jpeg_bytes)?;
     if header.is_progressive {
         return Err(DctError::UnsupportedProgressive);
@@ -277,7 +308,7 @@ pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctEr
     let segments = crate::marker::parse_marker_stream(jpeg_bytes)?;
     let mut huffman_tables = Vec::new();
     let mut sos_offset = None;
-    let mut sos_components = Vec::new();
+    let mut sos_components: Vec<(u8, u8, u8)> = Vec::new();
     let mut restart_interval: u16 = 0;
 
     for seg in &segments {
@@ -291,17 +322,28 @@ pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctEr
         } else if seg.marker == MARKER_SOS {
             sos_offset = Some(seg.offset + seg.length);
             let p = seg.payload;
-            if p.len() >= 1 {
-                let ns = p[0] as usize;
-                for i in 0..ns {
-                    if 1 + i * 2 + 1 < p.len() {
-                        let comp_id = p[1 + i * 2];
-                        let tables = p[1 + i * 2 + 1];
-                        let dc_table = tables >> 4;
-                        let ac_table = tables & 0x0F;
-                        sos_components.push((comp_id, dc_table, ac_table));
-                    }
+            if p.is_empty() {
+                return Err(DctError::CorruptBitstream { bit_offset: 0 });
+            }
+            let ns = p[0] as usize;
+            if p.len() != 1 + ns * 2 + 3 || ns != header.components.len() {
+                return Err(DctError::CorruptBitstream { bit_offset: 0 });
+            }
+            let ss = p[1 + ns * 2];
+            let se = p[1 + ns * 2 + 1];
+            let ah_al = p[1 + ns * 2 + 2];
+            if ss != 0 || se != 63 || ah_al != 0 {
+                return Err(DctError::CorruptBitstream { bit_offset: 0 });
+            }
+            for i in 0..ns {
+                let comp_id = p[1 + i * 2];
+                let tables = p[1 + i * 2 + 1];
+                let dc_table = tables >> 4;
+                let ac_table = tables & 0x0F;
+                if sos_components.iter().any(|(id, _, _)| *id == comp_id) {
+                    return Err(DctError::CorruptBitstream { bit_offset: 0 });
                 }
+                sos_components.push((comp_id, dc_table, ac_table));
             }
         }
     }
@@ -309,6 +351,13 @@ pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctEr
     let scan_start = sos_offset.ok_or(DctError::MissingSos)?;
     if huffman_tables.is_empty() {
         return Err(DctError::MissingDht);
+    }
+    if header
+        .components
+        .iter()
+        .any(|comp| !sos_components.iter().any(|(id, _, _)| *id == comp.id))
+    {
+        return Err(DctError::CorruptBitstream { bit_offset: 0 });
     }
 
     let scan_data = &jpeg_bytes[scan_start..];
@@ -368,23 +417,21 @@ pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctEr
             let blocks_count = (comp.h_samp * comp.v_samp) as usize;
             let mut blocks = Vec::with_capacity(blocks_count);
 
-            // Find matching DC and AC Huffman tables
+            // Find matching DC and AC Huffman tables (strictly present in SOS + DHT)
             let (_, dc_table_id, ac_table_id) = sos_components
                 .iter()
                 .find(|(id, _, _)| *id == comp.id)
                 .cloned()
-                .unwrap_or((comp.id, 0, 0));
+                .ok_or(DctError::CorruptBitstream { bit_offset: 0 })?;
 
             let dc_huff = huffman_tables
                 .iter()
                 .find(|t| t.class == 0 && t.dest_id == dc_table_id)
-                .or_else(|| huffman_tables.iter().find(|t| t.class == 0))
                 .ok_or(DctError::MissingDht)?;
 
             let ac_huff = huffman_tables
                 .iter()
                 .find(|t| t.class == 1 && t.dest_id == ac_table_id)
-                .or_else(|| huffman_tables.iter().find(|t| t.class == 1))
                 .ok_or(DctError::MissingDht)?;
 
             for _ in 0..blocks_count {
@@ -436,7 +483,13 @@ pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctEr
         });
     }
 
-    Ok(JpegDctImage { header, mcus })
+    let scan_rel_eoi_end = reader.finish_scan_and_expect_eoi()?;
+    Ok((JpegDctImage { header, mcus }, scan_start + scan_rel_eoi_end))
+}
+
+/// Extract all quantized DCT coefficient blocks from baseline JPEG bytes.
+pub fn extract_dct_coefficients(jpeg_bytes: &[u8]) -> Result<JpegDctImage, DctError> {
+    extract_dct_coefficients_with_eoi_offset(jpeg_bytes).map(|(img, _)| img)
 }
 
 /// Compute all 64 disjoint MCU tile digests D_k (32-byte SHA-256) per docs/format/cddl/esper-v1.cddl.
@@ -922,5 +975,37 @@ mod tests {
                 max_blocks: MAX_DCT_BLOCKS
             })
         ));
+    }
+
+    #[test]
+    fn test_reject_second_sos_scan_and_malformed_sos_before_eoi() {
+        let base = build_synthetic_baseline_jpeg(64, 64);
+        assert_eq!(base[base.len() - 2..], [0xFF, 0xD9]);
+
+        // 1. Inject a second SOS scan immediately before EOI
+        let mut multi_scan = base[..base.len() - 2].to_vec();
+        multi_scan.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+        ]);
+        assert!(matches!(
+            extract_dct_coefficients_with_eoi_offset(&multi_scan),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 2. Truncate SOS to 1 component while SOF0 declares 3 components
+        let mut bad_sos = base.clone();
+        let sos_pos = bad_sos
+            .windows(2)
+            .position(|w| w == [0xFF, MARKER_SOS])
+            .unwrap();
+        bad_sos[sos_pos + 4] = 1; // Ns = 1 != 3
+        assert!(matches!(
+            extract_dct_coefficients(&bad_sos),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 3. Valid synthetic JPEG returns exact eoi_end_offset == len
+        let (_img, eoi_end) = extract_dct_coefficients_with_eoi_offset(&base).unwrap();
+        assert_eq!(eoi_end, base.len());
     }
 }

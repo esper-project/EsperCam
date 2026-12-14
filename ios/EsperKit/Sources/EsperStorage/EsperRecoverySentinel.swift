@@ -82,6 +82,7 @@ public final class EsperRecoverySentinel {
                 defer {
                     try? FileManager.default.removeItem(at: rawCapture)
                     try? FileManager.default.removeItem(at: encCapture)
+                    try? FileManager.default.removeItem(at: journalFile)
                     EsperEphemeralKeyStore.destroyKey(sessionId: sessionId)
                 }
                 burnedKeys += 1
@@ -90,7 +91,13 @@ public final class EsperRecoverySentinel {
                    let key = EsperEphemeralKeyStore.loadKey(sessionId: sessionId),
                    FileManager.default.fileExists(atPath: journalFile.path) {
                     do {
-                        try EsperStorageManager.decryptStream(from: encCapture, key: key, to: rawCapture)
+                        try EsperStorageManager.decryptStream(
+                            from: encCapture,
+                            key: key,
+                            sessionId: sessionId,
+                            to: rawCapture,
+                            requireFinalSentinel: false
+                        )
                         let res = try storageManager.recoverSession(journalURL: journalFile, mediaURL: rawCapture)
                         guard res.recoveredSegments > 0 else {
                             throw NSError(domain: "EsperRecoverySentinel", code: 1, userInfo: [
@@ -101,6 +108,7 @@ public final class EsperRecoverySentinel {
                             try FileManager.default.removeItem(at: finalizedFile)
                         }
                         try FileManager.default.copyItem(at: rawCapture, to: finalizedFile)
+                        EsperStorageManager.applySensitiveStorageAttributes(to: finalizedFile)
                         recovered.append(sessionId)
                     } catch {
                         try? FileManager.default.removeItem(at: finalizedFile)
@@ -128,6 +136,8 @@ public final class EsperRecoverySentinel {
                             try FileManager.default.removeItem(at: finalizedFile)
                         }
                         try FileManager.default.copyItem(at: rawCapture, to: finalizedFile)
+                        EsperStorageManager.applySensitiveStorageAttributes(to: finalizedFile)
+                        try? FileManager.default.removeItem(at: journalFile)
                         recovered.append(sessionId)
                     } catch {
                         try? FileManager.default.removeItem(at: finalizedFile)

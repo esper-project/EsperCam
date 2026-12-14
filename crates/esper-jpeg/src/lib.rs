@@ -21,8 +21,8 @@ pub use app11::{
 };
 pub use dct::{
     build_synthetic_baseline_jpeg, compute_tile_digests, extract_dct_coefficients,
-    extract_tile_digests_from_jpeg, DctBlock, DctError, JpegDctImage, McuData, INVERSE_ZIGZAG,
-    ZIGZAG,
+    extract_dct_coefficients_with_eoi_offset, extract_tile_digests_from_jpeg, DctBlock, DctError,
+    JpegDctImage, McuData, INVERSE_ZIGZAG, ZIGZAG,
 };
 pub use marker::{
     parse_frame_header, parse_marker_stream, JpegComponent, JpegFrameHeader, JpegMarkerError,

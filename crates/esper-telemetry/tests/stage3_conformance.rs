@@ -484,3 +484,90 @@ fn test_front_ext_cbor_roundtrip_sanity() {
     let ev = evaluate_leaf0(&cbor).unwrap();
     assert_eq!(ev.verdict, Verdict::PlanarConsistent);
 }
+
+#[test]
+fn test_non_finite_distortion_center_and_ref_dims_fail_closed_calibration() {
+    let lut = [0.0f32, 0.01f32];
+    let front_nan = process_front_photo(&FrontPhotoInput {
+        capture_us: 100,
+        truedepth_available: true,
+        truedepth_supported_mode: true,
+        truedepth_dropped: false,
+        imu_hardware_available: true,
+        imu_samples_present: true,
+        td_is_filtered: false,
+        td_accuracy_abs: true,
+        td_quality_high: true,
+        depth_skew_us: 0,
+        imu_excess_skew_us: 0,
+        depth_f16: DepthMapF16View {
+            data: &[],
+            width: 0,
+            height: 0,
+            stride_elems: 0,
+        },
+        k_td: Intrinsics {
+            fx: 280.0,
+            fy: 280.0,
+            cx: 120.0,
+            cy: 90.0,
+        },
+        inverse_lut: &lut,
+        distortion_center: (f64::NAN, 90.0),
+    });
+    assert_eq!(
+        front_nan.decode_flags().unwrap().capture_status,
+        CaptureStatus::CalibrationViolation
+    );
+
+    let rear_neg_ref = process_rear_photo(&RearPhotoInput {
+        capture_us: 100,
+        lens_pair_id: LENS_PAIR_W_UW,
+        zoom_d10: 10,
+        hardware_multi_cam_available: true,
+        multi_cam_supported_mode: true,
+        shadow_sensor_dropped: false,
+        primary_gdc_enabled: true,
+        shadow_gdc_enabled: true,
+        imu_hardware_available: true,
+        imu_samples_present: true,
+        pair_skew_us: 0,
+        imu_excess_skew_us: 0,
+        primary_y: YPlaneView {
+            data: &[],
+            width: 0,
+            height: 0,
+            stride: 0,
+        },
+        shadow_y: YPlaneView {
+            data: &[],
+            width: 0,
+            height: 0,
+            stride: 0,
+        },
+        k_p: Intrinsics {
+            fx: 600.0,
+            fy: 600.0,
+            cx: 320.0,
+            cy: 240.0,
+        },
+        k_s: Intrinsics {
+            fx: 600.0,
+            fy: 600.0,
+            cx: 320.0,
+            cy: 240.0,
+        },
+        extrinsics: Extrinsics {
+            r_mat: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            t_meters: [0.02, 0.0, 0.0],
+        },
+        wide_inverse_lut: &lut,
+        wide_distortion_center: (f64::INFINITY, 1512.0),
+        wide_lut_ref_w: -1.0,
+        wide_lut_ref_h: 3024.0,
+    });
+    assert_eq!(
+        rear_neg_ref.decode_flags().unwrap().capture_status,
+        CaptureStatus::CalibrationViolation
+    );
+}

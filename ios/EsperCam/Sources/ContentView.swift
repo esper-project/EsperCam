@@ -96,7 +96,9 @@ public final class CaptureViewModel: ObservableObject {
     private var activeWriter: EsperFmp4SegmentWriter?
     private var currentPaths: SessionPaths?
     private var activeSigner: EsperHardwareSigner?
+    #if DEBUG
     private var useSimulatedFeedOverride: Bool = false
+    #endif
     private var recordingStartUptime: TimeInterval = 0
     private var hudTimer: Timer?
     private var isStartingRecording: Bool = false
@@ -112,10 +114,25 @@ public final class CaptureViewModel: ObservableObject {
         #if targetEnvironment(simulator)
         return true
         #else
-        if useSimulatedFeedOverride {
-            return true
-        }
-        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) == nil
+        return false
+        #endif
+    }
+
+    public var shouldUseSimulatorFeed: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #elseif DEBUG
+        return useSimulatedFeedOverride
+        #else
+        return false
+        #endif
+    }
+
+    public var hasRearCamera: Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
         #endif
     }
 
@@ -216,10 +233,12 @@ public final class CaptureViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.stopHealthWatchdog()
+                EsperAlbumService.cleanupTemporaryImports()
             }
         }
         #endif
 
+        EsperAlbumService.cleanupTemporaryImports()
         let sentinel = EsperRecoverySentinel(storageManager: storageManager)
         _ = sentinel.processInterruptedSessions()
     }
@@ -305,7 +324,9 @@ public final class CaptureViewModel: ObservableObject {
     }
 
     public func continueWithSimulatorMode() {
+        #if DEBUG
         self.useSimulatedFeedOverride = true
+        #endif
         self.permissionState = .granted
         startLiveTelemetryPollingIfNeeded()
     }
@@ -411,13 +432,14 @@ public final class CaptureViewModel: ObservableObject {
                     }
                 },
                 audioChannelCount: audioCfg.channels,
-                audioSampleRate: audioCfg.sampleRate
+                audioSampleRate: audioCfg.sampleRate,
+                sessionId: paths.sessionId
             )
             self.activeWriter = writer
             captureController.attachRecording(session: session, writer: writer)
 
             #if targetEnvironment(simulator) || os(macOS)
-            if isSimulator {
+            if shouldUseSimulatorFeed {
                 writer.startSyntheticFeed(width: 640, height: 360)
             }
             #endif
@@ -468,6 +490,10 @@ public final class CaptureViewModel: ObservableObject {
                     _ = try? session.stop()
                     self.activeSession = nil
                     if paths.isProfile2 {
+                        EsperEphemeralKeyStore.destroyKey(sessionId: paths.sessionId)
+                        try? FileManager.default.removeItem(at: paths.encryptedCaptureURL)
+                        try? FileManager.default.removeItem(at: paths.captureURL)
+                        try? FileManager.default.removeItem(at: paths.journalURL)
                         try? activeSigner?.destroy()
                     }
                     throw captureErr
@@ -531,6 +557,13 @@ public final class CaptureViewModel: ObservableObject {
             self.healthMonitor.setRecording(false)
             self.showViewer = true
         } catch {
+            if paths.isProfile2 {
+                EsperEphemeralKeyStore.destroyKey(sessionId: paths.sessionId)
+                try? FileManager.default.removeItem(at: paths.captureURL)
+                try? FileManager.default.removeItem(at: paths.encryptedCaptureURL)
+                try? FileManager.default.removeItem(at: paths.journalURL)
+                try? activeSigner?.destroy()
+            }
             self.errorMessage = "Recording finalization failed: \(error.localizedDescription)"
             self.captureState = .idle
             self.healthMonitor.setRecording(false)
@@ -574,7 +607,7 @@ public final class CaptureViewModel: ObservableObject {
         }
 
         do {
-            let paths = try storageManager.createSessionPaths()
+            let paths = try storageManager.createSessionPaths(isProfile2: isAnonymousMode)
             self.currentPaths = paths
             let photoURL = paths.sessionDirectory.appendingPathComponent("capture.jpg")
 
@@ -605,7 +638,7 @@ public final class CaptureViewModel: ObservableObject {
 
             let signedJpeg: Data
             #if !targetEnvironment(simulator) && os(iOS)
-            if !useSimulatedFeedOverride {
+            if !shouldUseSimulatorFeed {
                 let still = try await captureController.captureHardwareStillJpeg(
                     flashMode: captureController.flashMode
                 )
@@ -662,10 +695,16 @@ public final class CaptureViewModel: ObservableObject {
             let capturedStorageManager = self.storageManager
             let capturedSecurityManager = self.securityManager
             Task { @MainActor in
+                defer {
+                    try? FileManager.default.removeItem(at: paths.sessionDirectory)
+                }
                 var finalJpeg = signedJpeg
                 let masterURL: URL?
                 do {
                     masterURL = try capturedStorageManager.storePhotoMaster(data: signedJpeg, id: capturedSessionId)
+                    if let persistedMaster = masterURL, self.lastPhotoURL == photoURL {
+                        self.lastPhotoURL = persistedMaster
+                    }
                 } catch {
                     self.errorMessage = "Photo master preservation failed: \(error.localizedDescription)"
                     masterURL = nil
@@ -776,7 +815,7 @@ public final class CaptureViewModel: ObservableObject {
     // MARK: - Self-Healing Pipeline Recovery & Alert Escalation
 
     public func startHealthWatchdogIfNeeded() {
-        guard !isSimulator, permissionState == .granted, healthWatchdogTask == nil else { return }
+        guard !shouldUseSimulatorFeed, permissionState == .granted, healthWatchdogTask == nil else { return }
         healthWatchdogTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, self.permissionState == .granted else { break }
@@ -1157,7 +1196,10 @@ struct ContentView: View {
                     storageManager: viewModel.storageManager,
                     allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
                     isDeveloperMode: viewModel.isDeveloperMode,
-                    onDismiss: { viewModel.showViewer = false }
+                    onDismiss: {
+                        viewModel.showViewer = false
+                        EsperAlbumService.cleanupTemporaryImportIfOwned(url)
+                    }
                 )
             }
         }

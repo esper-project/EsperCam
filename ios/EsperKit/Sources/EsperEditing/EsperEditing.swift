@@ -330,7 +330,7 @@ private final class FragmentCollectorDelegate: NSObject, AVAssetWriterDelegate {
 #endif
 
 #if canImport(AVFoundation)
-private final class TileBlurScratch {
+final class TileBlurScratch {
     var buf: [UInt8] = []
     var tmp: [UInt8] = []
     var prefix: [Int] = []
@@ -504,14 +504,14 @@ public final class EsperVideoSegmentReencoder: SegmentReencoder {
                     Thread.sleep(forTimeInterval: 0.002)
                 }
 
-                let redactedBuffer = applyTileRedaction(
+                let redactedBuffer = try applyTileRedaction(
                     to: pixelBuffer,
                     tileMask: tileMask,
                     width: width,
                     height: height,
                     pixelBufferPool: adaptor.pixelBufferPool,
                     scratch: scratch
-                ) ?? pixelBuffer
+                )
 
                 if !adaptor.append(redactedBuffer, withPresentationTime: pts) {
                     let errMsg = writer.error?.localizedDescription
@@ -554,15 +554,26 @@ public final class EsperVideoSegmentReencoder: SegmentReencoder {
         return fragmentBytes
     }
 
-    private func applyTileRedaction(
+    func applyTileRedaction(
         to pixelBuffer: CVPixelBuffer,
         tileMask: [Bool],
         width: Int,
         height: Int,
         pixelBufferPool: CVPixelBufferPool?,
         scratch: TileBlurScratch
-    ) -> CVPixelBuffer? {
+    ) throws -> CVPixelBuffer {
         guard tileMask.contains(true) else { return pixelBuffer }
+
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 else {
+            throw EsperEditingError.exportFailed("Expected bi-planar pixel buffer for tile redaction")
+        }
+        let srcWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let srcHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        guard srcWidth == width, srcHeight == height else {
+            throw EsperEditingError.exportFailed(
+                "Variable-dimension video frame rejected during tile redaction (\(srcWidth)x\(srcHeight) vs expected \(width)x\(height))"
+            )
+        }
 
         var outBuffer: CVPixelBuffer?
         var status: CVReturn = kCVReturnError
@@ -579,7 +590,9 @@ public final class EsperVideoSegmentReencoder: SegmentReencoder {
                 &outBuffer
             )
         }
-        guard status == kCVReturnSuccess, let dst = outBuffer else { return nil }
+        guard status == kCVReturnSuccess, let dst = outBuffer else {
+            throw EsperEditingError.exportFailed("Failed to allocate destination CVPixelBuffer for tile redaction")
+        }
         CVBufferPropagateAttachments(pixelBuffer, dst)
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
@@ -593,24 +606,35 @@ public final class EsperVideoSegmentReencoder: SegmentReencoder {
               let srcUV = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1),
               let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
               let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1) else {
-            return nil
+            throw EsperEditingError.exportFailed("Failed to lock CVPixelBuffer planes for tile redaction")
         }
 
         let srcYStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
         let dstYStride = CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
         let srcUVStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
         let dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
+        let srcUvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let srcUvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
         let uvW = CVPixelBufferGetWidthOfPlane(dst, 1)
         let uvH = CVPixelBufferGetHeightOfPlane(dst, 1)
 
-        // Clone source Y and CbCr planes bit-exactly so unredacted tiles suffer zero color shift.
-        let yRowBytes = min(width, min(srcYStride, dstYStride))
-        for row in 0..<height {
-            memcpy(dstY.advanced(by: row * dstYStride), srcY.advanced(by: row * srcYStride), yRowBytes)
+        guard srcYStride >= width,
+              dstYStride >= width,
+              srcUvW == uvW,
+              srcUvH == uvH,
+              srcUVStride >= uvW * 2,
+              dstUVStride >= uvW * 2 else {
+            throw EsperEditingError.exportFailed(
+                "Mismatched CVPixelBuffer plane bounds/strides during tile redaction"
+            )
         }
-        let uvRowBytes = min(uvW * 2, min(srcUVStride, dstUVStride))
+
+        // Clone source Y and CbCr planes bit-exactly so unredacted tiles suffer zero color shift.
+        for row in 0..<height {
+            memcpy(dstY.advanced(by: row * dstYStride), srcY.advanced(by: row * srcYStride), width)
+        }
         for row in 0..<uvH {
-            memcpy(dstUV.advanced(by: row * dstUVStride), srcUV.advanced(by: row * srcUVStride), uvRowBytes)
+            memcpy(dstUV.advanced(by: row * dstUVStride), srcUV.advanced(by: row * srcUVStride), uvW * 2)
         }
 
         let srcYPtr = srcY.assumingMemoryBound(to: UInt8.self)

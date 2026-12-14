@@ -1247,6 +1247,13 @@ pub fn analyze_rear_stereo(input: &RearStereoInput<'_>) -> RearStereoResult {
         || !input.k_p.is_valid()
         || !input.k_s.is_valid()
         || !input.extrinsics.is_valid()
+        || !input.wide_distortion_center.0.is_finite()
+        || !input.wide_distortion_center.1.is_finite()
+        || !input.wide_lut_ref_w.is_finite()
+        || input.wide_lut_ref_w < 0.0
+        || !input.wide_lut_ref_h.is_finite()
+        || input.wide_lut_ref_h < 0.0
+        || !input.wide_inverse_lut.iter().all(|v| v.is_finite())
     {
         return empty_rear_result(
             CaptureStatus::CalibrationViolation,

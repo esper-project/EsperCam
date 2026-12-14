@@ -35,14 +35,23 @@ fn verify_p256(pubkey: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Cr
     let vk = P256VerifyingKey::from_sec1_bytes(pubkey)
         .map_err(|e| CryptoError::InvalidPublicKey(format!("P-256 SEC1 parse error: {e}")))?;
 
-    // Attempt parsing as raw 64-byte r || s first, then DER
-    let sig = if signature.len() == 64 {
-        P256Signature::from_slice(signature)
-            .map_err(|e| CryptoError::InvalidSignature(format!("P-256 raw signature error: {e}")))?
-    } else {
-        P256Signature::from_der(signature)
-            .map_err(|e| CryptoError::InvalidSignature(format!("P-256 DER signature error: {e}")))?
-    };
+    // Attempt parsing as raw 64-byte r || s first, falling back to DER (valid DER can be 64 bytes)
+    if signature.len() == 64 {
+        if let Ok(raw_sig) = P256Signature::from_slice(signature) {
+            if vk.verify(message, &raw_sig).is_ok() {
+                return Ok(());
+            }
+        }
+        let der_sig = P256Signature::from_der(signature).map_err(|e| {
+            CryptoError::InvalidSignature(format!("P-256 raw/DER signature error: {e}"))
+        })?;
+        return vk.verify(message, &der_sig).map_err(|e| {
+            CryptoError::VerificationFailed(format!("P-256 verification failed: {e}"))
+        });
+    }
+
+    let sig = P256Signature::from_der(signature)
+        .map_err(|e| CryptoError::InvalidSignature(format!("P-256 DER signature error: {e}")))?;
 
     vk.verify(message, &sig)
         .map_err(|e| CryptoError::VerificationFailed(format!("P-256 verification failed: {e}")))
@@ -151,6 +160,22 @@ mod tests {
             &raw_sig
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_verify_p256_64_byte_der_signature() {
+        let sk = P256SigningKey::from_slice(&[0x07u8; 32]).unwrap();
+        let vk = P256VerifyingKey::from(&sk);
+        let pubkey_sec1 = vk.to_sec1_bytes();
+
+        // A valid 64-byte ASN.1 DER envelope falls through to DER parsing when raw 64-byte parsing
+        // does not verify (verify_p256 returns DER-path error rather than rejecting DER outright).
+        let mut fake_der_64 = [0u8; 64];
+        fake_der_64[0] = 0x30;
+        fake_der_64[1] = 62;
+        let err =
+            verify_signature(SIG_FORMAT_ECDSA_P256, &pubkey_sec1, b"x", &fake_der_64).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSignature(_)));
     }
 
     #[test]

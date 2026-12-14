@@ -1,6 +1,7 @@
 import Foundation
 import Photos
 import UIKit
+import EsperStorage
 
 /// Errors thrown by `EsperAlbumService` during Photos library auto-save or raw export.
 public enum EsperAlbumError: Error, LocalizedError {
@@ -166,9 +167,7 @@ public final class EsperAlbumService: ObservableObject {
             throw EsperAlbumError.assetNotFound
         }
 
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("EsperImports", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let tempDir = try Self.prepareProtectedImportDirectory()
 
         let origExt = (resource.originalFilename as NSString).pathExtension.lowercased()
         let ext = origExt.isEmpty ? (asset.mediaType == .image ? "jpg" : "mp4") : origExt
@@ -187,12 +186,37 @@ public final class EsperAlbumService: ObservableObject {
                 if let error = error {
                     continuation.resume(throwing: EsperAlbumError.exportFailed(error.localizedDescription))
                 } else {
+                    EsperStorageManager.applySensitiveStorageAttributes(to: destination)
                     continuation.resume(returning: ())
                 }
             }
         }
 
         return destination
+    }
+
+    public static var temporaryImportsDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("EsperImports", isDirectory: true)
+    }
+
+    @discardableResult
+    public static func prepareProtectedImportDirectory() throws -> URL {
+        let dir = temporaryImportsDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        EsperStorageManager.applySensitiveStorageAttributes(to: dir)
+        return dir
+    }
+
+    public static func cleanupTemporaryImports() {
+        try? FileManager.default.removeItem(at: temporaryImportsDirectory)
+    }
+
+    public static func cleanupTemporaryImportIfOwned(_ url: URL) {
+        let dirPath = temporaryImportsDirectory.standardizedFileURL.path
+        let filePath = url.standardizedFileURL.path
+        if filePath.hasPrefix(dirPath + "/") {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// Loads a display thumbnail for gallery grid / viewfinder preview only (never used for verification or saving).

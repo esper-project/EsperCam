@@ -9,6 +9,9 @@ pub enum CborError {
     #[error("Non-canonical integer encoding at offset {offset}: info={info}, value={value}")]
     NonCanonicalInteger { offset: usize, info: u8, value: u64 },
 
+    #[error("Non-canonical float encoding at offset {offset}: info={info}")]
+    NonCanonicalFloat { offset: usize, info: u8 },
+
     #[error("Reserved additional information {info} at offset {offset}")]
     ReservedAdditionalInfo { offset: usize, info: u8 },
 

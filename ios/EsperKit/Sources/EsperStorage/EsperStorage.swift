@@ -81,12 +81,26 @@ public final class EsperStorageManager {
             self.baseURL = docDir.appendingPathComponent("Sessions", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: self.baseURL, withIntermediateDirectories: true)
+        Self.applySensitiveStorageAttributes(to: self.baseURL)
+    }
+
+    /// Excludes sensitive capture artifacts from iCloud/iTunes backups and applies iOS Data Protection.
+    public static func applySensitiveStorageAttributes(to url: URL, activeWrite: Bool = false) {
+        var mutableURL = url
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(resourceValues)
+        #if os(iOS)
+        let protection: FileProtectionType = activeWrite ? .completeUnlessOpen : .complete
+        try? FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
+        #endif
     }
 
     /// Creates a dedicated directory and returns canonical paths for a new recording session.
     public func createSessionPaths(sessionId: UUID = UUID(), isProfile2: Bool = false) throws -> SessionPaths {
         let dir = baseURL.appendingPathComponent(sessionId.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.applySensitiveStorageAttributes(to: dir)
         return SessionPaths(sessionDirectory: dir, sessionId: sessionId, isProfile2: isProfile2)
     }
 
@@ -97,52 +111,120 @@ public final class EsperStorageManager {
 
     // MARK: - Streaming Envelope Encryption (Profile 2)
 
-    /// Encrypts a media fragment with hardware-accelerated AES-256-GCM and appends it to an encrypted container file.
+    private static let encryptedStreamMagic = Data([0x45, 0x53, 0x50, 0x31]) // "ESP1"
+    private static let encryptedChunkAadPrefix = Data("ESPR-P2-CHUNK-V1".utf8)
+
+    private static func chunkAAD(sessionId: UUID, chunkIndex: UInt64, isFinal: Bool) -> Data {
+        var aad = Data(capacity: 16 + 16 + 8 + 1)
+        aad.append(encryptedChunkAadPrefix)
+        withUnsafeBytes(of: sessionId.uuid) { aad.append(contentsOf: $0) }
+        var idxBe = chunkIndex.bigEndian
+        aad.append(Data(bytes: &idxBe, count: MemoryLayout<UInt64>.size))
+        aad.append(isFinal ? 1 : 0)
+        return aad
+    }
+
+    /// Encrypts a media fragment with hardware-accelerated AES-256-GCM bound to AAD
+    /// (`"ESPR-P2-CHUNK-V1" || session_id || chunk_index_be64 || is_final_u8`) and appends it
+    /// to a stream container prefixed with the `"ESP1"` header.
     ///
-    /// Framing: `[4-byte big-endian length || combined SealedBox (12-byte nonce + ciphertext + 16-byte tag)]`
-    public static func encryptAndAppendChunk(data: Data, key: SymmetricKey, to fileURL: URL) throws {
-        let sealedBox = try AES.GCM.seal(data, using: key)
+    /// Chunk record framing: `[8-byte chunkIndex BE || 1-byte isFinal || 4-byte combinedLen BE || SealedBox.combined]`
+    public static func encryptAndAppendChunk(
+        data: Data,
+        key: SymmetricKey,
+        sessionId: UUID,
+        chunkIndex: UInt64,
+        isFinal: Bool = false,
+        to fileURL: URL
+    ) throws {
+        let aad = chunkAAD(sessionId: sessionId, chunkIndex: chunkIndex, isFinal: isFinal)
+        let sealedBox = try AES.GCM.seal(data, using: key, authenticating: aad)
         guard let combined = sealedBox.combined else {
             throw EphemeralKeyError.encryptionFailed("Unable to serialize AES.GCM.SealedBox")
         }
 
-        var framed = Data()
+        var record = Data(capacity: 13 + combined.count)
+        var idxBe = chunkIndex.bigEndian
+        record.append(Data(bytes: &idxBe, count: MemoryLayout<UInt64>.size))
+        record.append(isFinal ? 1 : 0)
         var lenBe = UInt32(combined.count).bigEndian
-        framed.append(Data(bytes: &lenBe, count: MemoryLayout<UInt32>.size))
-        framed.append(combined)
+        record.append(Data(bytes: &lenBe, count: MemoryLayout<UInt32>.size))
+        record.append(combined)
 
         if !FileManager.default.fileExists(atPath: fileURL.path) {
-            try framed.write(to: fileURL)
+            var initial = Data(capacity: encryptedStreamMagic.count + record.count)
+            initial.append(encryptedStreamMagic)
+            initial.append(record)
+            try initial.write(to: fileURL)
+            applySensitiveStorageAttributes(to: fileURL, activeWrite: true)
         } else {
             let handle = try FileHandle(forWritingTo: fileURL)
             defer { try? handle.close() }
             _ = try handle.seekToEnd()
-            try handle.write(contentsOf: framed)
+            try handle.write(contentsOf: record)
         }
     }
 
-    /// Decrypts a framed AES-256-GCM container file sequentially, writing the plaintext stream to `destinationURL`.
-    public static func decryptStream(from sourceURL: URL, key: SymmetricKey, to destinationURL: URL) throws {
+    /// Decrypts an authenticated `"ESP1"` AES-256-GCM container file sequentially, verifying strict
+    /// chunk ordering, session/chunk AAD binding, absence of stray trailing bytes, and (when required)
+    /// the explicit final-chunk sentinel.
+    public static func decryptStream(
+        from sourceURL: URL,
+        key: SymmetricKey,
+        sessionId: UUID,
+        to destinationURL: URL,
+        requireFinalSentinel: Bool = true
+    ) throws {
         guard let handle = try? FileHandle(forReadingFrom: sourceURL) else {
             throw EphemeralKeyError.decryptionFailed("Cannot open source file: \(sourceURL.path)")
         }
         defer { try? handle.close() }
 
+        let magic = handle.readData(ofLength: encryptedStreamMagic.count)
+        guard magic == encryptedStreamMagic else {
+            throw EphemeralKeyError.decryptionFailed("Missing or invalid encrypted stream header")
+        }
+
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             try? FileManager.default.removeItem(at: destinationURL)
         }
         FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
+        applySensitiveStorageAttributes(to: destinationURL, activeWrite: true)
         guard let destHandle = try? FileHandle(forWritingTo: destinationURL) else {
             throw EphemeralKeyError.decryptionFailed("Cannot open destination file: \(destinationURL.path)")
         }
         defer { try? destHandle.close() }
 
+        var expectedChunkIndex: UInt64 = 0
+        var sawFinalSentinel = false
+
         while true {
-            let lenData = handle.readData(ofLength: 4)
-            if lenData.count < 4 {
+            let headerData = handle.readData(ofLength: 13)
+            if headerData.isEmpty {
                 break
             }
-            let length = lenData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
+            guard headerData.count == 13 else {
+                throw EphemeralKeyError.decryptionFailed("Truncated encrypted chunk header")
+            }
+
+            let chunkIndex = headerData.subdata(in: 0..<8).withUnsafeBytes {
+                $0.loadUnaligned(as: UInt64.self).bigEndian
+            }
+            let finalByte = headerData[8]
+            guard finalByte == 0 || finalByte == 1 else {
+                throw EphemeralKeyError.decryptionFailed("Invalid chunk finality flag")
+            }
+            let isFinal = (finalByte == 1)
+
+            guard chunkIndex == expectedChunkIndex else {
+                throw EphemeralKeyError.decryptionFailed(
+                    "Out-of-order or duplicate chunk index \(chunkIndex) (expected \(expectedChunkIndex))"
+                )
+            }
+
+            let length = headerData.subdata(in: 9..<13).withUnsafeBytes {
+                $0.loadUnaligned(as: UInt32.self).bigEndian
+            }
             guard let chunkLen = Int(exactly: length) else {
                 throw EphemeralKeyError.decryptionFailed("Invalid ciphertext chunk length")
             }
@@ -151,16 +233,36 @@ public final class EsperStorageManager {
                 throw EphemeralKeyError.decryptionFailed("Unexpected EOF reading ciphertext chunk")
             }
 
+            let aad = chunkAAD(sessionId: sessionId, chunkIndex: chunkIndex, isFinal: isFinal)
             let sealedBox = try AES.GCM.SealedBox(combined: combined)
-            let plaintext = try AES.GCM.open(sealedBox, using: key)
-            try destHandle.write(contentsOf: plaintext)
+            let plaintext = try AES.GCM.open(sealedBox, using: key, authenticating: aad)
+            if !plaintext.isEmpty {
+                try destHandle.write(contentsOf: plaintext)
+            }
+
+            expectedChunkIndex += 1
+            if isFinal {
+                sawFinalSentinel = true
+                let trailing = handle.readData(ofLength: 1)
+                if !trailing.isEmpty {
+                    throw EphemeralKeyError.decryptionFailed("Unexpected trailing bytes after final chunk sentinel")
+                }
+                break
+            }
+        }
+
+        if requireFinalSentinel && !sawFinalSentinel {
+            throw EphemeralKeyError.decryptionFailed("Missing final chunk sentinel in encrypted stream")
+        }
+        if !requireFinalSentinel && expectedChunkIndex == 0 {
+            throw EphemeralKeyError.decryptionFailed("Encrypted stream contains zero chunks")
         }
     }
 
     // MARK: - Finalization & Crypto-Shredding
 
     /// Finalizes a cleanly stopped session: embeds manifest into media, copies to `finalizedURL`,
-    /// and destroys intermediate raw files and ephemeral keys.
+    /// and destroys intermediate raw files, journals, and ephemeral keys.
     @discardableResult
     public func finalizeSession(paths: SessionPaths) throws -> RecoveryResult {
         // Case 1: Profile 2 (Anonymous Whistleblower with encrypted capture.enc)
@@ -169,8 +271,18 @@ public final class EsperStorageManager {
                 throw EphemeralKeyError.keyNotFound
             }
 
-            // 1. Decrypt ciphertext into temporary local capture.mp4
-            try Self.decryptStream(from: paths.encryptedCaptureURL, key: key, to: paths.captureURL)
+            defer {
+                try? FileManager.default.removeItem(at: paths.captureURL)
+            }
+
+            // 1. Decrypt authenticated ciphertext stream into temporary local capture.mp4
+            try Self.decryptStream(
+                from: paths.encryptedCaptureURL,
+                key: key,
+                sessionId: paths.sessionId,
+                to: paths.captureURL,
+                requireFinalSentinel: true
+            )
 
             // 2. Recover manifest and embed into capture.mp4
             let res = try recoverSession(journalURL: paths.journalURL, mediaURL: paths.captureURL)
@@ -180,21 +292,23 @@ public final class EsperStorageManager {
                 try FileManager.default.removeItem(at: paths.finalizedURL)
             }
             try FileManager.default.copyItem(at: paths.captureURL, to: paths.finalizedURL)
+            Self.applySensitiveStorageAttributes(to: paths.finalizedURL)
 
-            // 4. Crypto-Shred: Delete ephemeral key from Keychain (Effaceable Storage) & purge ciphertext
+            // 4. Crypto-Shred: Delete ephemeral key from Keychain, purge ciphertext & plaintext journal
             EsperEphemeralKeyStore.destroyKey(sessionId: paths.sessionId)
             try? FileManager.default.removeItem(at: paths.encryptedCaptureURL)
-            try? FileManager.default.removeItem(at: paths.captureURL)
+            try? FileManager.default.removeItem(at: paths.journalURL)
 
             return res
         }
 
-        // Case 2: Profile 1 (Standard Capture)
+        // Case 2: Profile 1 (Standard Capture — keep journal.esper so re-finalization remains idempotent)
         let res = try recoverSession(journalURL: paths.journalURL, mediaURL: paths.captureURL)
         if FileManager.default.fileExists(atPath: paths.finalizedURL.path) {
             try FileManager.default.removeItem(at: paths.finalizedURL)
         }
         try FileManager.default.copyItem(at: paths.captureURL, to: paths.finalizedURL)
+        Self.applySensitiveStorageAttributes(to: paths.finalizedURL)
         return res
     }
 
@@ -383,8 +497,10 @@ public final class EsperStorageManager {
     public func storePhotoMaster(data: Data, id: UUID = UUID()) throws -> URL {
         let photosDir = baseURL.appendingPathComponent("Photos", isDirectory: true)
         try FileManager.default.createDirectory(at: photosDir, withIntermediateDirectories: true)
+        Self.applySensitiveStorageAttributes(to: photosDir)
         let url = photosDir.appendingPathComponent("\(id.uuidString).jpg")
         try data.write(to: url, options: .atomic)
+        Self.applySensitiveStorageAttributes(to: url)
         return url
     }
 

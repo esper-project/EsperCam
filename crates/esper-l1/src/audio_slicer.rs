@@ -28,7 +28,9 @@ impl AacAccessUnit {
 
 /// Slices AAC access units into 20 50ms slices.
 ///
-/// Each slice covers `[50*s .. 50*(s+1))` ms for `s in 0..20`.
+/// Each slice `s in 0..19` covers `[50*s .. 50*(s+1))` ms, and the final slice `19` covers
+/// `[950 .. infinity)` ms so slight encoder frame-boundary overshoots (e.g. ~1002 ms in
+/// 48 kHz `AVAssetWriter` segments) are bound into Leaf 85 instead of dropped unauthenticated.
 /// Access units falling into slice `s` are encoded as:
 /// `uint32_be(len) || access_unit_bytes`
 /// concatenated in the order provided.
@@ -39,14 +41,10 @@ where
     let mut slices: [Vec<u8>; NUM_AUDIO_SLICES] = Default::default();
 
     for unit in units {
-        if unit.pts_ms < NOMINAL_SEGMENT_DURATION_MS {
-            let slice_idx = (unit.pts_ms / SLICE_DURATION_MS) as usize;
-            if slice_idx < NUM_AUDIO_SLICES {
-                let len_be = (unit.data.len() as u32).to_be_bytes();
-                slices[slice_idx].extend_from_slice(&len_be);
-                slices[slice_idx].extend_from_slice(&unit.data);
-            }
-        }
+        let slice_idx = ((unit.pts_ms / SLICE_DURATION_MS) as usize).min(NUM_AUDIO_SLICES - 1);
+        let len_be = (unit.data.len() as u32).to_be_bytes();
+        slices[slice_idx].extend_from_slice(&len_be);
+        slices[slice_idx].extend_from_slice(&unit.data);
     }
 
     slices
@@ -147,9 +145,9 @@ mod tests {
         let u2 = AacAccessUnit::new(49, vec![4, 5]);
         let u3 = AacAccessUnit::new(50, vec![6]);
         let u4 = AacAccessUnit::new(950, vec![7, 8, 9, 10]);
-        let u_out = AacAccessUnit::new(1000, vec![99]); // outside segment
+        let u_overshoot = AacAccessUnit::new(1000, vec![99]); // slight GOP overshoot binds into final slice 19
 
-        let units = vec![u1, u2, u3, u4, u_out];
+        let units = vec![u1, u2, u3, u4, u_overshoot];
         let slices = slice_aac(&units);
 
         // Slice 0: [0..50) ms -> u1 and u2
@@ -171,10 +169,12 @@ mod tests {
             assert!(slice.is_empty(), "Slice {s} should be empty");
         }
 
-        // Slice 19: [950..1000) ms -> u4
+        // Slice 19: [950..inf) ms -> u4 followed by u_overshoot
         let mut expected_s19 = Vec::new();
         expected_s19.extend_from_slice(&(4u32).to_be_bytes());
         expected_s19.extend_from_slice(&[7, 8, 9, 10]);
+        expected_s19.extend_from_slice(&(1u32).to_be_bytes());
+        expected_s19.extend_from_slice(&[99]);
         assert_eq!(slices[19], expected_s19);
     }
 

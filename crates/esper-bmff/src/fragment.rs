@@ -38,6 +38,113 @@ pub struct FragmentAudioUnit {
     pub data: Vec<u8>,
 }
 
+/// Extracted audio access units and cumulative timeline metadata for a single fMP4 fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FragmentAudioReport {
+    pub units: Vec<FragmentAudioUnit>,
+    pub total_duration_ms: u64,
+    pub has_zero_byte_timed_sample: bool,
+}
+
+#[derive(Debug)]
+struct FragmentParseBudget {
+    total_zero_entry_samples: usize,
+    max_zero_entry_samples: usize,
+    total_referenced_bytes: usize,
+    max_referenced_bytes: usize,
+    min_sample_offset: usize,
+    max_sample_offset: usize,
+    sample_ranges: Vec<(usize, usize)>,
+}
+
+impl FragmentParseBudget {
+    fn new(fragment_len: usize, min_sample_offset: usize, max_sample_offset: usize) -> Self {
+        Self {
+            total_zero_entry_samples: 0,
+            max_zero_entry_samples: fragment_len.max(1024),
+            total_referenced_bytes: 0,
+            max_referenced_bytes: fragment_len,
+            min_sample_offset,
+            max_sample_offset: max_sample_offset.min(fragment_len),
+            sample_ranges: Vec::new(),
+        }
+    }
+
+    fn record_zero_entry_samples(&mut self, count: usize) -> bool {
+        match self.total_zero_entry_samples.checked_add(count) {
+            Some(next) if next <= self.max_zero_entry_samples => {
+                self.total_zero_entry_samples = next;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn record_sample(&mut self, offset: usize, size: usize) -> bool {
+        let Some(end) = offset.checked_add(size) else {
+            return false;
+        };
+        if end > isize::MAX as usize {
+            return false;
+        }
+        if size > 0 {
+            if offset < self.min_sample_offset || end > self.max_sample_offset {
+                return false;
+            }
+            match self.total_referenced_bytes.checked_add(size) {
+                Some(next) if next <= self.max_referenced_bytes => {
+                    self.total_referenced_bytes = next;
+                }
+                _ => return false,
+            }
+            self.sample_ranges.push((offset, end));
+        }
+        true
+    }
+
+    fn validate_non_overlapping(&mut self) -> Result<(), BmffError> {
+        if self.sample_ranges.len() <= 1 {
+            return Ok(());
+        }
+        self.sample_ranges.sort_unstable_by_key(|&(start, _)| start);
+        for w in self.sample_ranges.windows(2) {
+            if w[0].1 > w[1].0 {
+                return Err(BmffError::MalformedFragment(
+                    "Overlapping 'trun' sample byte ranges".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ParsedTrunHeader {
+    version: u8,
+    flags: u32,
+    sample_count: u32,
+    data_offset: Option<i32>,
+    first_sample_flags: Option<u32>,
+    orig_start_offset: usize,
+    has_duration: bool,
+    has_size: bool,
+    has_flags: bool,
+    has_cto: bool,
+    default_dur: u32,
+    default_size: u32,
+    cursor: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrunSampleMeta {
+    duration: Option<u32>,
+    size: Option<u32>,
+    flags: Option<u32>,
+    cto: Option<u32>,
+    resolved_duration: u32,
+    resolved_size: usize,
+    orig_offset: usize,
+}
+
 fn parse_esds_audio_specific_config(esds_data: &[u8]) -> Option<(u32, u16)> {
     // FullBox: 4 bytes version/flags, then ISO 14496-1 descriptors.
     if esds_data.len() < 8 {
@@ -376,13 +483,14 @@ pub struct TrunParsed {
 }
 
 impl TrunParsed {
-    pub fn parse(
+    fn parse_sample_metas(
         data: &[u8],
         tfhd: Option<&TfhdParsed>,
         moof_offset: usize,
         fallback_start_offset: usize,
-        fragment_bytes: &[u8],
-    ) -> Option<Self> {
+        fragment_len: usize,
+        budget: &mut FragmentParseBudget,
+    ) -> Option<(ParsedTrunHeader, Vec<TrunSampleMeta>, usize)> {
         if data.len() < 8 {
             return None;
         }
@@ -428,17 +536,12 @@ impl TrunParsed {
 
         let orig_start_offset: usize = if let Some(d_off) = data_offset {
             let combined = base_offset.checked_add(i128::from(d_off))?;
-            if combined < 0
-                || combined > isize::MAX as i128
-                || combined > fragment_bytes.len() as i128
-            {
+            if combined < 0 || combined > isize::MAX as i128 || combined > fragment_len as i128 {
                 return None;
             }
             usize::try_from(combined).ok()?
         } else {
-            if fallback_start_offset > isize::MAX as usize
-                || fallback_start_offset > fragment_bytes.len()
-            {
+            if fallback_start_offset > isize::MAX as usize || fallback_start_offset > fragment_len {
                 return None;
             }
             fallback_start_offset
@@ -455,71 +558,83 @@ impl TrunParsed {
             if !required.is_some_and(|req| req <= remaining as u64) {
                 return None;
             }
-        } else if sample_count as usize > fragment_bytes.len().max(1024) {
+        } else if !budget.record_zero_entry_samples(sample_count as usize) {
             return None;
         }
 
+        let header = ParsedTrunHeader {
+            version,
+            flags,
+            sample_count,
+            data_offset,
+            first_sample_flags,
+            orig_start_offset,
+            has_duration,
+            has_size,
+            has_flags,
+            has_cto,
+            default_dur,
+            default_size,
+            cursor,
+        };
+
         let mut samples = Vec::with_capacity((sample_count as usize).min(1024));
         let mut sample_offset = orig_start_offset;
+        let mut cur = header.cursor;
 
         for _ in 0..sample_count {
-            let duration = if has_duration {
-                if cursor + 4 > data.len() {
+            let duration = if header.has_duration {
+                if cur + 4 > data.len() {
                     return None;
                 }
-                let v = u32::from_be_bytes(data[cursor..cursor + 4].try_into().ok()?);
-                cursor += 4;
+                let v = u32::from_be_bytes(data[cur..cur + 4].try_into().ok()?);
+                cur += 4;
                 Some(v)
             } else {
                 None
             };
 
-            let size = if has_size {
-                if cursor + 4 > data.len() {
+            let size = if header.has_size {
+                if cur + 4 > data.len() {
                     return None;
                 }
-                let v = u32::from_be_bytes(data[cursor..cursor + 4].try_into().ok()?);
-                cursor += 4;
+                let v = u32::from_be_bytes(data[cur..cur + 4].try_into().ok()?);
+                cur += 4;
                 Some(v)
             } else {
                 None
             };
 
-            let s_flags = if has_flags {
-                if cursor + 4 > data.len() {
+            let s_flags = if header.has_flags {
+                if cur + 4 > data.len() {
                     return None;
                 }
-                let v = u32::from_be_bytes(data[cursor..cursor + 4].try_into().ok()?);
-                cursor += 4;
+                let v = u32::from_be_bytes(data[cur..cur + 4].try_into().ok()?);
+                cur += 4;
                 Some(v)
             } else {
                 None
             };
 
-            let cto = if has_cto {
-                if cursor + 4 > data.len() {
+            let cto = if header.has_cto {
+                if cur + 4 > data.len() {
                     return None;
                 }
-                let v = u32::from_be_bytes(data[cursor..cursor + 4].try_into().ok()?);
-                cursor += 4;
+                let v = u32::from_be_bytes(data[cur..cur + 4].try_into().ok()?);
+                cur += 4;
                 Some(v)
             } else {
                 None
             };
 
-            let resolved_dur = duration.unwrap_or(default_dur);
-            let resolved_sz = size.unwrap_or(default_size) as usize;
+            let resolved_dur = duration.unwrap_or(header.default_dur);
+            let resolved_sz = size.unwrap_or(header.default_size) as usize;
 
-            let new_payload = if sample_offset
-                .checked_add(resolved_sz)
-                .is_some_and(|end| end <= fragment_bytes.len())
-            {
-                fragment_bytes[sample_offset..sample_offset + resolved_sz].to_vec()
-            } else {
+            if !budget.record_sample(sample_offset, resolved_sz) {
                 return None;
-            };
+            }
 
-            samples.push(TrunSample {
+            samples.push(TrunSampleMeta {
                 duration,
                 size,
                 flags: s_flags,
@@ -527,20 +642,87 @@ impl TrunParsed {
                 resolved_duration: resolved_dur,
                 resolved_size: resolved_sz,
                 orig_offset: sample_offset,
-                new_payload,
             });
 
             sample_offset = sample_offset.saturating_add(resolved_sz);
         }
 
+        let end_offset = samples
+            .last()
+            .map(|s| s.orig_offset.saturating_add(s.resolved_size))
+            .unwrap_or(header.orig_start_offset);
+
+        Some((header, samples, end_offset))
+    }
+
+    pub fn parse(
+        data: &[u8],
+        tfhd: Option<&TfhdParsed>,
+        moof_offset: usize,
+        fallback_start_offset: usize,
+        fragment_bytes: &[u8],
+    ) -> Option<Self> {
+        let mut budget = FragmentParseBudget::new(fragment_bytes.len(), 0, fragment_bytes.len());
+        let parsed = Self::parse_with_budget(
+            data,
+            tfhd,
+            moof_offset,
+            fallback_start_offset,
+            fragment_bytes,
+            &mut budget,
+        )?;
+        budget.validate_non_overlapping().ok()?;
+        Some(parsed)
+    }
+
+    fn parse_with_budget(
+        data: &[u8],
+        tfhd: Option<&TfhdParsed>,
+        moof_offset: usize,
+        fallback_start_offset: usize,
+        fragment_bytes: &[u8],
+        budget: &mut FragmentParseBudget,
+    ) -> Option<Self> {
+        let (header, metas, _) = Self::parse_sample_metas(
+            data,
+            tfhd,
+            moof_offset,
+            fallback_start_offset,
+            fragment_bytes.len(),
+            budget,
+        )?;
+
+        let mut samples = Vec::with_capacity(metas.len());
+        for m in metas {
+            let new_payload = if m
+                .orig_offset
+                .checked_add(m.resolved_size)
+                .is_some_and(|end| end <= fragment_bytes.len())
+            {
+                fragment_bytes[m.orig_offset..m.orig_offset + m.resolved_size].to_vec()
+            } else {
+                return None;
+            };
+            samples.push(TrunSample {
+                duration: m.duration,
+                size: m.size,
+                flags: m.flags,
+                cto: m.cto,
+                resolved_duration: m.resolved_duration,
+                resolved_size: m.resolved_size,
+                orig_offset: m.orig_offset,
+                new_payload,
+            });
+        }
+
         Some(Self {
-            version,
-            flags,
-            sample_count,
-            data_offset,
-            first_sample_flags,
+            version: header.version,
+            flags: header.flags,
+            sample_count: header.sample_count,
+            data_offset: header.data_offset,
+            first_sample_flags: header.first_sample_flags,
             samples,
-            orig_start_offset,
+            orig_start_offset: header.orig_start_offset,
             new_mdat_rel_offset: 0,
         })
     }
@@ -691,6 +873,7 @@ pub fn parse_moof_children(
     let moof_children = parse_sequential(moof.data)?;
     let mut parsed_moof_children: Vec<MoofChild> = Vec::with_capacity(moof_children.len());
     let mut fallback_sample_offset = mdat_payload_start;
+    let mut budget = FragmentParseBudget::new(fragment_bytes.len(), 0, fragment_bytes.len());
 
     for child in &moof_children {
         if child.fourcc() == FourCc::TRAF {
@@ -698,8 +881,20 @@ pub fn parse_moof_children(
             let mut tfhd_opt: Option<TfhdParsed> = None;
             for tc in &traf_children {
                 if tc.fourcc() == FourCc::TFHD {
-                    tfhd_opt = TfhdParsed::parse(tc.data);
+                    if tfhd_opt.is_some() {
+                        return Err(BmffError::MalformedFragment(
+                            "Multiple 'tfhd' boxes inside single 'traf'".into(),
+                        ));
+                    }
+                    tfhd_opt = Some(TfhdParsed::parse(tc.data).ok_or_else(|| {
+                        BmffError::MalformedFragment("Malformed 'tfhd' box in 'traf'".into())
+                    })?);
                 }
+            }
+            if tfhd_opt.is_none() {
+                return Err(BmffError::MalformedFragment(
+                    "Missing 'tfhd' box in 'traf'".into(),
+                ));
             }
 
             let mut parsed_traf_children = Vec::with_capacity(traf_children.len());
@@ -710,12 +905,13 @@ pub fn parse_moof_children(
                     })?;
                     parsed_traf_children.push(TrafChild::Tfhd(tfhd));
                 } else if tc.fourcc() == FourCc::TRUN {
-                    let trun = TrunParsed::parse(
+                    let trun = TrunParsed::parse_with_budget(
                         tc.data,
                         tfhd_opt.as_ref(),
                         moof_offset,
                         fallback_sample_offset,
                         fragment_bytes,
+                        &mut budget,
                     )
                     .ok_or_else(|| {
                         BmffError::MalformedFragment("Malformed 'trun' box in 'traf'".into())
@@ -734,6 +930,7 @@ pub fn parse_moof_children(
         }
     }
 
+    budget.validate_non_overlapping()?;
     Ok(parsed_moof_children)
 }
 
@@ -936,16 +1133,14 @@ pub fn rebuild_fragment_moof_mdat(
 /// Extracts all AAC access units for the audio track identified in `init_bytes`
 /// from a single fMP4 fragment (`moof` + `mdat`), computing fragment-relative PTS in ms.
 ///
-/// Returns `Ok(Vec::new())` if `init_bytes` does not declare an audio track or `fragment_bytes`
-/// contains no matching audio `traf`. Returns `Err(BmffError)` on malformed BMFF or timestamp overflow.
-pub fn extract_fragment_audio_units(
+/// Uses a zero-copy validation pass over non-audio tracks and enforces strict container uniqueness
+/// (at most one `moof`/`mdat`, unique `tfhd` per `traf`, unique `track_id` across `traf`s,
+/// disjoint `mdat` sample extents, and no undeclared `track_id`s).
+pub fn extract_fragment_audio_units_with_report(
     init_bytes: &[u8],
     fragment_bytes: &[u8],
-) -> Result<Vec<FragmentAudioUnit>, BmffError> {
+) -> Result<FragmentAudioReport, BmffError> {
     let init_info = parse_init_tracks(init_bytes);
-    let Some(audio_tid) = init_info.audio_track_id else {
-        return Ok(Vec::new());
-    };
     let timescale = if init_info.audio_timescale > 0 {
         init_info.audio_timescale as u64
     } else {
@@ -953,48 +1148,168 @@ pub fn extract_fragment_audio_units(
     };
 
     let boxes = parse_sequential(fragment_bytes)?;
-    let Some(moof) = boxes.iter().find(|b| b.fourcc() == FourCc::MOOF) else {
-        return Ok(Vec::new());
+    let mut moof_opt: Option<&BmffBox<'_>> = None;
+    let mut mdat_opt: Option<&BmffBox<'_>> = None;
+    for b in &boxes {
+        if b.fourcc() == FourCc::MOOF {
+            if moof_opt.is_some() {
+                return Err(BmffError::MalformedFragment(
+                    "Multiple 'moof' boxes in single fragment".into(),
+                ));
+            }
+            moof_opt = Some(b);
+        } else if b.fourcc() == FourCc::MDAT {
+            if mdat_opt.is_some() {
+                return Err(BmffError::MalformedFragment(
+                    "Multiple 'mdat' boxes in single fragment".into(),
+                ));
+            }
+            mdat_opt = Some(b);
+        }
+    }
+
+    let (Some(moof), Some(mdat)) = (moof_opt, mdat_opt) else {
+        return Ok(FragmentAudioReport::default());
     };
-    let Some(mdat) = boxes.iter().find(|b| b.fourcc() == FourCc::MDAT) else {
-        return Ok(Vec::new());
-    };
+    if init_info.audio_track_id.is_none() && init_info.video_track_id.is_none() {
+        return Ok(FragmentAudioReport::default());
+    }
 
     let mdat_payload_start = mdat
         .header
         .offset
         .checked_add(mdat.header.header_size)
         .ok_or(BmffError::IntegerOverflow)?;
-    let moof_children = parse_moof_children(moof, mdat_payload_start, fragment_bytes)?;
+    let mdat_total =
+        usize::try_from(mdat.header.total_size).map_err(|_| BmffError::IntegerOverflow)?;
+    let mdat_end = mdat
+        .header
+        .offset
+        .checked_add(mdat_total)
+        .ok_or(BmffError::IntegerOverflow)?;
+    if mdat_end > fragment_bytes.len() || mdat_payload_start > mdat_end {
+        return Err(BmffError::MalformedFragment(
+            "Out-of-bounds 'mdat' box in fragment".into(),
+        ));
+    }
 
-    let Some(audio_traf_idx) = find_audio_traf_index(&moof_children, Some(audio_tid)) else {
-        return Ok(Vec::new());
-    };
+    let mut budget = FragmentParseBudget::new(fragment_bytes.len(), mdat_payload_start, mdat_end);
+    let mut seen_track_ids: Vec<u32> = Vec::new();
+    let mut fallback_sample_offset = mdat_payload_start;
+    let mut audio_sample_metas: Vec<TrunSampleMeta> = Vec::new();
 
-    let mut units = Vec::new();
-    if let MoofChild::Traf(audio_traf) = &moof_children[audio_traf_idx] {
-        let mut current_time_units = 0u64;
-        for tc in &audio_traf.children {
-            if let TrafChild::Trun(trun) = tc {
-                for sample in &trun.samples {
-                    let scaled_time = current_time_units
-                        .checked_mul(1000)
-                        .ok_or(BmffError::IntegerOverflow)?;
-                    let pts_ms = scaled_time / timescale;
-                    current_time_units = current_time_units
-                        .checked_add(sample.resolved_duration as u64)
-                        .ok_or(BmffError::IntegerOverflow)?;
-                    if !sample.new_payload.is_empty() {
-                        units.push(FragmentAudioUnit {
-                            pts_ms,
-                            data: sample.new_payload.clone(),
-                        });
-                    }
+    for child in parse_sequential(moof.data)? {
+        if child.fourcc() != FourCc::TRAF {
+            continue;
+        }
+        let traf_children = parse_sequential(child.data)?;
+        let mut tfhd_opt: Option<TfhdParsed> = None;
+        for tc in &traf_children {
+            if tc.fourcc() == FourCc::TFHD {
+                if tfhd_opt.is_some() {
+                    return Err(BmffError::MalformedFragment(
+                        "Multiple 'tfhd' boxes inside single 'traf'".into(),
+                    ));
+                }
+                tfhd_opt = Some(TfhdParsed::parse(tc.data).ok_or_else(|| {
+                    BmffError::MalformedFragment("Malformed 'tfhd' box in 'traf'".into())
+                })?);
+            }
+        }
+        let tfhd = tfhd_opt
+            .ok_or_else(|| BmffError::MalformedFragment("Missing 'tfhd' box in 'traf'".into()))?;
+
+        if seen_track_ids.contains(&tfhd.track_id) {
+            return Err(BmffError::MalformedFragment(format!(
+                "Duplicate 'traf' box for track_id {}",
+                tfhd.track_id
+            )));
+        }
+        if Some(tfhd.track_id) != init_info.audio_track_id
+            && Some(tfhd.track_id) != init_info.video_track_id
+        {
+            return Err(BmffError::MalformedFragment(format!(
+                "Undeclared 'traf' track_id {} in fragment",
+                tfhd.track_id
+            )));
+        }
+        seen_track_ids.push(tfhd.track_id);
+
+        let is_audio_traf = init_info.audio_track_id == Some(tfhd.track_id);
+        for tc in &traf_children {
+            if tc.fourcc() == FourCc::TRUN {
+                let (_, metas, next_off) = TrunParsed::parse_sample_metas(
+                    tc.data,
+                    Some(&tfhd),
+                    moof.header.offset,
+                    fallback_sample_offset,
+                    fragment_bytes.len(),
+                    &mut budget,
+                )
+                .ok_or_else(|| {
+                    BmffError::MalformedFragment("Malformed 'trun' box in 'traf'".into())
+                })?;
+                fallback_sample_offset = next_off;
+                if is_audio_traf {
+                    audio_sample_metas.extend(metas);
                 }
             }
         }
     }
-    Ok(units)
+
+    budget.validate_non_overlapping()?;
+
+    if init_info.audio_track_id.is_none() {
+        return Ok(FragmentAudioReport::default());
+    }
+
+    let mut units = Vec::new();
+    let mut current_time_units = 0u64;
+    let mut has_zero_byte_timed_sample = false;
+
+    for sample in audio_sample_metas {
+        let scaled_time = current_time_units
+            .checked_mul(1000)
+            .ok_or(BmffError::IntegerOverflow)?;
+        let pts_ms = scaled_time / timescale;
+        current_time_units = current_time_units
+            .checked_add(sample.resolved_duration as u64)
+            .ok_or(BmffError::IntegerOverflow)?;
+        if sample.resolved_size == 0 {
+            if sample.resolved_duration > 0 {
+                has_zero_byte_timed_sample = true;
+            }
+        } else {
+            let end = sample.orig_offset + sample.resolved_size;
+            units.push(FragmentAudioUnit {
+                pts_ms,
+                data: fragment_bytes[sample.orig_offset..end].to_vec(),
+            });
+        }
+    }
+
+    let total_scaled = current_time_units
+        .checked_mul(1000)
+        .ok_or(BmffError::IntegerOverflow)?;
+    let total_duration_ms = total_scaled / timescale;
+
+    Ok(FragmentAudioReport {
+        units,
+        total_duration_ms,
+        has_zero_byte_timed_sample,
+    })
+}
+
+/// Extracts all AAC access units for the audio track identified in `init_bytes`
+/// from a single fMP4 fragment (`moof` + `mdat`), computing fragment-relative PTS in ms.
+///
+/// Returns `Ok(Vec::new())` if `init_bytes` does not declare an audio track or `fragment_bytes`
+/// contains no matching audio `traf`. Returns `Err(BmffError)` on malformed BMFF or timestamp overflow.
+pub fn extract_fragment_audio_units(
+    init_bytes: &[u8],
+    fragment_bytes: &[u8],
+) -> Result<Vec<FragmentAudioUnit>, BmffError> {
+    extract_fragment_audio_units_with_report(init_bytes, fragment_bytes).map(|r| r.units)
 }
 
 /// Preserves the original audio `traf` and bit-exact AAC sample payloads from `orig_fragment`

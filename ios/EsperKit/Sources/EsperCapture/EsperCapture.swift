@@ -15,6 +15,7 @@ import AudioToolbox
 import Security
 #endif
 import EsperCore
+import EsperStorage
 
 /// Synthetic capture driver for iOS Simulator, unit testing, and deterministically reproducible attestation.
 public final class SyntheticCaptureDriver {
@@ -278,6 +279,8 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
     private var configuredAudioSampleRate: Double
     private weak var engine: EsperCaptureEngine?
     private var sourceClock: CMClock?
+    private let encryptedSessionId: UUID
+    private var encryptedChunkIndex: UInt64 = 0
 
     public init(
         captureURL: URL,
@@ -291,7 +294,8 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
         audioChannelCount: Int = 1,
         audioSampleRate: Double = 48000,
         engine: EsperCaptureEngine? = nil,
-        sourceClock: CMClock? = nil
+        sourceClock: CMClock? = nil,
+        sessionId: UUID? = nil
     ) {
         self.captureURL = captureURL
         self.session = session
@@ -305,6 +309,9 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
         self.configuredAudioSampleRate = audioSampleRate >= 8000 ? audioSampleRate : 48000
         self.engine = engine
         self.sourceClock = sourceClock
+        self.encryptedSessionId = sessionId
+            ?? encryptedCaptureURL.flatMap { UUID(uuidString: $0.deletingLastPathComponent().lastPathComponent) }
+            ?? UUID()
         super.init()
     }
 
@@ -329,26 +336,20 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
         stateLock.unlock()
     }
 
-    private func appendEncryptedChunk(_ data: Data) {
+    private func appendEncryptedChunk(_ data: Data, isFinal: Bool = false) {
         guard let encURL = encryptedCaptureURL, let key = sessionKey else { return }
         do {
-            let sealed = try AES.GCM.seal(data, using: key)
-            guard let combined = sealed.combined else { return }
-            var framed = Data()
-            var lenBe = UInt32(combined.count).bigEndian
-            framed.append(Data(bytes: &lenBe, count: MemoryLayout<UInt32>.size))
-            framed.append(combined)
-
-            if !FileManager.default.fileExists(atPath: encURL.path) {
-                try framed.write(to: encURL)
-            } else {
-                let handle = try FileHandle(forWritingTo: encURL)
-                defer { try? handle.close() }
-                _ = try handle.seekToEnd()
-                try handle.write(contentsOf: framed)
-            }
+            try EsperStorageManager.encryptAndAppendChunk(
+                data: data,
+                key: key,
+                sessionId: encryptedSessionId,
+                chunkIndex: encryptedChunkIndex,
+                isFinal: isFinal,
+                to: encURL
+            )
+            encryptedChunkIndex += 1
         } catch {
-            // Caller holds stateLock inside assetWriter(_:didOutputSegmentData:)
+            // Caller holds stateLock inside assetWriter(_:didOutputSegmentData:) or closeAndCountSegments()
             if _captureError == nil {
                 _captureError = error
             }
@@ -728,6 +729,9 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
     private func closeAndCountSegments() -> Int {
         stateLock.lock()
         defer { stateLock.unlock() }
+        if encryptedCaptureURL != nil && sessionKey != nil && initSegmentWritten && _captureError == nil {
+            appendEncryptedChunk(Data(), isFinal: true)
+        }
         try? fileHandle?.synchronize()
         try? fileHandle?.close()
         fileHandle = nil

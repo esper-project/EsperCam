@@ -9,6 +9,7 @@ import simd
 @testable import EsperSensors
 @testable import EsperSecurity
 @testable import EsperStorage
+import CoreVideo
 @testable import EsperEditing
 
 final class EsperKitTests: XCTestCase {
@@ -469,19 +470,82 @@ final class EsperKitTests: XCTestCase {
         let chunk3 = Data("FRAGMENT_003_FINAL_TRAILING_GOP_PAYLOAD".utf8)
         let expectedStream = chunk1 + chunk2 + chunk3
 
-        // Encrypt and append chunks sequentially
-        try EsperStorageManager.encryptAndAppendChunk(data: chunk1, key: key, to: paths.encryptedCaptureURL)
-        try EsperStorageManager.encryptAndAppendChunk(data: chunk2, key: key, to: paths.encryptedCaptureURL)
-        try EsperStorageManager.encryptAndAppendChunk(data: chunk3, key: key, to: paths.encryptedCaptureURL)
+        // Encrypt and append chunks sequentially with authenticated ESP1 framing
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: chunk1, key: key, sessionId: sessionId, chunkIndex: 0, isFinal: false, to: paths.encryptedCaptureURL
+        )
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: chunk2, key: key, sessionId: sessionId, chunkIndex: 1, isFinal: false, to: paths.encryptedCaptureURL
+        )
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: chunk3, key: key, sessionId: sessionId, chunkIndex: 2, isFinal: true, to: paths.encryptedCaptureURL
+        )
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.encryptedCaptureURL.path))
 
         // Decrypt stream back to captureURL
         let decryptedURL = paths.sessionDirectory.appendingPathComponent("decrypted_test.mp4")
-        try EsperStorageManager.decryptStream(from: paths.encryptedCaptureURL, key: key, to: decryptedURL)
+        try EsperStorageManager.decryptStream(
+            from: paths.encryptedCaptureURL,
+            key: key,
+            sessionId: sessionId,
+            to: decryptedURL,
+            requireFinalSentinel: true
+        )
 
         let decryptedData = try Data(contentsOf: decryptedURL)
         XCTAssertEqual(decryptedData, expectedStream, "Decrypted stream must match original plaintext chunks bit-for-bit")
+
+        // Wrong sessionId AAD must fail closed
+        let wrongSessionURL = paths.sessionDirectory.appendingPathComponent("wrong_session.mp4")
+        XCTAssertThrowsError(
+            try EsperStorageManager.decryptStream(
+                from: paths.encryptedCaptureURL,
+                key: key,
+                sessionId: UUID(),
+                to: wrongSessionURL,
+                requireFinalSentinel: true
+            )
+        )
+
+        // Swapped chunk order must fail closed (both sequence check & AAD check)
+        let swappedURL = paths.sessionDirectory.appendingPathComponent("swapped.enc")
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: chunk2, key: key, sessionId: sessionId, chunkIndex: 1, isFinal: false, to: swappedURL
+        )
+        XCTAssertThrowsError(
+            try EsperStorageManager.decryptStream(
+                from: swappedURL,
+                key: key,
+                sessionId: sessionId,
+                to: wrongSessionURL,
+                requireFinalSentinel: false
+            )
+        )
+
+        // Missing final sentinel fails when requireFinalSentinel == true, succeeds as crash prefix when false
+        let partialURL = paths.sessionDirectory.appendingPathComponent("partial.enc")
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: chunk1, key: key, sessionId: sessionId, chunkIndex: 0, isFinal: false, to: partialURL
+        )
+        XCTAssertThrowsError(
+            try EsperStorageManager.decryptStream(
+                from: partialURL,
+                key: key,
+                sessionId: sessionId,
+                to: wrongSessionURL,
+                requireFinalSentinel: true
+            )
+        )
+        let prefixOutURL = paths.sessionDirectory.appendingPathComponent("prefix.mp4")
+        try EsperStorageManager.decryptStream(
+            from: partialURL,
+            key: key,
+            sessionId: sessionId,
+            to: prefixOutURL,
+            requireFinalSentinel: false
+        )
+        XCTAssertEqual(try Data(contentsOf: prefixOutURL), chunk1)
 
         // Clean up
         EsperEphemeralKeyStore.destroyKey(sessionId: sessionId)
@@ -496,7 +560,9 @@ final class EsperKitTests: XCTestCase {
 
         // Simulate an interrupted session by writing encrypted capture and mock journal
         let chunk = Data("SIMULATED_INTERRUPTED_CRASH_SEGMENT_001".utf8)
-        try EsperStorageManager.encryptAndAppendChunk(data: chunk, key: key, to: paths.encryptedCaptureURL)
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: chunk, key: key, sessionId: sessionId, chunkIndex: 0, isFinal: false, to: paths.encryptedCaptureURL
+        )
 
         // Create a mock signer representing the single-use Secure Enclave key
         let mockSigner = EsperHardwareSigner(testMode: true)
@@ -846,5 +912,62 @@ final class EsperKitTests: XCTestCase {
         )
         XCTAssertEqual(testToken.tokenType, 0x00)
         XCTAssertEqual(testToken.bytes, Data("ESPER-TEST-TSA-TOKEN".utf8))
+    }
+
+    func testProfile2FinalizeCleanupOnErrorAndSuccess() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EsperP2CleanupTests-\(UUID().uuidString)", isDirectory: true)
+        let storage = EsperStorageManager(baseURL: tmpRoot)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let sessionId = UUID()
+        let paths = try storage.createSessionPaths(sessionId: sessionId, isProfile2: true)
+        let key = try EsperEphemeralKeyStore.generateAndSaveKey(sessionId: sessionId)
+        defer { EsperEphemeralKeyStore.destroyKey(sessionId: sessionId) }
+
+        // Write valid encrypted stream (without a matching journal.esper so recoverSession throws)
+        try EsperStorageManager.encryptAndAppendChunk(
+            data: Data("FAKE_MP4".utf8),
+            key: key,
+            sessionId: sessionId,
+            chunkIndex: 0,
+            isFinal: true,
+            to: paths.encryptedCaptureURL
+        )
+
+        XCTAssertThrowsError(try storage.finalizeSession(paths: paths))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: paths.captureURL.path),
+            "Temporary decrypted capture.mp4 MUST be cleaned up on Profile 2 finalization error"
+        )
+    }
+
+    func testVideoReencoderRejectsMismatchedPixelBufferDimensions() throws {
+        var smallPB: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            64,
+            64,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nil,
+            &smallPB
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pb = try XCTUnwrap(smallPB)
+
+        let reencoder = EsperVideoSegmentReencoder()
+        var mask = [Bool](repeating: false, count: 64)
+        mask[0] = true
+
+        XCTAssertThrowsError(
+            try reencoder.applyTileRedaction(
+                to: pb,
+                tileMask: mask,
+                width: 128,
+                height: 128,
+                pixelBufferPool: nil,
+                scratch: TileBlurScratch()
+            )
+        )
     }
 }

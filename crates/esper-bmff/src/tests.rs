@@ -517,3 +517,111 @@ fn test_malformed_tfhd_and_out_of_bounds_trun_fail_closed() {
         Err(BmffError::MalformedFragment(_))
     ));
 }
+
+#[test]
+fn test_bmff_rejects_aliasing_oom_duplicate_traf_tfhd_moof_mdat_and_zero_byte_audio() {
+    use crate::fragment::{
+        extract_fragment_audio_units, extract_fragment_audio_units_with_report, parse_moof_children,
+    };
+
+    let tkhd = make_fullbox(b"tkhd", 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let hdlr = make_fullbox(b"hdlr", 0, 0, b"\x00\x00\x00\x00soun");
+    let mdhd = make_fullbox(b"mdhd", 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xbb, 0x80]);
+    let mdia = make_box(b"mdia", &[mdhd, hdlr].concat());
+    let trak = make_box(b"trak", &[tkhd, mdia].concat());
+    let moov = make_box(b"moov", &trak);
+    let init = [make_box(b"ftyp", b"isommp42"), moov].concat();
+
+    // 1. Overlapping/aliasing trun boxes pointing at the same 256-byte mdat slice must fail closed
+    // without allocating quadratic heap memory.
+    let tfhd = make_fullbox(b"tfhd", 0, 0x020000, &2u32.to_be_bytes());
+    let mut trun_body = Vec::new();
+    trun_body.extend_from_slice(&1u32.to_be_bytes()); // sample_count = 1
+    trun_body.extend_from_slice(&0i32.to_be_bytes()); // will be overwritten relative to moof
+    trun_body.extend_from_slice(&256u32.to_be_bytes()); // sample_size = 256
+    let mdat_payload = vec![0xABu8; 256];
+    let mdat = make_box(b"mdat", &mdat_payload);
+
+    // Build 100 truns pointing at the same offset inside mdat
+    let mut traf_children = tfhd.clone();
+    let trun_count = 100usize;
+    let placeholder_trun_len = 8 + 4 + trun_body.len();
+    let est_moof_len = 8 + 16 + 8 + tfhd.len() + trun_count * placeholder_trun_len;
+    let sample_data_offset = (est_moof_len + 8) as i32; // start of mdat payload relative to moof
+    trun_body[4..8].copy_from_slice(&sample_data_offset.to_be_bytes());
+    let aliased_trun = make_fullbox(b"trun", 0, 0x000201, &trun_body);
+    for _ in 0..trun_count {
+        traf_children.extend_from_slice(&aliased_trun);
+    }
+    let traf = make_box(b"traf", &traf_children);
+    let mfhd = make_fullbox(b"mfhd", 0, 0, &1u32.to_be_bytes());
+    let moof = make_box(b"moof", &[mfhd.clone(), traf.clone()].concat());
+    let aliased_frag = [moof.clone(), mdat.clone()].concat();
+
+    assert!(matches!(
+        extract_fragment_audio_units(&init, &aliased_frag),
+        Err(BmffError::MalformedFragment(_))
+    ));
+    let parsed = parse_sequential(&aliased_frag).unwrap();
+    let mdat_start = parsed[1].header.offset + parsed[1].header.header_size;
+    assert!(matches!(
+        parse_moof_children(&parsed[0], mdat_start, &aliased_frag),
+        Err(BmffError::MalformedFragment(_))
+    ));
+
+    // 2. Duplicate 'tfhd' inside a single 'traf' must fail closed
+    let dup_tfhd_traf = make_box(b"traf", &[tfhd.clone(), tfhd.clone()].concat());
+    let dup_tfhd_moof = make_box(b"moof", &[mfhd.clone(), dup_tfhd_traf].concat());
+    let dup_tfhd_frag = [dup_tfhd_moof, mdat.clone()].concat();
+    assert!(matches!(
+        extract_fragment_audio_units(&init, &dup_tfhd_frag),
+        Err(BmffError::MalformedFragment(_))
+    ));
+
+    // 3. Duplicate audio 'traf' boxes in single 'moof' must fail closed
+    let dup_traf_moof = make_box(
+        b"moof",
+        &[
+            mfhd.clone(),
+            make_box(b"traf", &tfhd),
+            make_box(b"traf", &tfhd),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        extract_fragment_audio_units(&init, &[dup_traf_moof, mdat.clone()].concat()),
+        Err(BmffError::MalformedFragment(_))
+    ));
+
+    // 4. Duplicate 'moof' or duplicate 'mdat' must fail closed
+    let valid_traf = make_box(b"traf", &tfhd);
+    let valid_moof = make_box(b"moof", &[mfhd, valid_traf].concat());
+    assert!(matches!(
+        extract_fragment_audio_units(
+            &init,
+            &[valid_moof.clone(), valid_moof.clone(), mdat.clone()].concat()
+        ),
+        Err(BmffError::MalformedFragment(_))
+    ));
+    assert!(matches!(
+        extract_fragment_audio_units(&init, &[valid_moof, mdat.clone(), mdat].concat()),
+        Err(BmffError::MalformedFragment(_))
+    ));
+
+    // 5. Zero-byte audio sample with duration > 0 flags has_zero_byte_timed_sample
+    let mut zb_trun_body = Vec::new();
+    zb_trun_body.extend_from_slice(&1u32.to_be_bytes());
+    zb_trun_body.extend_from_slice(&64i32.to_be_bytes());
+    zb_trun_body.extend_from_slice(&48000u32.to_be_bytes()); // duration = 1000ms
+    zb_trun_body.extend_from_slice(&0u32.to_be_bytes()); // size = 0
+    let zb_trun = make_fullbox(b"trun", 0, 0x000301, &zb_trun_body);
+    let zb_traf = make_box(b"traf", &[tfhd, zb_trun].concat());
+    let zb_moof = make_box(
+        b"moof",
+        &[make_fullbox(b"mfhd", 0, 0, &1u32.to_be_bytes()), zb_traf].concat(),
+    );
+    let zb_mdat = make_box(b"mdat", &[0u8; 8]);
+    let report =
+        extract_fragment_audio_units_with_report(&init, &[zb_moof, zb_mdat].concat()).unwrap();
+    assert!(report.has_zero_byte_timed_sample);
+}

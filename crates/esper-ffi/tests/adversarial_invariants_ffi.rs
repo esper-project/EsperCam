@@ -324,5 +324,98 @@ fn test_invariant_c_abi_boundary_guards_and_determinism() {
         let leaf = Leaf0Payload::from_cbor_strict_leaf0(&cbor_buf[..len as usize]).unwrap();
         let flags = leaf.decode_flags().unwrap();
         assert_eq!(flags.capture_status, CaptureStatus::SensorBlockedOrDropped);
+
+        // Non-finite distortion center / negative LUT ref dimensions rejected at C-ABI boundary
+        let mut rear_nan = rear;
+        rear_nan.wide_distortion_center_x = f64::NAN;
+        assert_eq!(
+            esper_l1_process_rear_photo(&rear_nan, cbor_buf.as_mut_ptr(), 128),
+            ERR_INVALID_INPUT
+        );
+        let mut rear_neg = rear;
+        rear_neg.wide_lut_ref_w = -10.0;
+        assert_eq!(
+            esper_l1_process_rear_photo(&rear_neg, cbor_buf.as_mut_ptr(), 128),
+            ERR_INVALID_INPUT
+        );
+        let mut front_inf = front;
+        front_inf.distortion_center_y = f64::INFINITY;
+        assert_eq!(
+            esper_l1_process_front_photo(&front_inf, cbor_buf.as_mut_ptr(), 128),
+            ERR_INVALID_INPUT
+        );
     }
+}
+
+#[test]
+fn test_invariant_stop_session_propagates_signer_destroy_error() {
+    struct DestroyFailingSigner(TestSigner);
+
+    impl HardwareSigner for DestroyFailingSigner {
+        fn public_keys(&self) -> HardwarePublicKeys {
+            self.0.public_keys()
+        }
+
+        fn signer_certificate(&self) -> SignerCertificate {
+            self.0.signer_certificate()
+        }
+
+        fn sign_p256(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError> {
+            self.0.sign_p256(message)
+        }
+
+        fn sign_mldsa65(&self, message: Vec<u8>) -> Result<Vec<u8>, SignerError> {
+            self.0.sign_mldsa65(message)
+        }
+
+        fn destroy(&self) -> Result<(), SignerError> {
+            Err(SignerError::SignatureFailed {
+                reason: "simulated hardware key burn failure".to_string(),
+            })
+        }
+    }
+
+    let journal_path = std::env::temp_dir()
+        .join(format!("esper_ffi_destroy_{}.journal", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let signer = Arc::new(DestroyFailingSigner(TestSigner::new()));
+    let session = CaptureSession::start(
+        SessionConfig {
+            profile_id: 0x02,
+            crypto_suite_id: 0x0001,
+            frame_width: 0,
+            frame_height: 0,
+            fps: 30,
+            device_model: "iPhone16,2".to_string(),
+        },
+        signer,
+        TimeToken {
+            token_type: 0x01,
+            bytes: vec![0x01, 0x02],
+        },
+        journal_path.clone(),
+    )
+    .unwrap();
+
+    let frag = [make_box(b"moof", b"abc"), make_box(b"mdat", b"def")].concat();
+    let _ = session
+        .on_media_segment(
+            frag,
+            SegmentReport {
+                segment_index: 1,
+                duration_ms: 1000,
+                is_idr: true,
+                start_pts_ns: 0,
+                end_pts_ns: 0,
+            },
+        )
+        .unwrap();
+
+    let err = session.stop().unwrap_err();
+    assert!(
+        err.to_string().contains("Session key destruction failed"),
+        "unexpected error: {err}"
+    );
+    let _ = std::fs::remove_file(journal_path);
 }

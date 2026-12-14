@@ -21,6 +21,8 @@ struct EsperCamApp: App {
                         Task {
                             await refreshTimeTokens()
                         }
+                    } else if newPhase == .background {
+                        EsperAlbumService.cleanupTemporaryImports()
                     }
                 }
         }

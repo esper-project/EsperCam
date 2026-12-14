@@ -146,6 +146,14 @@ pub fn analyze_front_truedepth(
     if meta.is_filtered {
         return FrontTrueDepthResult::empty(CaptureStatus::CalibrationViolation, meta);
     }
+    if let Some(d) = distortion {
+        if !d.center_x.is_finite()
+            || !d.center_y.is_finite()
+            || !d.inverse_lut.iter().all(|v| v.is_finite())
+        {
+            return FrontTrueDepthResult::empty(CaptureStatus::CalibrationViolation, meta);
+        }
+    }
     if !depth.validate() || !k_td.is_valid() {
         return FrontTrueDepthResult::empty(CaptureStatus::SensorBlockedOrDropped, meta);
     }

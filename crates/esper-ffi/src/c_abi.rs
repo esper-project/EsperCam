@@ -204,6 +204,15 @@ pub unsafe extern "C" fn esper_l1_process_rear_photo(
         // SAFETY: Caller guarantees `wide_inverse_lut` holds `wide_inverse_lut_len` `f32` elements if non-zero.
         let wide_inverse_lut =
             unsafe { slice_from_lut_ptr(inp.wide_inverse_lut, inp.wide_inverse_lut_len) }?;
+        if !inp.wide_distortion_center_x.is_finite()
+            || !inp.wide_distortion_center_y.is_finite()
+            || !inp.wide_lut_ref_w.is_finite()
+            || inp.wide_lut_ref_w < 0.0
+            || !inp.wide_lut_ref_h.is_finite()
+            || inp.wide_lut_ref_h < 0.0
+        {
+            return Err(ERR_INVALID_INPUT);
+        }
 
         // SAFETY: Caller guarantees `primary_y` and `shadow_y` planes cover declared spans or are null.
         let primary_y = unsafe {
@@ -329,6 +338,9 @@ pub unsafe extern "C" fn esper_l1_process_front_photo(
                 inp.inverse_lens_distortion_lut_len,
             )
         }?;
+        if !inp.distortion_center_x.is_finite() || !inp.distortion_center_y.is_finite() {
+            return Err(ERR_INVALID_INPUT);
+        }
 
         let depth_f16 = if !inp.depth_f16.is_null() && (inp.depth_f16 as usize).is_multiple_of(2) {
             if let Some(total) =

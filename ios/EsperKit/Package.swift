@@ -28,7 +28,7 @@ let package = Package(
         ),
         .target(
             name: "EsperCapture",
-            dependencies: ["EsperCore"],
+            dependencies: ["EsperCore", "EsperStorage"],
             path: "Sources/EsperCapture"
         ),
         .target(

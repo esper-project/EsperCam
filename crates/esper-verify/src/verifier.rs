@@ -439,6 +439,37 @@ pub fn verify_manifest_and_media_with_decoder(
                             ),
                         );
                     }
+
+                    if let Some(dk_table) = &disclosure.dk_table {
+                        if dk_table.media_type != MEDIA_TYPE_VIDEO {
+                            return failure_report(
+                                AuthenticityStatus::TamperedInvalid,
+                                format!(
+                                    "Invalid DkTable media_type {} in unredacted video segment {} (expected {})",
+                                    dk_table.media_type, record.segment_index, MEDIA_TYPE_VIDEO
+                                ),
+                            );
+                        }
+                        if dk_table.tiles.len() != 64 {
+                            return failure_report(
+                                AuthenticityStatus::TamperedInvalid,
+                                format!(
+                                    "Invalid DkTable size in unredacted video segment {}: expected 64, got {}",
+                                    record.segment_index,
+                                    dk_table.tiles.len()
+                                ),
+                            );
+                        }
+                        if dk_table.tiles.iter().any(|t| t.len() != 24) {
+                            return failure_report(
+                                AuthenticityStatus::TamperedInvalid,
+                                format!(
+                                    "Invalid DkTable tile digest length in unredacted video segment {} (expected 24 bytes)",
+                                    record.segment_index
+                                ),
+                            );
+                        }
+                    }
                 } else {
                     // Path B: Redacted video segment
                     any_segment_redacted = true;
@@ -533,21 +564,44 @@ pub fn verify_manifest_and_media_with_decoder(
                             );
                         }
                     };
-                    let extracted_units =
-                        match esper_bmff::extract_fragment_audio_units(&init_bytes, fragment_bytes)
-                        {
-                            Ok(units) => units,
-                            Err(e) => {
-                                return failure_report(
-                                    AuthenticityStatus::TamperedInvalid,
-                                    format!(
-                                        "Failed to extract audio units for segment {}: {e}",
-                                        record.segment_index
-                                    ),
-                                );
-                            }
-                        };
-                    let aac_units: Vec<esper_l1::AacAccessUnit> = extracted_units
+                    let audio_report = match esper_bmff::extract_fragment_audio_units_with_report(
+                        &init_bytes,
+                        fragment_bytes,
+                    ) {
+                        Ok(report) => report,
+                        Err(e) => {
+                            return failure_report(
+                                AuthenticityStatus::TamperedInvalid,
+                                format!(
+                                    "Failed to extract audio units for segment {}: {e}",
+                                    record.segment_index
+                                ),
+                            );
+                        }
+                    };
+                    if audio_report.has_zero_byte_timed_sample {
+                        return failure_report(
+                            AuthenticityStatus::TamperedInvalid,
+                            format!(
+                                "Zero-byte timed audio sample forbidden in redacted segment {}",
+                                record.segment_index
+                            ),
+                        );
+                    }
+                    let max_allowed_audio_ms = record.delta_time_ms.max(1000).saturating_add(100);
+                    if audio_report.total_duration_ms > max_allowed_audio_ms {
+                        return failure_report(
+                            AuthenticityStatus::TamperedInvalid,
+                            format!(
+                                "Audio duration {} ms exceeds bound {} ms in redacted segment {}",
+                                audio_report.total_duration_ms,
+                                max_allowed_audio_ms,
+                                record.segment_index
+                            ),
+                        );
+                    }
+                    let aac_units: Vec<esper_l1::AacAccessUnit> = audio_report
+                        .units
                         .into_iter()
                         .map(|u| esper_l1::AacAccessUnit::new(u.pts_ms, u.data))
                         .collect();
@@ -589,6 +643,15 @@ pub fn verify_manifest_and_media_with_decoder(
                     };
 
                     for frame in &frames {
+                        if frame.width != width || frame.height != height {
+                            return failure_report(
+                                AuthenticityStatus::TamperedInvalid,
+                                format!(
+                                    "Inconsistent decoded frame dimensions ({}x{} vs {}x{}) in segment {}",
+                                    frame.width, frame.height, width, height, record.segment_index
+                                ),
+                            );
+                        }
                         let yuv = frame.as_yuv420();
                         if let Err(e) = accumulator.add_frame(&yuv) {
                             return failure_report(
@@ -1239,15 +1302,25 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
         }
     } else {
         // Path B: Redacted photo
-        let dct_image = match esper_jpeg::extract_dct_coefficients(&stripped_jpeg) {
-            Ok(img) => img,
-            Err(e) => {
-                return failure_report(
-                    AuthenticityStatus::TamperedInvalid,
-                    format!("Failed to extract DCT coefficients: {e}"),
-                );
-            }
-        };
+        let (dct_image, eoi_end_offset) =
+            match esper_jpeg::extract_dct_coefficients_with_eoi_offset(&stripped_jpeg) {
+                Ok(res) => res,
+                Err(e) => {
+                    return failure_report(
+                        AuthenticityStatus::TamperedInvalid,
+                        format!("Failed to extract DCT coefficients: {e}"),
+                    );
+                }
+            };
+        if eoi_end_offset != stripped_jpeg.len() {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!(
+                    "Redacted JPEG contains {} unauthenticated trailing bytes after EOI",
+                    stripped_jpeg.len() - eoi_end_offset
+                ),
+            );
+        }
 
         let current_digests = esper_jpeg::compute_tile_digests(&dct_image);
 
@@ -1542,6 +1615,8 @@ fn validate_manifest_redacted_leaves(
         .map(|r| r.segment_index)
         .collect();
     let mut seen: HashSet<(u64, u8)> = HashSet::with_capacity(entries.len());
+    let mut seg_flags: std::collections::HashMap<u64, (bool, bool)> =
+        std::collections::HashMap::new();
 
     for entry in entries {
         if !seen.insert((entry.segment_index, entry.leaf_index)) {
@@ -1565,6 +1640,23 @@ fn validate_manifest_redacted_leaves(
             return Err(format!(
                 "Invalid redacted_leaves leaf_index {} in segment {}",
                 entry.leaf_index, entry.segment_index
+            ));
+        }
+        let flags = seg_flags
+            .entry(entry.segment_index)
+            .or_insert((false, false));
+        if entry.leaf_index == 1 {
+            flags.0 = true;
+        } else if (is_jpeg && (2..=65).contains(&entry.leaf_index))
+            || (!is_jpeg && (2..=85).contains(&entry.leaf_index))
+        {
+            flags.1 = true;
+        }
+    }
+    for (seg_idx, (has_leaf_1, has_media_leaf)) in seg_flags {
+        if has_leaf_1 && !has_media_leaf {
+            return Err(format!(
+                "Segment {seg_idx} redacts Leaf 1 (raw bytes) without any media tile or audio slice redaction"
             ));
         }
     }

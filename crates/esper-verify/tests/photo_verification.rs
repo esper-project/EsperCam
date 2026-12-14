@@ -541,3 +541,106 @@ fn test_redacted_photo_without_final_flag_returns_incomplete() {
         AuthenticityStatus::VerifiedIncomplete
     );
 }
+
+#[test]
+fn test_redacted_photo_rejects_second_sos_post_eoi_and_leaf1_only_downgrade() {
+    use esper_l2::chain::L2SessionEngine;
+    use esper_l2::signer::MockHardwareSigner;
+    use esper_types::{CRYPTO_SUITE_P256_SW_MLDSA, PROFILE_STANDARD, T_MIN_TOKEN_RFC3161};
+
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockHardwareSigner::new_hybrid();
+    let eph = esper_crypto::EphemeralSigner::generate();
+    let seed = [0x67u8; 16];
+
+    let pre_stripped = strip_app11_markers(&raw_jpeg).unwrap();
+    let tile_digests = esper_jpeg::extract_tile_digests_from_jpeg(&pre_stripped).unwrap();
+    let leaf0_cbor = esper_telemetry::default_rear_3d_leaf0(1_700_000_000_000)
+        .to_cbor()
+        .unwrap();
+
+    let commitment = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_scorecard(leaf0_cbor)
+        .with_stripped_jpeg(&pre_stripped)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+    let seg_root = commitment.segment_root();
+
+    let anchor = esper_l2::anchor::build_anchor(
+        PROFILE_STANDARD,
+        CRYPTO_SUITE_P256_SW_MLDSA,
+        1_700_000_000_000,
+        T_MIN_TOKEN_RFC3161,
+        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00],
+        eph.pubkey(),
+        seg_root,
+        &signer,
+    )
+    .unwrap();
+    let mut engine = L2SessionEngine::new(anchor.clone(), eph).unwrap();
+    let rec = engine
+        .step_segment(&seg_root, 0, true, Some(&signer))
+        .unwrap();
+
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_stripped);
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &commitment.disclosure.dk_table.as_ref().unwrap().tiles[0],
+    );
+
+    // 1. Leaf 1-only downgrade with empty redacted tiles must fail closed
+    let mut builder1 = esper_manifest::ManifestBuilder::new([0x23; 16], anchor.clone());
+    builder1.add_segment(rec.clone(), commitment.disclosure.clone());
+    let mut m1 = builder1.build();
+    m1.redacted_leaves = Some(vec![esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1)]);
+    m1.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(esper_crypto::compute_covering_nodes(&seed, &[1]));
+    let j1 = inject_app11_jumbf(
+        &pre_stripped,
+        &esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&m1).unwrap()),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_session(&j1, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // Build valid redacted JPEG (tile 1 wiped)
+    let mut builder2 = esper_manifest::ManifestBuilder::new([0x24; 16], anchor);
+    builder2.add_segment(rec, commitment.disclosure);
+    let mut m2 = builder2.build();
+    m2.redacted_leaves = Some(vec![
+        esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        esper_types::RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    m2.segment_disclosures[0].salt_disclosure = esper_types::SaltDisclosure::punctured(
+        esper_crypto::compute_covering_nodes(&seed, &[1, 2]),
+    );
+    m2.segment_disclosures[0].dk_table.as_mut().unwrap().tiles[0].clear();
+    let wiped_stripped = wipe_tiles_lossless(&pre_stripped, &[1]).unwrap();
+    let jumbf2 =
+        esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&m2).unwrap());
+
+    // 2. Appending second SOS before EOI on redacted JPEG must fail closed
+    let mut multi_scan_stripped = wiped_stripped[..wiped_stripped.len() - 2].to_vec();
+    multi_scan_stripped.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+    ]);
+    let bad_multi = inject_app11_jumbf(&multi_scan_stripped, &jumbf2, 1).unwrap();
+    assert_eq!(
+        verify_session(&bad_multi, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 3. Appending post-EOI bytes to redacted JPEG must fail closed
+    let mut trailing_stripped = wiped_stripped.clone();
+    trailing_stripped.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let bad_trailing = inject_app11_jumbf(&trailing_stripped, &jumbf2, 1).unwrap();
+    assert_eq!(
+        verify_session(&bad_trailing, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+}

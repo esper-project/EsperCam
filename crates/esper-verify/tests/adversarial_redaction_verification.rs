@@ -706,3 +706,127 @@ fn test_adversarial_redacted_mp4_moov_before_ftyp_fails_closed() {
     );
     assert!(fail_report.failure_reason.is_some());
 }
+
+#[test]
+fn test_adversarial_leaf1_only_zero_media_redaction_and_mixed_frame_dimensions_fail() {
+    let (raw_mp4, fragment_ranges) = build_synthetic_two_segment_fmp4();
+    let mut signer = MockHardwareSigner::new_hybrid();
+    let ephemeral_signer = EphemeralSigner::generate();
+    let ephemeral_pubkey = ephemeral_signer.pubkey();
+
+    let uniform_tile_digests: [[u8; 24]; 64] = std::array::from_fn(|_| [8u8; 24]);
+    let mut segment_roots = Vec::new();
+    let mut disclosures = Vec::new();
+    let mut seg2_leaf_1 = [0u8; 32];
+    let mut seg2_seed = [0u8; 16];
+
+    for (i, &(start, end)) in fragment_ranges.iter().enumerate() {
+        let seg_index = (i + 1) as u32;
+        let mut seed = [0u8; 16];
+        let seed_hash = Sha256::digest(format!("ESPER-L1ONLY-SEED-{seg_index}").as_bytes());
+        seed.copy_from_slice(&seed_hash[..16]);
+        let scorecard_bytes = esper_telemetry::telemetry_blind_leaf0(1_700_000_000_000)
+            .to_cbor()
+            .unwrap();
+        let fragment_bytes = &raw_mp4[start..end];
+        let mut builder = SegmentBuilder::new(seg_index, seed)
+            .with_scorecard(scorecard_bytes)
+            .with_tile_digests(uniform_tile_digests)
+            .with_audio_slices(empty_audio_slices());
+        builder.update_segment_bytes(fragment_bytes);
+        let commitment = builder.build().unwrap();
+        segment_roots.push(commitment.segment_root());
+        disclosures.push(commitment.disclosure.clone());
+        if seg_index == 2 {
+            let salts = derive_all_salts(&seed);
+            seg2_leaf_1 = leaf_hash(&salts[1], fragment_bytes);
+            seg2_seed = seed;
+        }
+    }
+
+    let anchor = build_anchor(
+        PROFILE_STANDARD,
+        CRYPTO_SUITE_P256_SW_MLDSA,
+        1_700_000_000_000,
+        1,
+        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00],
+        ephemeral_pubkey,
+        segment_roots[0],
+        &signer,
+    )
+    .unwrap();
+    let mut engine = L2SessionEngine::new(anchor.clone(), ephemeral_signer).unwrap();
+    let mut chain_records = Vec::new();
+    for (i, &root) in segment_roots.iter().enumerate() {
+        let is_final = i == segment_roots.len() - 1;
+        chain_records.push(
+            engine
+                .step_segment(&root, 1000, is_final, Some(&signer))
+                .unwrap(),
+        );
+    }
+    engine.stop_session(Some(&mut signer)).unwrap();
+
+    // 1. Leaf 1-only redaction (empty tile/audio redactions) must fail closed
+    let covering_nodes = compute_covering_nodes(&seg2_seed, &[1]);
+    disclosures[1].salt_disclosure = SaltDisclosure::punctured(covering_nodes);
+    let mut builder = ManifestBuilder::new([0x77; 16], anchor);
+    for (rec, disc) in chain_records.into_iter().zip(disclosures) {
+        builder.add_segment(rec, disc);
+    }
+    let mut manifest = builder.build();
+    manifest.redacted_leaves = Some(vec![RedactedLeafEntry::new(2, 1, seg2_leaf_1)]);
+    let cbor = serialize_manifest(&manifest).unwrap();
+    let mp4_leaf1_only = replace_esper_uuid(&raw_mp4, &wrap_jumbf_manifest(&cbor)).unwrap();
+
+    let dec = ParametricFrameDecoder::new(32, 32);
+    let report = verify_session_with_decoder(&mp4_leaf1_only, true, Some(&dec));
+    assert_eq!(
+        report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 2. Mixed frame dimensions from FrameDecoder on a legitimately redacted video must fail closed
+    struct MixedDimDecoder;
+    impl FrameDecoder for MixedDimDecoder {
+        fn decode_segment(
+            &self,
+            _init_bytes: Vec<u8>,
+            _segment_bytes: Vec<u8>,
+        ) -> Result<Vec<DecodedFrame>, String> {
+            Ok(vec![
+                DecodedFrame {
+                    width: 64,
+                    height: 64,
+                    y_plane: vec![32; 64 * 64],
+                    cb_plane: vec![32; 32 * 32],
+                    cr_plane: vec![32; 32 * 32],
+                    y_stride: 64,
+                    cb_stride: 32,
+                    cr_stride: 32,
+                },
+                DecodedFrame {
+                    width: 32,
+                    height: 32,
+                    y_plane: vec![32; 32 * 32],
+                    cb_plane: vec![32; 16 * 16],
+                    cr_plane: vec![32; 16 * 16],
+                    y_stride: 32,
+                    cb_stride: 16,
+                    cr_stride: 16,
+                },
+            ])
+        }
+    }
+    let (valid_redacted_mp4, _, _, _) = build_redacted_test_session();
+    let mixed_report =
+        verify_session_with_decoder(&valid_redacted_mp4, true, Some(&MixedDimDecoder));
+    assert_eq!(
+        mixed_report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(mixed_report
+        .failure_reason
+        .unwrap()
+        .contains("Inconsistent decoded frame dimensions"));
+}

@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 import Photos
 import UniformTypeIdentifiers
+import EsperStorage
 
 /// UIKit PHPickerViewController wrapper configured for lossless raw Esper media import.
 ///
@@ -70,9 +71,10 @@ public struct MediaPickerView: UIViewControllerRepresentable {
                         ?? resources.first
 
                     if let resource = targetResource {
-                        let tempDir = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("EsperImports", isDirectory: true)
-                        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        guard let tempDir = try? EsperAlbumService.prepareProtectedImportDirectory() else {
+                            self.streamViaItemProvider(result.itemProvider, assetIdentifier: assetIdentifier)
+                            return
+                        }
 
                         let origExt = (resource.originalFilename as NSString).pathExtension.lowercased()
                         let ext = origExt.isEmpty ? (resource.type == .photo ? "jpg" : "mp4") : origExt
@@ -92,6 +94,7 @@ public struct MediaPickerView: UIViewControllerRepresentable {
                         ) { [weak self] error in
                             guard let self = self else { return }
                             if error == nil && FileManager.default.fileExists(atPath: localDestination.path) {
+                                EsperStorageManager.applySensitiveStorageAttributes(to: localDestination)
                                 DispatchQueue.main.async {
                                     self.parent.onMediaSelected(localDestination, assetIdentifier)
                                 }
@@ -155,9 +158,7 @@ public struct MediaPickerView: UIViewControllerRepresentable {
                 }
 
                 do {
-                    let tempDir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("EsperImports", isDirectory: true)
-                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                    let tempDir = try EsperAlbumService.prepareProtectedImportDirectory()
 
                     let ext: String
                     if !temporaryURL.pathExtension.isEmpty {
@@ -180,6 +181,7 @@ public struct MediaPickerView: UIViewControllerRepresentable {
 
                     // APFS copy-on-write clone: near zero-RAM overhead, fast clone
                     try FileManager.default.copyItem(at: temporaryURL, to: localDestination)
+                    EsperStorageManager.applySensitiveStorageAttributes(to: localDestination)
 
                     DispatchQueue.main.async {
                         self.parent.onMediaSelected(localDestination, assetIdentifier)

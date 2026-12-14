@@ -178,7 +178,15 @@ impl<'a> StrictValidator<'a> {
                 let bytes = [self.data[self.offset], self.data[self.offset + 1]];
                 self.offset += 2;
                 let v = u64::from(u16::from_be_bytes(bytes));
-                if major != 7 && v < 256 {
+                if major == 7 {
+                    let hbits = v as u16;
+                    if (hbits & 0x7c00) == 0x7c00 && (hbits & 0x03ff) != 0 && hbits != 0x7e00 {
+                        return Err(CborError::NonCanonicalFloat {
+                            offset: start_offset,
+                            info,
+                        });
+                    }
+                } else if v < 256 {
                     return Err(CborError::NonCanonicalInteger {
                         offset: start_offset,
                         info,
@@ -194,15 +202,23 @@ impl<'a> StrictValidator<'a> {
                 let mut bytes = [0u8; 4];
                 bytes.copy_from_slice(&self.data[self.offset..self.offset + 4]);
                 self.offset += 4;
-                let v = u64::from(u32::from_be_bytes(bytes));
-                if major != 7 && v < 65536 {
+                let bits = u32::from_be_bytes(bytes);
+                if major == 7 {
+                    let f = f32::from_bits(bits);
+                    if f.is_nan() || f32_fits_in_f16(bits) {
+                        return Err(CborError::NonCanonicalFloat {
+                            offset: start_offset,
+                            info,
+                        });
+                    }
+                } else if u64::from(bits) < 65536 {
                     return Err(CborError::NonCanonicalInteger {
                         offset: start_offset,
                         info,
-                        value: v,
+                        value: u64::from(bits),
                     });
                 }
-                v
+                u64::from(bits)
             }
             27 => {
                 if self.offset + 8 > self.data.len() {
@@ -212,7 +228,15 @@ impl<'a> StrictValidator<'a> {
                 bytes.copy_from_slice(&self.data[self.offset..self.offset + 8]);
                 self.offset += 8;
                 let v = u64::from_be_bytes(bytes);
-                if major != 7 && v < 4294967296 {
+                if major == 7 {
+                    let f = f64::from_bits(v);
+                    if f.is_nan() || (f as f32 as f64).to_bits() == v {
+                        return Err(CborError::NonCanonicalFloat {
+                            offset: start_offset,
+                            info,
+                        });
+                    }
+                } else if v < 4294967296 {
                     return Err(CborError::NonCanonicalInteger {
                         offset: start_offset,
                         info,
@@ -238,6 +262,34 @@ impl<'a> StrictValidator<'a> {
         };
 
         Ok((major, val))
+    }
+}
+
+/// Returns `true` if `bits` (IEEE-754 binary32, non-NaN) can be losslessly represented as binary16 (`f16`).
+fn f32_fits_in_f16(bits: u32) -> bool {
+    let exp = (bits >> 23) & 0xFF;
+    let frac = bits & 0x7F_FFFF;
+
+    if exp == 0 {
+        // Signed zero fits in f16; subnormal f32 values are smaller than min f16 subnormal (2^-24).
+        return frac == 0;
+    }
+    if exp == 0xFF {
+        // Infinity fits in f16 (NaNs are handled separately as non-canonical unless f16 0x7e00).
+        return frac == 0;
+    }
+
+    let unbiased_exp = (exp as i32) - 127;
+    if (-14..=15).contains(&unbiased_exp) {
+        // Normal f16 has 10-bit significand; bottom 13 bits of f32's 23-bit significand must be zero.
+        (frac & 0x1FFF) == 0
+    } else if (-24..=-15).contains(&unbiased_exp) {
+        // Subnormal f16 has value ((1<<23 | frac) >> shift) * 2^-24 where shift = -1 - unbiased_exp (14..=23).
+        let shift = (-1 - unbiased_exp) as u32;
+        let mask = (1u32 << shift) - 1;
+        (frac & mask) == 0
+    } else {
+        false
     }
 }
 
@@ -425,5 +477,93 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn f16_to_f32_bits(h: u16) -> u32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let frac = u32::from(h & 0x03ff);
+        if exp == 0 {
+            if frac == 0 {
+                sign
+            } else {
+                let mut e = -14i32;
+                let mut f = frac;
+                while (f & 0x0400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x03ff;
+                let exp32 = u32::try_from(e + 127).unwrap();
+                sign | (exp32 << 23) | (f << 13)
+            }
+        } else if exp == 0x1f {
+            sign | 0x7f80_0000 | (frac << 13)
+        } else {
+            let exp32 = exp + 112; // exp - 15 + 127
+            sign | (exp32 << 23) | (frac << 13)
+        }
+    }
+
+    #[test]
+    fn test_validate_strict_cbor_deterministic_floats() {
+        // Canonical f16: +0.0 (0x0000), -0.0 (0x8000), 1.5 (0x3e00), +Inf (0x7c00), canonical NaN (0x7e00)
+        for h in [0x0000u16, 0x8000, 0x3e00, 0x7c00, 0xfc00, 0x7e00, 0x0001] {
+            let mut item = vec![0xf9u8];
+            item.extend_from_slice(&h.to_be_bytes());
+            assert!(
+                validate_strict_cbor(&item).is_ok(),
+                "f16 0x{h:04x} should be canonical"
+            );
+        }
+
+        // Non-canonical f16 NaN (e.g., quiet with payload or negative NaN) must fail
+        for bad_h in [0x7e01u16, 0xfe00, 0x7c01] {
+            let mut item = vec![0xf9u8];
+            item.extend_from_slice(&bad_h.to_be_bytes());
+            assert!(matches!(
+                validate_strict_cbor(&item),
+                Err(CborError::NonCanonicalFloat { info: 25, .. })
+            ));
+        }
+
+        // Every valid non-NaN f16 promoted to f32 must be rejected as non-canonical
+        for h in 0u16..=u16::MAX {
+            if (h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0 {
+                continue;
+            }
+            let f32_bits = f16_to_f32_bits(h);
+            assert!(f32_fits_in_f16(f32_bits), "failed for f16=0x{h:04x}");
+        }
+
+        // Non-canonical f32 encodings of 0.0, 1.5, +Inf, and NaN
+        for val in [0.0f32, -0.0, 1.5, f32::INFINITY, f32::NAN] {
+            let mut item = vec![0xfau8];
+            item.extend_from_slice(&val.to_bits().to_be_bytes());
+            assert!(matches!(
+                validate_strict_cbor(&item),
+                Err(CborError::NonCanonicalFloat { info: 26, .. })
+            ));
+        }
+
+        // Canonical f32 (cannot fit in f16): 100000.0
+        let mut item_f32 = vec![0xfau8];
+        item_f32.extend_from_slice(&100_000.0f32.to_bits().to_be_bytes());
+        assert!(validate_strict_cbor(&item_f32).is_ok());
+
+        // Non-canonical f64 encodings of 1.5, 100000.0, +Inf, NaN
+        for val in [0.0f64, 1.5, 100_000.0, f64::INFINITY, f64::NAN] {
+            let mut item = vec![0xfbu8];
+            item.extend_from_slice(&val.to_bits().to_be_bytes());
+            assert!(matches!(
+                validate_strict_cbor(&item),
+                Err(CborError::NonCanonicalFloat { info: 27, .. })
+            ));
+        }
+
+        // Canonical f64 (cannot fit losslessly in f32): 1.1
+        let mut item_f64 = vec![0xfbu8];
+        item_f64.extend_from_slice(&1.1f64.to_bits().to_be_bytes());
+        assert!(validate_strict_cbor(&item_f64).is_ok());
     }
 }

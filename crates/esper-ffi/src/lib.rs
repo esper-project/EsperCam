@@ -1032,7 +1032,13 @@ impl CaptureSession {
                 }
             }
 
-            let _ = inner.engine.stop_session(Some(&mut adapter));
+            if let Err(e) = inner.engine.stop_session(Some(&mut adapter)) {
+                if final_error.is_none() {
+                    final_error = Some(EsperError::CaptureError {
+                        reason: format!("Session key destruction failed: {e}"),
+                    });
+                }
+            }
             inner.stopped = true;
 
             if let Some(err) = final_error {

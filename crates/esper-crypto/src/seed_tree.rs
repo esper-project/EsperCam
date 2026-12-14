@@ -5,32 +5,36 @@ use esper_types::{PuncturedNode, TAG_SALT};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+use zeroize::{Zeroize, Zeroizing};
+
 const TREE_DEPTH: u8 = 7;
 const TOTAL_LEAVES: usize = 128; // 2^7
 pub const USED_LEAVES: usize = 86; // Leaves 0..85
 
 /// Computes RFC 2104 HMAC-SHA256 for a 16-byte key and `TAG_SALT || suffix`, truncated to 16 bytes.
 fn hmac_sha256_salt_child(parent: &[u8; 16], suffix: u8) -> [u8; 16] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
     for i in 0..16 {
         ipad[i] ^= parent[i];
         opad[i] ^= parent[i];
     }
 
     let mut inner = Sha256::new();
-    inner.update(ipad);
+    inner.update(*ipad);
     inner.update(TAG_SALT.as_bytes());
     inner.update([suffix]);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = inner.finalize();
 
     let mut outer = Sha256::new();
-    outer.update(opad);
+    outer.update(*opad);
     outer.update(inner_digest);
-    let full = outer.finalize();
+    let mut full = outer.finalize();
+    inner_digest.zeroize();
 
     let mut out = [0u8; 16];
     out.copy_from_slice(&full[..16]);
+    full.zeroize();
     out
 }
 
@@ -49,17 +53,19 @@ pub fn derive_all_salts(root_seed: &[u8; 16]) -> [[u8; 16]; USED_LEAVES] {
 
     for _ in 0..TREE_DEPTH {
         let mut next_level = Vec::with_capacity(current_level.len() * 2);
-        for node in current_level {
-            let (left, right) = expand_children(&node);
+        for node in &current_level {
+            let (left, right) = expand_children(node);
             next_level.push(left);
             next_level.push(right);
         }
+        current_level.zeroize();
         current_level = next_level;
     }
 
     assert_eq!(current_level.len(), TOTAL_LEAVES);
     let mut salts = [[0u8; 16]; USED_LEAVES];
     salts.copy_from_slice(&current_level[..USED_LEAVES]);
+    current_level.zeroize();
     salts
 }
 
@@ -81,13 +87,15 @@ pub fn derive_node_value(
         )));
     }
 
-    let mut current = *root_seed;
+    let mut current = Zeroizing::new(*root_seed);
     for d in (0..depth).rev() {
         let bit = (index >> d) & 1;
-        let (left, right) = expand_children(&current);
-        current = if bit == 0 { left } else { right };
+        let (mut left, mut right) = expand_children(&current);
+        *current = if bit == 0 { left } else { right };
+        left.zeroize();
+        right.zeroize();
     }
-    Ok(current)
+    Ok(*current)
 }
 
 /// Computes the minimal covering node set in the 7-level GGM tree for `{0..85} \ R`,
@@ -116,9 +124,11 @@ fn find_covering_recursive(
     if has_redacted {
         if depth < TREE_DEPTH {
             // Split into left and right child
-            let (left_val, right_val) = expand_children(current_val);
+            let (mut left_val, mut right_val) = expand_children(current_val);
             find_covering_recursive(&left_val, depth + 1, index * 2, redacted_set, covering);
             find_covering_recursive(&right_val, depth + 1, index * 2 + 1, redacted_set, covering);
+            left_val.zeroize();
+            right_val.zeroize();
         }
         // If depth == TREE_DEPTH and has_redacted, this leaf is redacted; omit it.
     } else {
@@ -136,6 +146,13 @@ fn find_covering_recursive(
 pub fn derive_disclosed_salts(
     covering_nodes: &[PuncturedNode],
 ) -> Result<HashMap<u8, [u8; 16]>, CryptoError> {
+    if covering_nodes.len() > USED_LEAVES {
+        return Err(CryptoError::SeedTreeError(format!(
+            "Covering node count {} exceeds maximum {USED_LEAVES}",
+            covering_nodes.len()
+        )));
+    }
+
     let mut disclosed = HashMap::new();
 
     for node in covering_nodes {
@@ -153,6 +170,15 @@ pub fn derive_disclosed_salts(
             )));
         }
 
+        let leaves_under = 1u32 << (TREE_DEPTH - node.depth);
+        let start_leaf = node.index * leaves_under;
+        if start_leaf >= USED_LEAVES as u32 {
+            return Err(CryptoError::SeedTreeError(format!(
+                "Covering node at depth {}, index {} addresses only padding leaves (start_leaf={start_leaf})",
+                node.depth, node.index
+            )));
+        }
+
         // Expand this node down to depth 7
         let mut current_level = vec![(node.depth, node.index, node.value)];
         while let Some(&(d, _, _)) = current_level.first() {
@@ -160,24 +186,26 @@ pub fn derive_disclosed_salts(
                 break;
             }
             let mut next_level = Vec::with_capacity(current_level.len() * 2);
-            for (curr_depth, curr_idx, curr_val) in current_level {
+            for (curr_depth, curr_idx, mut curr_val) in current_level {
                 let (left, right) = expand_children(&curr_val);
+                curr_val.zeroize();
                 next_level.push((curr_depth + 1, curr_idx * 2, left));
                 next_level.push((curr_depth + 1, curr_idx * 2 + 1, right));
             }
             current_level = next_level;
         }
 
-        for (_, leaf_idx, leaf_val) in current_level {
+        for (_, leaf_idx, mut leaf_val) in current_level {
             if leaf_idx < 86 {
                 let idx_u8 = leaf_idx as u8;
-                if let Some(existing) = disclosed.insert(idx_u8, leaf_val) {
-                    if existing != leaf_val {
-                        return Err(CryptoError::SeedTreeError(format!(
-                            "Conflicting derivation for leaf {idx_u8}"
-                        )));
-                    }
+                if disclosed.insert(idx_u8, leaf_val).is_some() {
+                    leaf_val.zeroize();
+                    return Err(CryptoError::SeedTreeError(format!(
+                        "Overlapping or duplicate derivation for leaf {idx_u8}"
+                    )));
                 }
+            } else {
+                leaf_val.zeroize();
             }
         }
     }
@@ -278,5 +306,33 @@ mod tests {
         r_mac.update(TAG_SALT.as_bytes());
         r_mac.update(&[0x01]);
         assert_eq!(&right[..], &r_mac.finalize().into_bytes()[..16]);
+    }
+
+    #[test]
+    fn test_derive_disclosed_salts_rejects_excessive_duplicates_overlap_and_padding() {
+        let seed = [0x42u8; 16];
+
+        // 1. Excessive covering node count (> 86) must fail before expansion
+        let too_many = vec![PuncturedNode::new(0, 0, seed); USED_LEAVES + 1];
+        assert!(derive_disclosed_salts(&too_many).is_err());
+
+        // 2. Duplicate identical root nodes must be rejected (DoS mitigation)
+        let dup_roots = vec![
+            PuncturedNode::new(0, 0, seed),
+            PuncturedNode::new(0, 0, seed),
+        ];
+        assert!(derive_disclosed_salts(&dup_roots).is_err());
+
+        // 3. Overlapping subtrees (depth 0 + child at depth 1) must be rejected
+        let (left_child, _) = expand_children(&seed);
+        let overlapping = vec![
+            PuncturedNode::new(0, 0, seed),
+            PuncturedNode::new(1, 0, left_child),
+        ];
+        assert!(derive_disclosed_salts(&overlapping).is_err());
+
+        // 4. Padding-only subtree (leaf index 86 at depth 7) must be rejected
+        let padding_node = vec![PuncturedNode::new(7, 86, [0x11u8; 16])];
+        assert!(derive_disclosed_salts(&padding_node).is_err());
     }
 }
