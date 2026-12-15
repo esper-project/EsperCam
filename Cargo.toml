@@ -33,7 +33,7 @@ hmac = "0.12"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 ml-dsa = "0.1"
-minicbor = { version = "0.25", features = ["derive", "std"] }
+minicbor = { version = "2.3", features = ["derive", "std"] }
 zeroize = { version = "1.8", features = ["derive"] }
 rand_core = "0.6"
 hex = "0.4"
