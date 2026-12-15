@@ -4,7 +4,9 @@
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Swift](https://img.shields.io/badge/swift-5.9%2B-blue.svg)](https://swift.org)
 
-**EsperCam** (`Esper v1` wire format) is a Rust and Swift media provenance, selective redaction, and physical-sensor attestation pipeline for fragmented MP4 (`.mp4`) and JPEG (`.jpg`) captures. It embeds deterministic CBOR manifests inside standard ISO/IEC 19566-5 JUMBF boxes so signed media remains playable in standard decoders.
+**EsperCam** is an open-source camera app and offline verifier that cryptographically proves a photo or video was captured by a real camera—not AI-generated, tampered with, or photographed off a screen. It also enables redaction of sensitive regions of a signed photo (such as faces or license plates) while keeping a verifiable proof that the rest of the image is untouched.
+
+Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented `.mp4` captures during recording, pairs them with deterministic 3D physical-sensor checks, and embeds canonical CBOR manifests inside standard ISO/IEC 19566-5 JUMBF boxes so signed files remain playable in standard viewers.
 
 > **Status: Experimental / Pre-Audit (`0.1.0`, wire format `Esper v1`)**
 >
