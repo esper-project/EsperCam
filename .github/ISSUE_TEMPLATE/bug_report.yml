@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        For security vulnerabilities (memory-safety panics on untrusted media, signature bypasses, redaction leaks), **do not open a public issue**. Report privately via [GitHub Security Advisories](https://github.com/StanWski/EsperCam/security/advisories/new).
+        For security vulnerabilities (memory-safety panics on untrusted media, signature bypasses, redaction leaks), **do not open a public issue**. Report privately via [GitHub Security Advisories](https://github.com/esper-project/EsperCam/security/advisories/new).
   - type: textarea
     id: summary
     attributes:

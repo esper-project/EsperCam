@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/StanWski/EsperCam/main/docs/format/json-schema/verification-report.json",
+  "$id": "https://raw.githubusercontent.com/esper-project/EsperCam/main/docs/format/json-schema/verification-report.json",
   "title": "Esper Verification Report",
   "description": "Normative JSON Schema for the EsperCam (Esper v1 / Layer 1 esper-l1-v1) verifier output report.",
   "type": "object",

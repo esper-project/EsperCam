@@ -20,7 +20,7 @@ See [docs/threat-model.md](./docs/threat-model.md) for the complete trust bounda
 **Do not open public GitHub issues for security vulnerabilities.**
 
 Please report suspected vulnerabilities privately via GitHub Private Vulnerability Reporting:
-* <https://github.com/StanWski/EsperCam/security/advisories/new>
+* <https://github.com/esper-project/EsperCam/security/advisories/new>
 
 Include as much of the following as possible:
 * Affected crate, file, or component (for example, `esper-bmff`, `esper-verify`, `esper-redact`, or `EsperKit`).

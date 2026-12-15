@@ -868,8 +868,8 @@ class PublishHygieneTests(unittest.TestCase):
         cargo_toml = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         ws_pkg = cargo_toml.get("workspace", {}).get("package", {})
         repo_url = ws_pkg.get("repository", "")
-        if "StanWski/EsperCam" not in repo_url:
-            violations.append(f"Cargo.toml: [workspace.package].repository={repo_url!r} (expected StanWski/EsperCam)")
+        if "esper-project/EsperCam" not in repo_url:
+            violations.append(f"Cargo.toml: [workspace.package].repository={repo_url!r} (expected esper-project/EsperCam)")
         ws_deps = cargo_toml.get("workspace", {}).get("dependencies", {})
         if "x509-parser" in ws_deps:
             violations.append("Cargo.toml: unused dependency 'x509-parser' still declared")

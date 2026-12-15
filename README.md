@@ -1,6 +1,6 @@
 # EsperCam
 
-[![CI](https://github.com/StanWski/EsperCam/actions/workflows/ci.yml/badge.svg)](https://github.com/StanWski/EsperCam/actions/workflows/ci.yml)
+[![CI](https://github.com/esper-project/EsperCam/actions/workflows/ci.yml/badge.svg)](https://github.com/esper-project/EsperCam/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Swift](https://img.shields.io/badge/swift-5.9%2B-blue.svg)](https://swift.org)
 
