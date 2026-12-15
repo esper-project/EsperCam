@@ -116,4 +116,4 @@ EsperCam/
 
 ## License
 
-Licensing terms are pending final selection.
+Licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for attribution notices.
