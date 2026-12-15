@@ -156,6 +156,7 @@ public struct EsperVerificationSummary {
     public let redactionMap: [EsperRedactedSegmentInfo]
     public let durationSeconds: Double?
     public let segmentCount: UInt64?
+    public let failureReason: String?
 
     public init(report: VerificationReport, fallbackLeaf0: DecodedLeaf0Report? = nil) {
         let isTest = report.hardwareTrustRoot.contains("MOCK")
@@ -171,6 +172,7 @@ public struct EsperVerificationSummary {
         var parsedRedactions: [EsperRedactedSegmentInfo] = []
         var parsedDuration: Double?
         var parsedSegCount: UInt64?
+        var parsedFailureReason: String? = nil
         var parsedTMinSource = ""
         var parsedVerifiedOffline = false
         var parsedTMaxSource: String? = nil
@@ -216,6 +218,12 @@ public struct EsperVerificationSummary {
             }
             parsedDuration = root["duration_seconds"] as? Double
             parsedSegCount = (root["segment_count"] as? NSNumber)?.uint64Value
+            if let rawFailure = root["failure_reason"] as? String {
+                let trimmed = rawFailure.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    parsedFailureReason = trimmed
+                }
+            }
             if let timeBounds = root["time_bounds"] as? [String: Any] {
                 parsedTMinSource = (timeBounds["t_min_source"] as? String) ?? ""
                 parsedVerifiedOffline = (timeBounds["verified_offline"] as? Bool) ?? false
@@ -255,6 +263,7 @@ public struct EsperVerificationSummary {
         self.redactionMap = parsedRedactions
         self.durationSeconds = parsedDuration
         self.segmentCount = parsedSegCount
+        self.failureReason = parsedFailureReason
 
         let isIncomplete = report.isVerifiedIncomplete
         switch report.mediaClassification {

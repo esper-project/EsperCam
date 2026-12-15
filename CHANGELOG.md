@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 * Initial public repository release (`0.1.0`, `Esper v1` wire format).
-* Rust workspace (`crates/*`) implementing deterministic CBOR (`RFC 8949`), 86-leaf salted Merkle trees, 7-level GGM puncturable seed trees, rolling SHA-256 segment chains, `P-256 + ML-DSA-65` hybrid signatures (`0x0001` / `0x0002`), ISO BMFF/fMP4 and JPEG JUMBF packaging, lossless selective redaction, and standalone verification (`esper` CLI).
+* Rust workspace (`crates/*`) implementing deterministic CBOR (`RFC 8949`), 86-leaf salted Merkle trees, 7-level GGM puncturable seed trees, rolling SHA-256 segment chains, `P-256 + ML-DSA-65` hybrid signatures (`0x0001` / `0x0002`), ISO BMFF/fMP4 and JPEG JUMBF packaging, lossless selective JPEG photo redaction (with fail-closed video redaction placeholders), and standalone verification (`esper` CLI).
 * Deterministic Layer 1 physical telemetry (`esper-telemetry`, rule set `esper-l1-v1`) for Rear dual-camera epigeometry and Front TrueDepth 3D plane RANSAC, plus Python replay harness (`tools/lab/`).
 * Native iOS SDK and applications (`ios/EsperKit`, `ios/EsperCam`, `ios/EsperLab`) bridged via UniFFI (`EsperCore.xcframework`).
 * Normative RFC 8610 CDDL schemas, verification report JSON Schema, and `test-vectors/v1/` conformance suite (golden session + 22 negative tamper vectors).

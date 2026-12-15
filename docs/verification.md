@@ -16,7 +16,7 @@ cargo run -q -p esper-cli -- verify [--json] [--allow-test-roots] <FILE>
 
 * `--json`: Emit the machine-readable JSON report conforming to [docs/format/json-schema/verification-report.json](./format/json-schema/verification-report.json).
 * `--allow-test-roots`: Accept synthetic test root certificates (`ESPER-MOCK` / `cert_type = 0` or `255` / `t_min_token_type = 0`) and permit unverified App Attest envelopes as `UNKNOWN_UNTRUSTED`. Omit in production verification workflows.
-* **Note on redacted `.mp4` files:** `esper verify` currently passes `decoder = None` (FFmpeg desktop integration is planned), so verifying any redacted `.mp4` segment—including audio-only redactions (`--audio-slices`)—requires a platform `FrameDecoder` such as VideoToolbox in `EsperKit`. Unredacted `.mp4` and `.jpg` (both unredacted and tile-wiped) verify directly in the CLI.
+* **Note on `.mp4` verification:** Signed `.mp4` videos verify exact (`VERIFIED_EXACT` / `VERIFIED_INCOMPLETE`). Video/audio redaction in `0.1.0` is deferred as a future placeholder, while signed `.jpg` photos verify both unredacted and tile-wiped (`VERIFIED_REDACTED_EXACT`) directly in the CLI.
 
 ### `esper dump`
 
@@ -28,13 +28,13 @@ cargo run -q -p esper-cli -- dump test-vectors/v1/golden_session.mp4
 
 ### `esper redact`
 
-Redacts 1-based `8x8` spatial tiles (`1..=64`) on `.jpg` files and/or 0-based 50 ms audio slices (`0..19`) on `.mp4` files, rewriting the JUMBF manifest with a punctured GGM seed tree:
+Redacts 1-based `8x8` spatial tiles (`1..=64`) on `.jpg` photos, rewriting the `APP11` JUMBF manifest with a punctured GGM seed tree (`--segment`, `--audio-slices`, and `--guard-band` are reserved flags for future `.mp4` video support):
 
 ```bash
-cargo run -q -p esper-cli -- redact <INPUT> --output <OUTPUT> [--segment 1] [--tiles 1,2] [--audio-slices 0,1] [--guard-band]
+cargo run -q -p esper-cli -- redact <INPUT.jpg> --output <OUTPUT.jpg> --tiles 1,2
 ```
 
-> **Note:** MP4 video-tile redaction (`--tiles` on `.mp4`) requires a platform `SegmentReencoder` (`EsperKit`/VideoToolbox) and is not yet supported in the standalone CLI. JPEG `--tiles` wiping and MP4 `--audio-slices` muting work directly in the CLI.
+> **Note:** Editing and redaction in `0.1.0` are scoped to lossless `.jpg` photo tile wiping only. Passing `.mp4` video or audio slice inputs fails closed with an unsupported-media placeholder error (`Video redaction is not implemented in this MVP release`).
 
 ### `esper vectors gen`
 

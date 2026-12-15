@@ -229,8 +229,9 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
     private var isFinishing: Bool = false
     private var firstVideoPTS: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
+    private var videoReportTimeOffset: CMTime? = nil
     private var appendedVideoFrameCount: Int = 0
-    private var framesInCurrentSegment: Int = 0
+    private var pendingPlanarFrames: [(pts: CMTime, frame: PlanarFrame)] = []
     private var segmentIndex: UInt32 = 0
     private var lastPlanarFrame: PlanarFrame?
     private var initSegmentWritten: Bool = false
@@ -571,7 +572,16 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
         }
 
         if let vInput = videoInput, let adaptor = pixelBufferAdaptor, vInput.isReadyForMoreMediaData {
-            adaptor.append(pixelBuffer, withPresentationTime: pts)
+            guard adaptor.append(pixelBuffer, withPresentationTime: pts) else {
+                if writer.status == .failed, let err = writer.error {
+                    stateLock.lock()
+                    if _captureError == nil {
+                        _captureError = err
+                    }
+                    stateLock.unlock()
+                }
+                return
+            }
             lastVideoPTS = pts
             appendedVideoFrameCount += 1
             let spanSeconds = CMTimeSubtract(pts, firstVideoPTS).seconds
@@ -581,36 +591,28 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
                 stateLock.unlock()
             }
 
-            // Sample downscaled 64x64 planar frame at ~15Hz (every 2nd frame) for Layer 1 D_k tile digests (`pushSegmentFrame`),
-            // using the hardware presentation timestamp `pts` converted to host-clock nanoseconds.
-            if appendedVideoFrameCount == 1 || appendedVideoFrameCount % 2 == 0 {
-                let activeClock: CMClock? = {
-                    stateLock.lock()
-                    defer { stateLock.unlock() }
-                    return self.sourceClock
-                }()
-                let ptsNs = EsperCaptureController.extractHardwareTimestampNs(from: pts, sourceClock: activeClock)
-                    ?? (UInt64(appendedVideoFrameCount) * 1_000_000)
-                if let planar = EsperCaptureEngine.downscaledPlanarFrame(
-                    from: pixelBuffer,
-                    targetWidth: analysisWidth,
-                    targetHeight: analysisHeight,
-                    ptsNs: ptsNs
-                ) {
-                    stateLock.lock()
-                    lastPlanarFrame = planar
-                    framesInCurrentSegment += 1
-                    stateLock.unlock()
-                    do {
-                        try session.pushSegmentFrame(frame: planar)
-                    } catch {
-                        stateLock.lock()
-                        if _captureError == nil {
-                            _captureError = error
-                        }
-                        stateLock.unlock()
-                    }
+            // Downscale every appended frame to a 64x64 planar frame (normalized to 420v)
+            // and buffer it with its PTS so separable segment callbacks align with AVAssetWriter boundaries.
+            let activeClock: CMClock? = {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return self.sourceClock
+            }()
+            let ptsNs = EsperCaptureController.extractHardwareTimestampNs(from: pts, sourceClock: activeClock)
+                ?? (UInt64(appendedVideoFrameCount) * 1_000_000)
+            if let planar = EsperCaptureEngine.downscaledPlanarFrame(
+                from: pixelBuffer,
+                targetWidth: analysisWidth,
+                targetHeight: analysisHeight,
+                ptsNs: ptsNs
+            ) {
+                stateLock.lock()
+                lastPlanarFrame = planar
+                pendingPlanarFrames.append((pts: pts, frame: planar))
+                if pendingPlanarFrames.count > 300 {
+                    pendingPlanarFrames.removeFirst(pendingPlanarFrames.count - 300)
                 }
+                stateLock.unlock()
             }
         }
     }
@@ -774,13 +776,19 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
             let fragments = Self.extractMoofMdatFragments(from: segmentData)
             let videoTrackReport = segmentReport?.trackReports.first(where: { $0.mediaType == .video })
                 ?? segmentReport?.trackReports.first
+            let audioTrackReport = segmentReport?.trackReports.first(where: { $0.mediaType == .audio })
 
             var baseDurationMs: UInt16 = 1000
+            var videoDurSec: Double = 0
             var reportStartNs: UInt64 = 0
             var reportEndNs: UInt64 = 0
+            var hasValidVideoRange = false
+            var segStartTime: CMTime = .invalid
+            var segDurTime: CMTime = .invalid
             if let trackReport = videoTrackReport {
                 let durSec = trackReport.duration.seconds
                 if durSec.isFinite && durSec > 0 {
+                    videoDurSec = durSec
                     let ms = Int((durSec * 1000.0).rounded())
                     baseDurationMs = UInt16(clamping: max(1, ms))
                     let durNs = UInt64((durSec * 1_000_000_000.0).rounded())
@@ -791,6 +799,24 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
                         reportStartNs = startNs
                         reportEndNs = startNs &+ durNs
                     }
+                    if trackReport.earliestPresentationTimeStamp.isValid && trackReport.duration.isValid {
+                        if videoReportTimeOffset == nil && firstVideoPTS.isValid {
+                            let delta = CMTimeSubtract(trackReport.earliestPresentationTimeStamp, firstVideoPTS)
+                            videoReportTimeOffset = (delta.seconds.isFinite && abs(delta.seconds) <= 2.0) ? delta : .zero
+                        }
+                        let offset = videoReportTimeOffset ?? .zero
+                        hasValidVideoRange = true
+                        segStartTime = CMTimeSubtract(trackReport.earliestPresentationTimeStamp, offset)
+                        segDurTime = trackReport.duration
+                    }
+                }
+            }
+            if let audioReport = audioTrackReport {
+                let audioDurSec = audioReport.duration.seconds
+                if audioDurSec.isFinite && audioDurSec > 0 && audioDurSec > videoDurSec && (audioDurSec - videoDurSec) <= 0.5 {
+                    let effectiveDurSec = max(videoDurSec, audioDurSec)
+                    let ms = Int((effectiveDurSec * 1000.0).rounded())
+                    baseDurationMs = UInt16(clamping: max(1, ms))
                 }
             }
 
@@ -799,33 +825,63 @@ public final class EsperFmp4SegmentWriter: NSObject, AVAssetWriterDelegate {
                 segmentIndex += 1
                 let currentIdx = segmentIndex
 
-                // Guarantee at least 1 planar frame was fed into VideoTileAccumulator for this segment
-                if framesInCurrentSegment == 0 {
-                    if let last = lastPlanarFrame {
-                        // Honest frame drop policy: repeat previous planar frame with monotonic hardware timestamp
-                        let concealed = PlanarFrame(
-                            width: last.width,
-                            height: last.height,
-                            yPlane: last.yPlane,
-                            cbPlane: last.cbPlane,
-                            crPlane: last.crPlane,
-                            yStride: last.yStride,
-                            cStride: last.cStride,
-                            ptsNs: last.ptsNs + 1
-                        )
-                        lastPlanarFrame = concealed
+                let matchedFrames: [(pts: CMTime, frame: PlanarFrame)]
+                if hasValidVideoRange {
+                    let fragEnd: CMTime
+                    if fragCount == 1 {
+                        fragEnd = CMTimeAdd(segStartTime, segDurTime)
+                    } else {
+                        let fraction = Double(fragOffset + 1) / Double(fragCount)
+                        fragEnd = CMTimeAdd(segStartTime, CMTimeMultiplyByFloat64(segDurTime, multiplier: fraction))
+                    }
+                    let rawCutoff = CMTimeSubtract(fragEnd, CMTime(value: 1, timescale: 2000))
+                    let cutoff = (CMTimeCompare(rawCutoff, segStartTime) > 0) ? rawCutoff : fragEnd
+                    let splitIdx = pendingPlanarFrames.firstIndex(where: { CMTimeCompare($0.pts, cutoff) >= 0 })
+                        ?? pendingPlanarFrames.count
+                    matchedFrames = Array(pendingPlanarFrames.prefix(splitIdx))
+                    pendingPlanarFrames.removeFirst(splitIdx)
+                } else {
+                    let remainingFrags = fragCount - fragOffset
+                    let takeCount = (remainingFrags <= 1)
+                        ? pendingPlanarFrames.count
+                        : (pendingPlanarFrames.count / remainingFrags)
+                    matchedFrames = Array(pendingPlanarFrames.prefix(takeCount))
+                    pendingPlanarFrames.removeFirst(takeCount)
+                }
+
+                if !matchedFrames.isEmpty {
+                    for entry in matchedFrames {
                         do {
-                            try session.pushSegmentFrame(frame: concealed)
+                            try session.pushSegmentFrame(frame: entry.frame)
                         } catch {
                             if _captureError == nil {
                                 _captureError = error
                             }
                         }
-                        concealedFrameCount += 1
-                        hasConcealedFrames = true
                     }
+                } else if let last = lastPlanarFrame {
+                    // Honest frame drop policy: repeat previous planar frame with monotonic hardware timestamp
+                    let concealed = PlanarFrame(
+                        width: last.width,
+                        height: last.height,
+                        yPlane: last.yPlane,
+                        cbPlane: last.cbPlane,
+                        crPlane: last.crPlane,
+                        yStride: last.yStride,
+                        cStride: last.cStride,
+                        ptsNs: last.ptsNs + 1
+                    )
+                    lastPlanarFrame = concealed
+                    do {
+                        try session.pushSegmentFrame(frame: concealed)
+                    } catch {
+                        if _captureError == nil {
+                            _captureError = error
+                        }
+                    }
+                    concealedFrameCount += 1
+                    hasConcealedFrames = true
                 }
-                framesInCurrentSegment = 0
 
                 if encryptedCaptureURL != nil && sessionKey != nil {
                     appendEncryptedChunk(fragment)
@@ -1060,8 +1116,20 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         super.init()
     }
 
+    private static let fullToVideoY: [UInt8] = (0..<256).map { (y: Int) -> UInt8 in
+        UInt8((y * 219 + 127) / 255 + 16)
+    }
+
+    private static let fullToVideoC: [UInt8] = (0..<256).map { (c: Int) -> UInt8 in
+        let centered = c - 128
+        let roundTerm = centered >= 0 ? 127 : -127
+        let scaled = (centered * 224 + roundTerm) / 255 + 128
+        return UInt8(max(16, min(240, scaled)))
+    }
+
     /// Downscales a `CVPixelBuffer` directly to a compact 4:2:0 `PlanarFrame` (e.g., 64x64)
     /// in ~30 microseconds without copying full 1080p/4K planes across FFI (see docs/adr/ADR-001-shared-rust-core-uniffi.md).
+    /// Full-range (`420f`) buffers are normalized to video range (`420v`) via lookup tables so `DkTable` digests match H.264 decoder output.
     public static func downscaledPlanarFrame(
         from pixelBuffer: CVPixelBuffer,
         targetWidth: UInt32 = 64,
@@ -1071,6 +1139,12 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         let outW = Int(targetWidth)
         let outH = Int(targetHeight)
         guard outW > 0, outH > 0, outW % 2 == 0, outH % 2 == 0 else { return nil }
+
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let isFullRange = (
+            pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr8PlanarFullRange
+        )
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -1100,40 +1174,47 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
             let ySrc = yBase.assumingMemoryBound(to: UInt8.self)
             let uvSrc = uvBase.assumingMemoryBound(to: UInt8.self)
 
-            yData.withUnsafeMutableBytes { yRaw in
-                guard let yDst = yRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                for r in 0..<outH {
-                    let y0 = (r * srcH) / outH
-                    let y1 = min(srcH, max(y0 + 1, ((r + 1) * srcH) / outH))
-                    let syA = min(srcH - 1, y0 + (y1 - y0) / 4)
-                    let syB = min(srcH - 1, y0 + ((y1 - y0) * 3) / 4)
-                    let srcRowA = ySrc.advanced(by: syA * yStride)
-                    let srcRowB = ySrc.advanced(by: syB * yStride)
-                    let dstRow = yDst.advanced(by: r * outW)
-                    for c in 0..<outW {
-                        let x0 = (c * srcW) / outW
-                        let x1 = min(srcW, max(x0 + 1, ((c + 1) * srcW) / outW))
-                        let sxA = min(srcW - 1, x0 + (x1 - x0) / 4)
-                        let sxB = min(srcW - 1, x0 + ((x1 - x0) * 3) / 4)
-                        let sum = UInt16(srcRowA[sxA]) + UInt16(srcRowA[sxB]) + UInt16(srcRowB[sxA]) + UInt16(srcRowB[sxB])
-                        dstRow[c] = UInt8((sum + 2) >> 2)
+            Self.fullToVideoY.withUnsafeBufferPointer { yLut in
+                yData.withUnsafeMutableBytes { yRaw in
+                    guard let yDst = yRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    for r in 0..<outH {
+                        let y0 = (r * srcH) / outH
+                        let y1 = min(srcH, max(y0 + 1, ((r + 1) * srcH) / outH))
+                        let syA = min(srcH - 1, y0 + (y1 - y0) / 4)
+                        let syB = min(srcH - 1, y0 + ((y1 - y0) * 3) / 4)
+                        let srcRowA = ySrc.advanced(by: syA * yStride)
+                        let srcRowB = ySrc.advanced(by: syB * yStride)
+                        let dstRow = yDst.advanced(by: r * outW)
+                        for c in 0..<outW {
+                            let x0 = (c * srcW) / outW
+                            let x1 = min(srcW, max(x0 + 1, ((c + 1) * srcW) / outW))
+                            let sxA = min(srcW - 1, x0 + (x1 - x0) / 4)
+                            let sxB = min(srcW - 1, x0 + ((x1 - x0) * 3) / 4)
+                            let sum = UInt16(srcRowA[sxA]) + UInt16(srcRowA[sxB]) + UInt16(srcRowB[sxA]) + UInt16(srcRowB[sxB])
+                            let rawY = UInt8((sum + 2) >> 2)
+                            dstRow[c] = isFullRange ? yLut[Int(rawY)] : rawY
+                        }
                     }
                 }
             }
 
-            cbData.withUnsafeMutableBytes { cbRaw in
-                crData.withUnsafeMutableBytes { crRaw in
-                    guard let cbDst = cbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                          let crDst = crRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    for r in 0..<outChromaH {
-                        let suy = (r * uvH) / outChromaH
-                        let srcRow = uvSrc.advanced(by: suy * uvStride)
-                        let dstCbRow = cbDst.advanced(by: r * outChromaW)
-                        let dstCrRow = crDst.advanced(by: r * outChromaW)
-                        for c in 0..<outChromaW {
-                            let sux = (c * uvW) / outChromaW
-                            dstCbRow[c] = srcRow[sux * 2]
-                            dstCrRow[c] = srcRow[sux * 2 + 1]
+            Self.fullToVideoC.withUnsafeBufferPointer { cLut in
+                cbData.withUnsafeMutableBytes { cbRaw in
+                    crData.withUnsafeMutableBytes { crRaw in
+                        guard let cbDst = cbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let crDst = crRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for r in 0..<outChromaH {
+                            let suy = (r * uvH) / outChromaH
+                            let srcRow = uvSrc.advanced(by: suy * uvStride)
+                            let dstCbRow = cbDst.advanced(by: r * outChromaW)
+                            let dstCrRow = crDst.advanced(by: r * outChromaW)
+                            for c in 0..<outChromaW {
+                                let sux = (c * uvW) / outChromaW
+                                let rawCb = srcRow[sux * 2]
+                                let rawCr = srcRow[sux * 2 + 1]
+                                dstCbRow[c] = isFullRange ? cLut[Int(rawCb)] : rawCb
+                                dstCrRow[c] = isFullRange ? cLut[Int(rawCr)] : rawCr
+                            }
                         }
                     }
                 }
@@ -1152,41 +1233,48 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
             let cbSrc = cbBase.assumingMemoryBound(to: UInt8.self)
             let crSrc = crBase.assumingMemoryBound(to: UInt8.self)
 
-            yData.withUnsafeMutableBytes { yRaw in
-                guard let yDst = yRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                for r in 0..<outH {
-                    let y0 = (r * srcH) / outH
-                    let y1 = min(srcH, max(y0 + 1, ((r + 1) * srcH) / outH))
-                    let syA = min(srcH - 1, y0 + (y1 - y0) / 4)
-                    let syB = min(srcH - 1, y0 + ((y1 - y0) * 3) / 4)
-                    let srcRowA = ySrc.advanced(by: syA * yStride)
-                    let srcRowB = ySrc.advanced(by: syB * yStride)
-                    let dstRow = yDst.advanced(by: r * outW)
-                    for c in 0..<outW {
-                        let x0 = (c * srcW) / outW
-                        let x1 = min(srcW, max(x0 + 1, ((c + 1) * srcW) / outW))
-                        let sxA = min(srcW - 1, x0 + (x1 - x0) / 4)
-                        let sxB = min(srcW - 1, x0 + ((x1 - x0) * 3) / 4)
-                        let sum = UInt16(srcRowA[sxA]) + UInt16(srcRowA[sxB]) + UInt16(srcRowB[sxA]) + UInt16(srcRowB[sxB])
-                        dstRow[c] = UInt8((sum + 2) >> 2)
+            Self.fullToVideoY.withUnsafeBufferPointer { yLut in
+                yData.withUnsafeMutableBytes { yRaw in
+                    guard let yDst = yRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    for r in 0..<outH {
+                        let y0 = (r * srcH) / outH
+                        let y1 = min(srcH, max(y0 + 1, ((r + 1) * srcH) / outH))
+                        let syA = min(srcH - 1, y0 + (y1 - y0) / 4)
+                        let syB = min(srcH - 1, y0 + ((y1 - y0) * 3) / 4)
+                        let srcRowA = ySrc.advanced(by: syA * yStride)
+                        let srcRowB = ySrc.advanced(by: syB * yStride)
+                        let dstRow = yDst.advanced(by: r * outW)
+                        for c in 0..<outW {
+                            let x0 = (c * srcW) / outW
+                            let x1 = min(srcW, max(x0 + 1, ((c + 1) * srcW) / outW))
+                            let sxA = min(srcW - 1, x0 + (x1 - x0) / 4)
+                            let sxB = min(srcW - 1, x0 + ((x1 - x0) * 3) / 4)
+                            let sum = UInt16(srcRowA[sxA]) + UInt16(srcRowA[sxB]) + UInt16(srcRowB[sxA]) + UInt16(srcRowB[sxB])
+                            let rawY = UInt8((sum + 2) >> 2)
+                            dstRow[c] = isFullRange ? yLut[Int(rawY)] : rawY
+                        }
                     }
                 }
             }
 
-            cbData.withUnsafeMutableBytes { cbRaw in
-                crData.withUnsafeMutableBytes { crRaw in
-                    guard let cbDst = cbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                          let crDst = crRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    for r in 0..<outChromaH {
-                        let scy = (r * cH) / outChromaH
-                        let srcCbRow = cbSrc.advanced(by: scy * cbStride)
-                        let srcCrRow = crSrc.advanced(by: scy * crStride)
-                        let dstCbRow = cbDst.advanced(by: r * outChromaW)
-                        let dstCrRow = crDst.advanced(by: r * outChromaW)
-                        for c in 0..<outChromaW {
-                            let scx = (c * cW) / outChromaW
-                            dstCbRow[c] = srcCbRow[scx]
-                            dstCrRow[c] = srcCrRow[scx]
+            Self.fullToVideoC.withUnsafeBufferPointer { cLut in
+                cbData.withUnsafeMutableBytes { cbRaw in
+                    crData.withUnsafeMutableBytes { crRaw in
+                        guard let cbDst = cbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let crDst = crRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for r in 0..<outChromaH {
+                            let scy = (r * cH) / outChromaH
+                            let srcCbRow = cbSrc.advanced(by: scy * cbStride)
+                            let srcCrRow = crSrc.advanced(by: scy * crStride)
+                            let dstCbRow = cbDst.advanced(by: r * outChromaW)
+                            let dstCrRow = crDst.advanced(by: r * outChromaW)
+                            for c in 0..<outChromaW {
+                                let scx = (c * cW) / outChromaW
+                                let rawCb = srcCbRow[scx]
+                                let rawCr = srcCrRow[scx]
+                                dstCbRow[c] = isFullRange ? cLut[Int(rawCb)] : rawCb
+                                dstCrRow[c] = isFullRange ? cLut[Int(rawCr)] : rawCr
+                            }
                         }
                     }
                 }

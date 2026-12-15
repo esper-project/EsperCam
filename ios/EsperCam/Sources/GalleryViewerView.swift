@@ -211,24 +211,11 @@ public struct AssetFullScreenViewer: View {
     }
 
     private var activeRedactedUiTiles: Set<Int> {
-        guard let summary = summary else { return [] }
-        if isPhoto {
-            let bufTiles = summary.redactionMap.flatMap { $0.redactedTiles.map { Int($0) - 1 } }
-            return Set(bufTiles.map {
-                EsperTileOrientationMapper.bufferToUiIndex(bufIndex: $0, exifOrientation: photoExifOrientation)
-            })
-        }
-        if let seg = summary.redactionMap.first(where: { Int($0.segmentIndex) == currentSegment }) {
-            let bufTiles = seg.redactedTiles.map { Int($0) - 1 }
-            return Set(bufTiles.map {
-                EsperTileOrientationMapper.bufferToUiIndex(
-                    bufIndex: $0,
-                    transform: bufferTransform,
-                    bufferSize: bufferNaturalSize
-                )
-            })
-        }
-        return []
+        guard isPhoto, let summary = summary else { return [] }
+        let bufTiles = summary.redactionMap.flatMap { $0.redactedTiles.map { Int($0) - 1 } }
+        return Set(bufTiles.map {
+            EsperTileOrientationMapper.bufferToUiIndex(bufIndex: $0, exifOrientation: photoExifOrientation)
+        })
     }
 
     private var videoDisplayAspectRatio: CGFloat {
@@ -281,11 +268,6 @@ public struct AssetFullScreenViewer: View {
                         } else if let player = player {
                             VideoPlayer(player: player)
                                 .aspectRatio(videoDisplayAspectRatio, contentMode: .fit)
-                                .overlay {
-                                    if showRedactionOverlay && !activeRedactedUiTiles.isEmpty {
-                                        RedactionTileOverlayView(redactedTileIndices: activeRedactedUiTiles, oneBased: false)
-                                    }
-                                }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     } else if let errorMessage = errorMessage {
@@ -328,24 +310,6 @@ public struct AssetFullScreenViewer: View {
                     .padding(.horizontal, 12)
                 }
 
-                // Redaction Timeline (for redacted videos)
-                if let summary = summary, !summary.redactionMap.isEmpty, !isPhoto {
-                    RedactionTimelineView(
-                        totalSegments: Int(summary.segmentCount ?? UInt64(max(1, Int(ceil(summary.durationSeconds ?? 1))))),
-                        redactionMap: summary.redactionMap,
-                        currentSegmentIndex: currentSegment,
-                        onSelectSegment: { seg in
-                            currentSegment = seg
-                            player?.seek(
-                                to: CMTime(seconds: Double(seg - 1), preferredTimescale: 600),
-                                toleranceBefore: .zero,
-                                toleranceAfter: .zero
-                            )
-                        }
-                    )
-                    .padding(.horizontal, 14)
-                }
-
                 // Bottom Action Bar
                 HStack(spacing: 28) {
                     Button {
@@ -360,20 +324,21 @@ public struct AssetFullScreenViewer: View {
                     }
                     .disabled(mediaURL == nil)
 
-                    Button {
-                        player?.pause()
-                        showEditorSheet = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.title3)
-                            Text("Edit")
-                                .font(.caption2)
+                    if isPhoto {
+                        Button {
+                            showEditorSheet = true
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.title3)
+                                Text("Edit")
+                                    .font(.caption2)
+                            }
                         }
+                        .disabled(mediaURL == nil)
                     }
-                    .disabled(mediaURL == nil)
 
-                    if let summary = summary, !summary.redactionMap.isEmpty {
+                    if isPhoto, let summary = summary, !summary.redactionMap.isEmpty {
                         Button {
                             showRedactionOverlay.toggle()
                         } label: {
@@ -428,10 +393,9 @@ public struct AssetFullScreenViewer: View {
             }
         }
         .sheet(isPresented: $showEditorSheet) {
-            if let url = mediaURL {
+            if isPhoto, let url = mediaURL {
                 MediaEditorView(
                     sourceURL: url,
-                    isPhoto: isPhoto,
                     albumService: albumService,
                     storageManager: storageManager,
                     sourceAssetLocalId: resolvedAssetLocalId ?? asset?.localIdentifier ?? initialAssetLocalId,
@@ -445,9 +409,6 @@ public struct AssetFullScreenViewer: View {
                         self.currentSegment = 1
                         Task {
                             await self.refreshOrientationMetadata(for: newURL)
-                        }
-                        if !isPhoto {
-                            self.configurePlayer(for: newURL)
                         }
                         self.showEditorSheet = false
                     },
@@ -532,8 +493,7 @@ public struct AssetFullScreenViewer: View {
                 self.report = await EsperCore.verify(
                     at: resolvedURL,
                     allowTestRoots: allowDevTestRoots,
-                    verifyRedacted: true,
-                    decoder: EsperVideoFrameDecoder()
+                    verifyRedacted: true
                 )
             }
         } catch {

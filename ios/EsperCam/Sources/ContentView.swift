@@ -8,7 +8,6 @@ import EsperCapture
 import EsperSensors
 import EsperSecurity
 import EsperStorage
-import EsperEditing
 
 // MARK: - State Enums
 
@@ -547,8 +546,7 @@ public final class CaptureViewModel: ObservableObject {
             let report = await EsperCore.verify(
                 at: paths.finalizedURL,
                 allowTestRoots: isSimulator || allowDevTestRoots,
-                verifyRedacted: true,
-                decoder: EsperVideoFrameDecoder()
+                verifyRedacted: true
             )
             self.viewerMediaURL = paths.finalizedURL
             self.viewerAssetLocalId = savedAssetId
@@ -802,8 +800,7 @@ public final class CaptureViewModel: ObservableObject {
         let report = await EsperCore.verify(
             at: targetURL,
             allowTestRoots: isSimulator || allowDevTestRoots,
-            verifyRedacted: true,
-            decoder: EsperVideoFrameDecoder()
+            verifyRedacted: true
         )
         self.viewerMediaURL = targetURL
         self.viewerAssetLocalId = assetLocalId

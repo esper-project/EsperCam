@@ -64,6 +64,18 @@ public struct VerificationDetailsSheet: View {
                     DetailRow(label: "PQ Protection", value: report.pqProtection, systemImage: "lock.shield")
                     DetailRow(label: "Container File", value: mediaURL.lastPathComponent, systemImage: "doc")
                     DetailRow(label: "Manifest Device Model (Unsigned)", value: summary.deviceModel, systemImage: "iphone")
+                    if let reason = summary.failureReason, !reason.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Failure Reason", systemImage: "exclamationmark.octagon")
+                                .font(.subheadline)
+                                .foregroundStyle(.red)
+                            Text(reason)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
 
                 // Track 2: Hardware Identity & Time Bounds

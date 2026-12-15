@@ -22,8 +22,8 @@ pub enum RedactionError {
     #[error("Segment {0} is already punctured or missing seed")]
     MissingSeed(u32),
 
-    #[error("BMFF error: {0}")]
-    Bmff(#[from] esper_bmff::BmffError),
+    #[error("Unsupported media for redaction: {0}")]
+    UnsupportedMedia(String),
 
     #[error("JPEG wipe error: {0}")]
     Jpeg(#[from] esper_jpeg::WipeError),

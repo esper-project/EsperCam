@@ -679,11 +679,9 @@ dependencies = [
 name = "esper-redact"
 version = "0.1.0"
 dependencies = [
- "esper-bmff",
  "esper-crypto",
  "esper-jpeg",
  "esper-jumbf",
- "esper-l1",
  "esper-manifest",
  "esper-types",
  "thiserror",

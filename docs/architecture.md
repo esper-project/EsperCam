@@ -28,10 +28,10 @@ EsperCam structures media provenance into four layered commitments (`Esper v1`),
 
 ## 2. Selective Redaction Mechanics
 
-To redact specific tiles or audio slices without breaking provenance of untouched regions:
-1. **Information-theoretic removal:** Redacted JPEG MCU blocks have their DCT coefficients zeroed (`esper-jpeg/src/wipe.rs`); muted fMP4 audio slices are replaced with canonical silent/beep AAC-LC access units and remuxed (`esper-redact/src/audio.rs`).
+To redact specific spatial regions on signed `.jpg` photos in `0.1.0` without breaking provenance of untouched regions:
+1. **Information-theoretic removal:** Redacted JPEG MCU blocks have their DCT coefficients zeroed (`esper-jpeg/src/wipe.rs`). Video and audio fragment redaction (`esper-redact/src/video.rs`) is left as a fail-closed future placeholder in this MVP release.
 2. **GGM seed-tree puncturing (`esper-redact/src/puncture.rs`):** Instead of publishing the segment root seed, the manifest publishes only the minimal GGM covering nodes needed to re-derive salts for **unredacted** leaves. Salts for redacted leaves cannot be derived, preventing dictionary/rainbow guessing over low-entropy content.
-3. **Verification after redaction (`esper-verify`):** The verifier checks unredacted audio leaves against their disclosed salts, checks unredacted video/JPEG tile digests against the pre-redaction digests within deterministic codec tolerance bounds (`tau_Y`, `tau_C`, `tau_L1`), and reports `VERIFIED_REDACTED_EXACT` along with the exact `redaction_map`.
+3. **Verification after redaction (`esper-verify`):** For redacted JPEG photos, the verifier checks unredacted DCT coefficients against disclosed `DkTable` tile digests within JPEG tolerance bounds, and reports `VERIFIED_REDACTED_EXACT` along with `redaction_map`. (The verifier's `FrameDecoder` trait remains available for future video redaction verification.)
 
 ---
 
@@ -71,7 +71,6 @@ flowchart TD
     L4_VER --> L3_ATT
     L4_VER --> L2_TEL
     L4_RED --> L3_MAN
-    L4_RED --> L2_L1
     L4_NET --> L3_ATT
     L3_MAN --> L2_BMFF
     L3_MAN --> L2_JUM

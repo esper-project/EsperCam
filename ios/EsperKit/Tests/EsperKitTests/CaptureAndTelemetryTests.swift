@@ -309,32 +309,6 @@ final class CaptureAndTelemetryTests: XCTestCase {
             }
             XCTAssertEqual(seenBuffer.count, 64, "Mapping must be a full 64-tile permutation for EXIF orientation \(orientation)")
         }
-
-        let transforms: [CGAffineTransform] = [
-            .identity,
-            CGAffineTransform(rotationAngle: .pi / 2),
-            CGAffineTransform(rotationAngle: -.pi / 2),
-            CGAffineTransform(rotationAngle: .pi)
-        ]
-        for transform in transforms {
-            var seenBuffer = Set<Int>()
-            for uiIdx in 0..<64 {
-                let bufTile = EsperTileOrientationMapper.uiToBufferTile(
-                    uiIndex: uiIdx,
-                    transform: transform,
-                    bufferSize: CGSize(width: 1920, height: 1080)
-                )
-                let bufIdx = Int(bufTile.row) * 8 + Int(bufTile.col)
-                seenBuffer.insert(bufIdx)
-                let roundTrip = EsperTileOrientationMapper.bufferToUiIndex(
-                    bufIndex: bufIdx,
-                    transform: transform,
-                    bufferSize: CGSize(width: 1920, height: 1080)
-                )
-                XCTAssertEqual(roundTrip, uiIdx, "Video transform round-trip failed at UI index \(uiIdx)")
-            }
-            XCTAssertEqual(seenBuffer.count, 64)
-        }
     }
 
     func testMasterIndexResolvesIntactFmp4OverStrippedExport() throws {
@@ -354,7 +328,6 @@ final class CaptureAndTelemetryTests: XCTestCase {
 
         XCTAssertTrue(EsperStorageManager.fmp4ContainsMoof(at: fmp4URL))
         XCTAssertFalse(EsperStorageManager.fmp4ContainsMoof(at: nonFragURL))
-        XCTAssertEqual(EsperTileOrientationMapper.fmp4SegmentCount(at: fmp4URL), 2)
 
         storage.registerMaster(masterURL: fmp4URL, sessionId: "sess-1", assetLocalId: "ASSET-LOCAL-1")
         let resolved = storage.resolveMasterURL(for: nonFragURL, assetLocalId: "ASSET-LOCAL-1")
@@ -1995,7 +1968,6 @@ final class CaptureAndTelemetryTests: XCTestCase {
         try malicious.write(to: badUrl)
 
         XCTAssertFalse(EsperStorageManager.fmp4ContainsMoof(at: badUrl))
-        XCTAssertEqual(EsperTileOrientationMapper.fmp4SegmentCount(at: badUrl), 0)
 
         let extracted = EsperFmp4SegmentWriter.extractMoofMdatFragments(from: malicious)
         XCTAssertEqual(extracted.count, 1, "Fallback preserves input without trapping on overflowing size64")

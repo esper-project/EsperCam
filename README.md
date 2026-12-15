@@ -18,11 +18,11 @@
 |---|---|---|
 | Layer 1 Merkle & GGM seed-tree commitments | Implemented | 86-leaf salted Merkle trees, 7-level GGM seed trees, deterministic CBOR (`RFC 8949`) |
 | Layer 2 chain & hybrid `P-256 + ML-DSA-65` signatures | Implemented | Rolling SHA-256 segment chains; Suites `0x0001` (software PQ) and `0x0002` (`SecureEnclave.MLDSA65`) |
-| Selective redaction (`esper-redact`) | Implemented | GGM seed-tree puncturing, lossless JPEG DCT/MCU wipe, fMP4 audio muting & tile tolerance checks |
+| Selective redaction (`esper-redact`, `EsperEditing`) | Photo MVP / Video Deferred | GGM seed-tree puncturing and lossless JPEG DCT/MCU wipe implemented for photos; fMP4 video/audio redaction left as a fail-closed future placeholder |
 | Container packaging (`esper-bmff`, `esper-jpeg`, `esper-jumbf`) | Implemented | Top-level MP4 `uuid` boxes and chunked JPEG `APP11` markers (`ISO/IEC 19566-5`) |
 | Layer 1 physical telemetry (`esper-l1-v1`) | Implemented | Deterministic `f64` Rear MultiCam epigeometry & Front TrueDepth 3D RANSAC; replayed offline on 84 `iPhone 15` `EsperLab` bundles ([ADR-012](./docs/adr/ADR-012-stage3-holistic-l1-v1.md)) |
 | Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 22 negative tamper vectors (`test-vectors/v1/`) |
-| iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); live `EsperCam` capture pending device validation |
+| iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
 | Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
 | RFC 3161 TSA verification (`esper-attest`) | Partial | `TimeStampReq` DER builder & iOS HTTPS `PKIStatus` validation implemented; offline CMS signature & `TSTInfo.genTime` verification pending (`verified_offline: false`, `t_max: null`) |
 | Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |
@@ -98,7 +98,7 @@ EsperCam/
 │   ├── esper-jumbf/            # Minimal ISO/IEC 19566-5 JUMBF reader/writer
 │   ├── esper-manifest/         # Layer 3 manifest model, sidecar journal, compact/full export
 │   ├── esper-attest/           # App Attest CBOR parser, TSA request builder, trust store
-│   ├── esper-redact/           # Seed-tree puncturing, audio muting, JPEG wipe, fMP4 replacement
+│   ├── esper-redact/           # Seed-tree puncturing, lossless JPEG wipe, future video redaction placeholder
 │   ├── esper-verify/           # Verification state machine and JSON report builder
 │   ├── esper-net/              # Network client scaffold (TSA request re-export; OHTTP/Roughtime pending)
 │   ├── esper-ffi/              # UniFFI + C-ABI facade for mobile targets

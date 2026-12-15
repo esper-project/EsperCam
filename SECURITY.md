@@ -47,4 +47,4 @@ Include as much of the following as possible:
 * Physical "analog hole" attacks (capturing genuinely 3D staged scenes, physical sculptures, or stereoscopic displays that satisfy the physical depth bounds documented in [docs/threat-model.md](./docs/threat-model.md)).
 * Compromised device kernels or OS-level camera/sensor spoofing prior to framework ingestion.
 * Verification passes produced when `--allow-test-roots` / `allow_test_roots: true` is explicitly enabled.
-* Placeholder/scaffold components and `0.1.0` limits explicitly documented above (`services/blind-ca`, `crates/esper-net`, unauthenticated `moov` presentation boxes, unauthenticated redacted-JPEG container headers, and the pending X.509/CMS checks).
+* Placeholder/scaffold components and `0.1.0` limits explicitly documented above (`services/blind-ca`, `crates/esper-net`, deferred video/audio redaction placeholders in `crates/esper-redact/src/video.rs` and `EsperEditing`, unauthenticated `moov` presentation boxes, unauthenticated redacted-JPEG container headers, and the pending X.509/CMS checks).

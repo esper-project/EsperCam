@@ -51,28 +51,28 @@ enum Commands {
         file: PathBuf,
     },
 
-    /// Redact spatial tiles or audio slices in an Esper media file
+    /// Redact spatial tiles in a signed JPEG photo (.mp4 video/audio redaction is a deferred placeholder)
     Redact {
-        /// Path to input media file (.mp4 or .jpg)
+        /// Path to input media file (.jpg supported; .mp4 video redaction is not yet implemented)
         input: PathBuf,
 
         /// Path to output redacted media file
         #[arg(long, short)]
         output: PathBuf,
 
-        /// 1-based segment index (defaults to 1)
+        /// 1-based segment index (defaults to 1; reserved for future video support)
         #[arg(long, default_value = "1")]
         segment: u32,
 
-        /// 1-based tile numbers to blur or wipe (1..=64, e.g. --tiles 1,2,3)
+        /// 1-based tile numbers to wipe in JPEG photos (1..=64, e.g. --tiles 1,2,3)
         #[arg(long, value_delimiter = ',')]
         tiles: Vec<u8>,
 
-        /// 0-based audio slice indices to mute (0..19, e.g. --audio-slices 0,1)
+        /// 0-based audio slice indices (0..19; reserved for future video support)
         #[arg(long, value_delimiter = ',')]
         audio_slices: Vec<u8>,
 
-        /// Apply 8-pixel guard band
+        /// Apply 8-pixel guard band (reserved for future video support)
         #[arg(long)]
         guard_band: bool,
     },

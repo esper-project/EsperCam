@@ -5,7 +5,7 @@
 - **Applies to:** `crates/esper-verify`, `crates/esper-redact`, `ios/EsperKit/Sources/EsperEditing`, `crates/esper-cli`
 
 > [!NOTE]
-> **Implementation Status:** `esper-verify` (`FrameDecoder`) and `esper-redact` (`SegmentReencoder`) implement the platform-callback traits, and `ios/EsperKit/Sources/EsperEditing` implements them on iOS via VideoToolbox. `esper-cli` currently passes `decoder = None` / `reencoder = None` (FFmpeg desktop/server integration is planned and not yet implemented).
+> **Implementation Status:** `esper-verify` (`FrameDecoder`) and `esper-redact` (`SegmentReencoder`) retain the platform-callback traits as future protocol hooks. In the `0.1.0` MVP, interactive editing and redaction are scoped to lossless JPEG photos only (`EsperEditingManager.redactVideo` and `esper_redact::redact_video_segment` fail closed as placeholders, while iOS VideoToolbox video redaction and FFmpeg CLI video integration remain deferred).
 
 ---
 

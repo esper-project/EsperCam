@@ -1,73 +1,15 @@
 //! Adversarial empirical tests for esper-redact engine.
 //!
 //! Stress-tests:
-//! 1. AAC silence muting vs non-silent tampering
-//! 2. Seed-tree puncturing covering sets across multi-tile and multi-audio patterns
-//! 3. Guard-band 8px inset and expansion rules under adversarial geometry
-//! 4. Rejecting invalid redaction plan parameters
+//! 1. Seed-tree puncturing covering sets across multi-tile and multi-audio patterns
+//! 2. Guard-band 8px inset and expansion rules under adversarial geometry
+//! 3. Rejecting invalid redaction plan parameters and failing closed on video placeholders
 
 use esper_crypto::{compute_covering_nodes, derive_all_salts, derive_disclosed_salts};
-use esper_l1::AacAccessUnit;
-use esper_redact::audio::{
-    canonical_silent_aac, mute_aac_units, CANONICAL_SILENT_AAC_MONO, CANONICAL_SILENT_AAC_STEREO,
-};
 use esper_redact::plan::{
     compute_tile_insets, expand_guard_band_tiles, PixelBoundingBox, RedactionPlan,
     TileGuardBandInsets, TileId,
 };
-
-#[test]
-fn test_adversarial_aac_silent_units_strict_constants() {
-    let mono = canonical_silent_aac(1);
-    let stereo = canonical_silent_aac(2);
-
-    assert_eq!(mono, &CANONICAL_SILENT_AAC_MONO);
-    assert_eq!(stereo, &CANONICAL_SILENT_AAC_STEREO);
-    assert_eq!(mono.len(), 4);
-    assert_eq!(stereo.len(), 6);
-
-    // Verify channel element ID headers
-    // Mono: Single Channel Element ID_SCE = 0 (bits 0..2 = 000)
-    assert_eq!(mono[0] >> 5, 0);
-    // Stereo: Channel Pair Element ID_CPE = 1 (bits 0..2 = 001)
-    assert_eq!(stereo[0] >> 5, 1);
-}
-
-#[test]
-fn test_adversarial_aac_muting_preserves_unmuted_slices_and_replaces_muted() {
-    // Generate 40 AAC access units spanning 20 50ms slices (2 units per slice)
-    let mut units = Vec::new();
-    for i in 0..40 {
-        let pts = i * 25; // 0, 25, 50, 75, ...
-        units.push(AacAccessUnit::new(pts, vec![(i * 3 + 1) as u8; 100]));
-    }
-
-    // Mute slices 3 and 7 (PTS in [150..200) and [350..400))
-    let muted_slices = vec![3, 7];
-    let muted_units = mute_aac_units(&units, &muted_slices, 2);
-
-    assert_eq!(muted_units.len(), units.len());
-
-    for (orig, muted) in units.iter().zip(&muted_units) {
-        assert_eq!(orig.pts_ms, muted.pts_ms);
-        let slice_idx = (orig.pts_ms / 50) as u8;
-
-        if muted_slices.contains(&slice_idx) {
-            // Must be replaced with canonical stereo silence
-            assert_eq!(
-                muted.data,
-                CANONICAL_SILENT_AAC_STEREO.to_vec(),
-                "Muted slice {slice_idx} must have exact canonical silent AAC"
-            );
-        } else {
-            // Must be 100% bit-identical
-            assert_eq!(
-                muted.data, orig.data,
-                "Unmuted slice {slice_idx} must remain 100% bit-identical"
-            );
-        }
-    }
-}
 
 #[test]
 fn test_adversarial_puncturing_complex_pattern_covering_nodes() {
@@ -204,7 +146,7 @@ fn test_adversarial_plan_validation_edges() {
 }
 
 #[test]
-fn test_adversarial_redact_video_rejects_moov_before_ftyp() {
+fn test_video_redaction_placeholder_fails_closed() {
     struct NoopReencoder;
     impl esper_redact::video::SegmentReencoder for NoopReencoder {
         fn reencode(
@@ -217,26 +159,24 @@ fn test_adversarial_redact_video_rejects_moov_before_ftyp() {
         }
     }
 
-    // Crafted MP4 with moov(8) + free(8) + ftyp(20) + moof(8) + mdat(8)
     let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&20u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftypisommp42\x00\x00\x00\x00");
     mp4.extend_from_slice(&8u32.to_be_bytes());
     mp4.extend_from_slice(b"moov");
-    mp4.extend_from_slice(&8u32.to_be_bytes());
-    mp4.extend_from_slice(b"free");
-    mp4.extend_from_slice(&20u32.to_be_bytes());
-    mp4.extend_from_slice(b"ftyp");
-    mp4.extend_from_slice(b"isommp42\x00\x00\x00\x00");
-    mp4.extend_from_slice(&8u32.to_be_bytes());
-    mp4.extend_from_slice(b"moof");
-    mp4.extend_from_slice(&8u32.to_be_bytes());
-    mp4.extend_from_slice(b"mdat");
 
     let mut plan = RedactionPlan::new(1);
     plan.blurred_tiles = vec![TileId::new(0, 0)];
 
-    let err = esper_redact::redact_video_segment(&mp4, 1, &plan, &NoopReencoder).unwrap_err();
+    let err_seg = esper_redact::redact_video_segment(&mp4, 1, &plan, &NoopReencoder).unwrap_err();
     assert!(matches!(
-        err,
-        esper_redact::RedactionError::Bmff(esper_bmff::BmffError::MalformedFragment(_))
+        err_seg,
+        esper_redact::RedactionError::UnsupportedMedia(_)
+    ));
+
+    let err_facade = esper_redact::apply_redaction(&mp4, &plan, Some(&NoopReencoder)).unwrap_err();
+    assert!(matches!(
+        err_facade,
+        esper_redact::RedactionError::UnsupportedMedia(_)
     ));
 }

@@ -200,8 +200,7 @@ final class EsperKitTests: XCTestCase {
         let photosReport = await EsperCore.verify(
             at: photosURL,
             allowTestRoots: true,
-            verifyRedacted: true,
-            decoder: EsperVideoFrameDecoder()
+            verifyRedacted: true
         )
         XCTAssertTrue(photosReport.isVerifiedExact)
     }
@@ -942,32 +941,43 @@ final class EsperKitTests: XCTestCase {
         )
     }
 
-    func testVideoReencoderRejectsMismatchedPixelBufferDimensions() throws {
-        var smallPB: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            64,
-            64,
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            nil,
-            &smallPB
-        )
-        XCTAssertEqual(status, kCVReturnSuccess)
-        let pb = try XCTUnwrap(smallPB)
+    func testPhotoRedactionVerifiesRedactedExactAndVideoRedactionPlaceholderFailsClosed() async throws {
+        let storage = EsperStorageManager()
+        let paths = try storage.createSessionPaths()
+        defer { try? FileManager.default.removeItem(at: paths.sessionDirectory) }
 
-        let reencoder = EsperVideoSegmentReencoder()
-        var mask = [Bool](repeating: false, count: 64)
-        mask[0] = true
+        let photoURL = paths.sessionDirectory.appendingPathComponent("capture.jpg")
+        let redactedURL = paths.sessionDirectory.appendingPathComponent("redacted.jpg")
 
-        XCTAssertThrowsError(
-            try reencoder.applyTileRedaction(
-                to: pb,
-                tileMask: mask,
-                width: 128,
-                height: 128,
-                pixelBufferPool: nil,
-                scratch: TileBlurScratch()
-            )
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+
+        let engine = EsperCaptureEngine()
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+        let leaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: 1_000_000)
+        _ = try engine.capturePhoto(
+            signer: signer,
+            tMin: tMin,
+            outputURL: photoURL,
+            leaf0Cbor: leaf0,
+            rawJpegBytes: rawJpeg
         )
+
+        let editing = EsperEditingManager()
+        try editing.redactPhoto(sourceURL: photoURL, wipedTiles: [0, 1], outputURL: redactedURL)
+
+        let report = await EsperCore.verify(
+            at: redactedURL,
+            allowTestRoots: true,
+            verifyRedacted: true
+        )
+        XCTAssertEqual(report.authenticityStatus, "VERIFIED_REDACTED_EXACT")
+        XCTAssertTrue(report.isVerifiedRedactedExact)
+
+        let placeholderOutURL = paths.sessionDirectory.appendingPathComponent("video_redacted.mp4")
+        XCTAssertThrowsError(try editing.redactVideo(sourceURL: paths.finalizedURL, outputURL: placeholderOutURL)) { error in
+            XCTAssertEqual(error as? EsperEditingError, .videoRedactionNotImplemented)
+        }
     }
 }
