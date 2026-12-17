@@ -25,3 +25,4 @@ tools/lab/sessions/
 .swiftpm/
 ios/EsperKit/Frameworks/EsperCore.xcframework/
 LocalSigning.xcconfig
+web/pkg/

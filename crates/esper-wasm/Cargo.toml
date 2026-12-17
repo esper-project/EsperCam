@@ -1,0 +1,38 @@
+[package]
+name = "esper-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "WebAssembly bridge exposing offline EsperCam verification and JPEG redaction to browsers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "esper_wasm"
+
+[dependencies]
+esper-verify = { path = "../esper-verify" }
+esper-redact = { path = "../esper-redact" }
+esper-jpeg = { path = "../esper-jpeg" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+getrandom = { version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+esper-types = { path = "../esper-types" }
+esper-crypto = { path = "../esper-crypto" }
+esper-l1 = { path = "../esper-l1" }
+esper-l2 = { path = "../esper-l2" }
+esper-jumbf = { path = "../esper-jumbf" }
+esper-manifest = { path = "../esper-manifest" }
+esper-attest = { path = "../esper-attest" }
+hex.workspace = true
+
+[lints]
+workspace = true

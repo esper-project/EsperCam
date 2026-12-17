@@ -3,6 +3,9 @@
 [![CI](https://github.com/esper-project/EsperCam/actions/workflows/ci.yml/badge.svg)](https://github.com/esper-project/EsperCam/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Swift](https://img.shields.io/badge/swift-5.9%2B-blue.svg)](https://swift.org)
+[![Live Demo](https://img.shields.io/badge/demo-live%20browser%20verifier-22c55e.svg)](https://esper-project.github.io/EsperCam/)
+
+**[Try the interactive showcase & offline browser verifier →](https://esper-project.github.io/EsperCam/)** *(runs real `esper-verify` & `esper-redact` in WebAssembly — no install required)*
 
 **EsperCam** is an open-source camera app and offline verifier that cryptographically proves a photo or video was captured by a real camera—not AI-generated, tampered with, or photographed off a screen. It also enables redaction of sensitive regions of a signed photo (such as faces or license plates) while keeping a verifiable proof that the rest of the image is untouched.
 
@@ -24,6 +27,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Container packaging (`esper-bmff`, `esper-jpeg`, `esper-jumbf`) | Implemented | Top-level MP4 `uuid` boxes and chunked JPEG `APP11` markers (`ISO/IEC 19566-5`) |
 | Layer 1 physical telemetry (`esper-l1-v1`) | Implemented | Deterministic `f64` Rear MultiCam epigeometry & Front TrueDepth 3D RANSAC; replayed offline on 84 `iPhone 15` `EsperLab` bundles ([ADR-012](./docs/adr/ADR-012-stage3-holistic-l1-v1.md)) |
 | Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 22 negative tamper vectors (`test-vectors/v1/`) |
+| Browser showcase & WASM verifier (`esper-wasm`, `web/`) | Implemented | Static GitHub Pages showcase & client-side WebAssembly verifier/redactor ([live demo](https://esper-project.github.io/EsperCam/)) |
 | iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
 | Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
 | RFC 3161 TSA verification (`esper-attest`) | Implemented | Pure-Rust offline CMS `SignedData`, RFC 5816 `ESSCertIDv2`, X.509 chain verification against bundled public TSA roots (`--tsa-root` for custom anchors), `Final_Chain_Hash` `MessageImprint` binding, and RFC 9881/9882 `ML-DSA-44`/`65`/`87` support (`verified_offline`, `tsa_pq_protected`); Profile 2 Roughtime remains unimplemented |
@@ -88,7 +92,7 @@ See [docs/verification.md](./docs/verification.md) for all subcommands (`verify`
 
 ```text
 EsperCam/
-├── Cargo.toml                  # Rust workspace manifest (16 workspace members)
+├── Cargo.toml                  # Rust workspace manifest (17 workspace members)
 ├── crates/                     # Core Rust libraries and CLI
 │   ├── esper-types/            # Wire types, deterministic CBOR, domain tags, errors
 │   ├── esper-crypto/           # Salted Merkle trees, GGM seed trees, Ed25519 / P-256 / ML-DSA-65
@@ -104,6 +108,7 @@ EsperCam/
 │   ├── esper-verify/           # Verification state machine and JSON report builder
 │   ├── esper-net/              # Network client scaffold (TSA request re-export; OHTTP/Roughtime pending)
 │   ├── esper-ffi/              # UniFFI + C-ABI facade for mobile targets
+│   ├── esper-wasm/             # WebAssembly bindings for browser verification and JPEG redaction
 │   └── esper-cli/              # Command-line verifier, redactor, and conformance generator (esper)
 ├── docs/                       # Architecture, threat model, CLI guide, schemas, and ADRs
 ├── ios/                        # Xcode workspace (Esper.xcworkspace), EsperKit, EsperCam, EsperLab
@@ -111,7 +116,8 @@ EsperCam/
 ├── test-vectors/               # Golden session, 22 negative tamper vectors, scorecard vectors
 ├── tools/lab/                  # Python telemetry replay harness
 ├── tests/e2e/                  # Opaque-box E2E and repository hygiene test suite
-└── scripts/                    # XCFramework build and dependency layering checks
+├── web/                        # Interactive GitHub Pages showcase and offline WASM verifier
+└── scripts/                    # XCFramework build, WASM showcase build, sample prep, and dependency checks
 ```
 
 ---

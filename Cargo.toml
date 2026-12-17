@@ -16,6 +16,7 @@ members = [
     "crates/esper-net",
     "crates/esper-ffi",
     "crates/esper-cli",
+    "crates/esper-wasm",
     "services/blind-ca",
 ]
 

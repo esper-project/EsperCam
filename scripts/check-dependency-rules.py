@@ -34,6 +34,7 @@ LEVELS = {
     "esper-net": 4,
     "esper-ffi": 5,
     "esper-cli": 5,
+    "esper-wasm": 5,
     "blind-ca": 5,
 }
 
