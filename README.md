@@ -10,7 +10,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 
 > **Status: Experimental / Pre-Audit (`0.1.0`, wire format `Esper v1`)**
 >
-> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, redaction, and Layer 1 telemetry are implemented and tested, while Apple App Attest X.509 chain verification and RFC 3161 CMS timestamp verification remain incomplete in `crates/esper-attest`. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
+> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, offline RFC 3161 CMS timestamp verification, redaction, and Layer 1 telemetry are implemented and tested, while Apple App Attest X.509 chain verification remains incomplete in `crates/esper-attest`. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
 
 ---
 
@@ -26,7 +26,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 22 negative tamper vectors (`test-vectors/v1/`) |
 | iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
 | Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
-| RFC 3161 TSA verification (`esper-attest`) | Partial | `TimeStampReq` DER builder & iOS HTTPS `PKIStatus` validation implemented; offline CMS signature & `TSTInfo.genTime` verification pending (`verified_offline: false`, `t_max: null`) |
+| RFC 3161 TSA verification (`esper-attest`) | Implemented | Pure-Rust offline CMS `SignedData`, RFC 5816 `ESSCertIDv2`, X.509 chain verification against bundled public TSA roots (`--tsa-root` for custom anchors), `Final_Chain_Hash` `MessageImprint` binding, and RFC 9881/9882 `ML-DSA-44`/`65`/`87` support (`verified_offline`, `tsa_pq_protected`); Profile 2 Roughtime remains unimplemented |
 | Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |
 | Android & embedded Linux capture clients | Planned | Not implemented |
 
@@ -99,7 +99,7 @@ EsperCam/
 │   ├── esper-jpeg/             # Pure-Rust JPEG marker parser, APP11 JUMBF, DCT/MCU wipe
 │   ├── esper-jumbf/            # Minimal ISO/IEC 19566-5 JUMBF reader/writer
 │   ├── esper-manifest/         # Layer 3 manifest model, sidecar journal, compact/full export
-│   ├── esper-attest/           # App Attest CBOR parser, TSA request builder, trust store
+│   ├── esper-attest/           # App Attest CBOR parser, offline RFC 3161 CMS/X.509/ML-DSA TSA verifier, trust stores
 │   ├── esper-redact/           # Seed-tree puncturing, lossless JPEG wipe, future video redaction placeholder
 │   ├── esper-verify/           # Verification state machine and JSON report builder
 │   ├── esper-net/              # Network client scaffold (TSA request re-export; OHTTP/Roughtime pending)
