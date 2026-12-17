@@ -43,6 +43,7 @@ Crate dependencies flow strictly downward across six architectural levels, enfor
 flowchart TD
     L5_FFI["esper-ffi (UniFFI / C-ABI)"]
     L5_CLI["esper-cli (esper binary)"]
+    L5_WASM["esper-wasm (WebAssembly)"]
     L5_CA["blind-ca (scaffold)"]
 
     L4_RED["esper-redact"]
@@ -66,6 +67,8 @@ flowchart TD
     L5_FFI --> L4_RED
     L5_CLI --> L4_VER
     L5_CLI --> L4_RED
+    L5_WASM --> L4_VER
+    L5_WASM --> L4_RED
     L5_CA --> L0_TYP
     L4_VER --> L3_MAN
     L4_VER --> L3_ATT

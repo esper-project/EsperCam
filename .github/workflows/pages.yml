@@ -1,0 +1,81 @@
+name: Deploy Showcase (GitHub Pages)
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "crates/**"
+      - "web/**"
+      - "scripts/build-wasm.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "crates/**"
+      - "web/**"
+      - "scripts/build-wasm.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build WASM Showcase
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Matching wasm-bindgen-cli
+        run: |
+          WBG_VER="$(python3 -c '
+          import tomllib
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          for p in lock["package"]:
+              if p["name"] == "wasm-bindgen":
+                  print(p["version"])
+                  break
+          ')"
+          echo "Installing wasm-bindgen-cli ${WBG_VER}"
+          cargo install --locked wasm-bindgen-cli --version "$WBG_VER"
+
+      - name: Build WASM Bundle
+        run: ./scripts/build-wasm.sh
+
+      - name: Setup Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages Artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

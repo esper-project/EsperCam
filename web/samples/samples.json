@@ -1,0 +1,30 @@
+{
+  "is_demo_fixture": false,
+  "samples": {
+    "original": {
+      "path": "./samples/original.jpg",
+      "title": "Shot in EsperCam (Unedited)",
+      "caption": "Captured directly in the EsperCam iPhone app. At the shutter click, the app sealed the pixels, dual-camera 3D depth, and an offline timestamp inside this JPEG.",
+      "allow_test_roots": true,
+      "preset_redact_box": {
+        "label": "Auto-Redact Secret Code",
+        "x0": 0.22,
+        "y0": 0.56,
+        "x1": 0.58,
+        "y1": 0.72
+      }
+    },
+    "altered": {
+      "path": "./samples/altered.jpg",
+      "title": "Edited Outside EsperCam (Forgery Caught)",
+      "caption": "Drag the slider across the notebook. Someone opened the EsperCam photo in an external editor, changed ESP-007 to ESP-914, and copied the original Esper seal back onto the file—verification rejects it immediately.",
+      "allow_test_roots": true
+    },
+    "screen_spoof": {
+      "path": "./samples/screen_spoof.jpg",
+      "title": "Aimed EsperCam at a Monitor (Screen Spoof)",
+      "caption": "Someone opened the EsperCam app on an iPhone and photographed a paused YouTube video on a desktop monitor close-up so no screen borders show. The app signed the photo, yet its 3D depth check caught that the entire scene is a flat screen.",
+      "allow_test_roots": true
+    }
+  }
+}
