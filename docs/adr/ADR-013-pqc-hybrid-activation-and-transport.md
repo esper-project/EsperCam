@@ -32,7 +32,8 @@ Although Esper's Rust crates already verified FIPS 204 ML-DSA-65 and ADR-002 ori
    - Keep Profile 2 signers strictly ephemeral and wipe keys via `destroy()` / `deinit`.
 
 2. **Switch Default TSA Transport to HTTPS:**
-   - Change `EsperSecurityManager.defaultTSAURL` from `http://timestamp.digicert.com` (whose host only serves plaintext HTTP port 80 and drops HTTPS port 443) to `https://timestamp.sectigo.com` (keeping `https://freetsa.org/tsr` as fallback), inheriting OS-level `X25519MLKEM768` hybrid TLS 1.3 on iOS 26+.
+   - Move `EsperSecurityManager.defaultTSAURL` off plaintext HTTP (`http://timestamp.digicert.com`) to ATS-compliant HTTPS endpoints (`https://timestamp.acs.microsoft.com` primary, `https://zeitstempel.dfn.de` fallback, per ADR-008), inheriting OS-level `X25519MLKEM768` hybrid TLS 1.3 on iOS 26+.
+   - In `esper-attest`, support RFC 9881/9882 pure `ML-DSA-44`/`65`/`87` RFC 3161 `TimeStampToken` CMS and X.509 chain verification (`time_bounds.tsa_pq_protected = true`) alongside classical RSA/ECDSA TSAs until public TSAs deploy PQ certificates.
 
 3. **Explicitly Deferred / Non-Prioritized Primitives:**
    - **`AES-256-GCM` & `SHA-256` / `HMAC-SHA256`:** Retained (already $\ge 128$-bit post-quantum secure against Grover under NIST IR 8547).
