@@ -144,6 +144,7 @@ public struct EsperVerificationSummary {
     public let tMinSourceLabel: String
     public let tMinVerifiedOffline: Bool
     public let tMaxSource: String?
+    public let tsaPqProtected: Bool
 
     public let overallVerdict: String
     public let verdictCode: UInt8
@@ -173,9 +174,6 @@ public struct EsperVerificationSummary {
         var parsedDuration: Double?
         var parsedSegCount: UInt64?
         var parsedFailureReason: String? = nil
-        var parsedTMinSource = ""
-        var parsedVerifiedOffline = false
-        var parsedTMaxSource: String? = nil
 
         if let evalJson = report.telemetryEvalJson,
            let data = evalJson.data(using: .utf8),
@@ -224,26 +222,25 @@ public struct EsperVerificationSummary {
                     parsedFailureReason = trimmed
                 }
             }
-            if let timeBounds = root["time_bounds"] as? [String: Any] {
-                parsedTMinSource = (timeBounds["t_min_source"] as? String) ?? ""
-                parsedVerifiedOffline = (timeBounds["verified_offline"] as? Bool) ?? false
-                if let maxSrc = timeBounds["t_max_source"] as? String, !maxSrc.isEmpty {
-                    parsedTMaxSource = maxSrc
-                }
-            }
         }
 
-        self.tMaxSource = parsedTMaxSource
+        let maxSrcTrimmed = report.timeBounds.tMaxSource?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tMaxSource = (maxSrcTrimmed?.isEmpty == false) ? maxSrcTrimmed : nil
 
-        self.tMinVerifiedOffline = parsedVerifiedOffline
-        if parsedVerifiedOffline {
-            self.tMinSourceLabel = parsedTMinSource == "RFC3161_TSA"
+        let verifiedOffline = report.timeBounds.verifiedOffline
+        self.tMinVerifiedOffline = verifiedOffline
+        self.tsaPqProtected = report.timeBounds.tsaPqProtected
+        let tMinSrc = report.timeBounds.tMinSource
+        if verifiedOffline {
+            self.tMinSourceLabel = tMinSrc == "RFC3161_TSA"
                 ? "RFC 3161 Start"
-                : (parsedTMinSource.isEmpty ? "Verified Start" : parsedTMinSource)
-        } else if parsedTMinSource == "TEST_OFFLINE" {
+                : (tMinSrc.isEmpty ? "Verified Start" : tMinSrc)
+        } else if tMinSrc == "RFC3161_TSA" {
+            self.tMinSourceLabel = "RFC 3161 Start (Test / Unverified)"
+        } else if tMinSrc == "TEST_OFFLINE" {
             self.tMinSourceLabel = "Anchor Clock (Test / Unverified)"
-        } else if !parsedTMinSource.isEmpty {
-            self.tMinSourceLabel = "Anchor Clock (\(parsedTMinSource), Unverified)"
+        } else if !tMinSrc.isEmpty {
+            self.tMinSourceLabel = "Anchor Clock (\(tMinSrc), Unverified)"
         } else {
             self.tMinSourceLabel = "Anchor Clock (Unverified)"
         }

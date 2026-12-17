@@ -29,6 +29,10 @@ fn test_golden_session_verifies_exact() {
     );
     assert_eq!(report.segment_count, Some(5));
     assert_eq!(report.checkpoints_verified, Some(1));
+    assert_eq!(report.time_bounds.t_min, 1_700_000_000_000);
+    assert_eq!(report.time_bounds.t_max, Some(1_700_000_005_000));
+    assert!(report.time_bounds.tsa_pq_protected);
+    assert!(!report.time_bounds.verified_offline);
 
     let tel = report
         .telemetry_evaluation

@@ -1,11 +1,11 @@
 # ADR-008: Time Anchoring via RFC 3161 in Phase 1 with Roughtime in Profile 2
 
-- **Status:** Accepted (Partial)
-- **Date:** 2026-11-05
-- **Applies to:** `crates/esper-attest`, `crates/esper-l2`, `crates/esper-net`, `crates/esper-verify`
+- **Status:** Accepted (Phase 1 RFC 3161 Active; Profile 2 Roughtime Planned)
+- **Date:** 2026-11-05 (Updated 2026-12-17)
+- **Applies to:** `crates/esper-attest`, `crates/esper-l2`, `crates/esper-net`, `crates/esper-verify`, `crates/esper-ffi`, `ios/EsperKit`
 
 > [!NOTE]
-> **Implementation Status:** `TimeStampReq` DER encoding (`crates/esper-attest/src/tsa.rs`) and iOS HTTPS TSA requests (`EsperSecurity`) are implemented. Offline RFC 3161 CMS signature verification, `TSTInfo.genTime` parsing in `crates/esper-attest/src/time.rs`, and Profile 2 Roughtime support are not yet implemented.
+> **Implementation Status:** Full offline RFC 3161 CMS `SignedData`, RFC 5816 `SigningCertificateV2` (`ESSCertIDv2`, with legacy SHA-1 `ESSCertID` v1 rejected fail-closed), X.509 certificate-chain verification against bundled public TSA root CAs, deterministic `TSTInfo.genTime` parsing, strict `Final_Chain_Hash` `MessageImprint` verification, and RFC 9881/9882 pure `ML-DSA-44`/`65`/`87` verification (`tsa_pq_protected`) are implemented. iOS captures query Microsoft (`https://timestamp.acs.microsoft.com`, primary) and DFN-PKI (`https://zeitstempel.dfn.de`, fallback) over ATS HTTPS. Profile 2 Roughtime (`t_min_token_type = 0x02`) remains unimplemented.
 
 ---
 
@@ -54,16 +54,17 @@ Adopt **Option 3: RFC 3161 in Phase 1, Expanding to Roughtime in Profile 2**.
 ### Architecture & Protocol Rules
 
 1. **Lower Bound ($T_{\min}$):**
-   - At capture initialization, the client provides a signed time token embedded in `L2_Session_Anchor`:
-     - `t_min_token_type`: `0x01` (RFC 3161) or `0x02` (Roughtime).
-     - `t_min_time_token`: Raw DER bytes of the RFC 3161 `TimeStampToken` or Roughtime response.
-   - The token may be pre-cached within the preceding 24 hours to enable instant, 100% offline field capture.
-   - Verifier check: `capture_start_unix_ms` MUST satisfy:
+   - At capture initialization, the client provides a signed canonical DER `TimeStampToken` (`ContentInfo`) embedded in `L2_Session_Anchor`:
+     - `t_min_token_type`: `0x01` (RFC 3161) or `0x02` (Roughtime, reserved).
+     - `t_min_time_token`: Raw DER bytes of the RFC 3161 `TimeStampToken` (`ContentInfo`) unwrapped from HTTP `TimeStampResp`.
+   - The token is obtained with a random 32-byte SHA-256 challenge digest and may be pre-cached in Keychain for up to 22 hours (validated against `TSTInfo.genTime`) to enable offline field capture.
+   - Verifier check: parses the `TimeStampToken`, verifies CMS + ESS + X.509 chain against bundled WebPKI TSA roots (`allow_test_roots = false` never sets `verified_offline = true` for software test roots), and enforces:
      $$T_{\min} \le \text{capture\_start\_unix\_ms} \le T_{\min} + 24\text{ hours}$$
 2. **Upper Bound ($T_{\max}$):**
-   - After recording finishes, the client (or journalist receiving the file) submits the 32-byte `Final_Chain_Hash` to a public RFC 3161 TSA (via OHTTP in Profile 2).
-   - The returned RFC 3161 `TimeStampToken` is attached to the JUMBF container as `t_max_receipt`.
-   - Verifier check: Confirms the TSA signature covers `SHA256(Final_Chain_Hash)` and that $T_{\max} \ge T_{\min}$.
+   - After recording finishes, the client (or delayed sync queue) submits the 32-byte `Final_Chain_Hash` directly as `MessageImprint` (`(SHA-256, Final_Chain_Hash)` without double-hashing) to a public RFC 3161 TSA over HTTPS (`https://timestamp.acs.microsoft.com` primary, `https://zeitstempel.dfn.de` fallback).
+   - `esper_ffi::verify_tsa_response` unwraps `TimeStampResp` into the canonical DER `TimeStampToken` and verifies signature, root chain, and `MessageImprint` before persisting or attaching to the JUMBF / MP4 manifest as `t_max_receipt`.
+   - Verifier check: recomputes `Final_Chain_Hash` from the manifest chain, confirms `MessageImprint == Final_Chain_Hash`, verifies CMS (`RSA PKCS#1 v1.5`, `RSA-PSS`, `ECDSA P-256/P-384`, or RFC 9881/9882 `ML-DSA-44/65/87`) + ESS + X.509 chain validity at `genTime`, and checks $T_{\max} \ge T_{\min}$.
+   - Post-quantum reporting: `time_bounds.tsa_pq_protected` is `true` only when all verified TSA tokens use pure `ML-DSA` and `false` for classical `RSA`/`ECDSA` public TSAs.
 3. **Permanent Archival Validity:**
    - If both $T_{\min}$ and $T_{\max}$ fall within the signer certificate's validity interval ($[\text{notBefore}, \text{notAfter}]$) and the certificate was not revoked prior to $T_{\max}$, the recording verifies permanently, even 50 years into the future.
 

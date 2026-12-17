@@ -24,6 +24,7 @@ esper-manifest = { path = "../esper-manifest" }
 esper-jpeg = { path = "../esper-jpeg" }
 esper-verify = { path = "../esper-verify" }
 esper-redact = { path = "../esper-redact" }
+esper-attest = { path = "../esper-attest" }
 clap = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 hex.workspace = true

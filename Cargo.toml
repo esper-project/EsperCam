@@ -32,7 +32,14 @@ sha2 = "0.10"
 hmac = "0.12"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
 ml-dsa = "0.1"
+rsa = { version = "0.9", features = ["sha2"] }
+signature = "2.2"
+const-oid = "0.9"
+der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
+spki = "0.7"
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 minicbor = { version = "2.3", features = ["derive", "std"] }
 zeroize = { version = "1.8", features = ["derive"] }
 rand_core = "0.6"

@@ -115,7 +115,7 @@ fn build_redacted_test_session() -> (Vec<u8>, EsperManifest, [[u8; 24]; 64]) {
         CRYPTO_SUITE_P256_SW_MLDSA,
         1_700_000_000_000,
         1,
-        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00],
+        esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_pubkey,
         segment_roots[0],
         &signer,

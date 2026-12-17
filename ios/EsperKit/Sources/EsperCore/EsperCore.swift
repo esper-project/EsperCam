@@ -59,9 +59,32 @@ public enum EsperCore {
         try recoverSession(journalPath: journalURL.path, mediaPath: mediaURL.path)
     }
 
-    /// Builds a deterministic RFC 3161 TSA request for a 32-byte digest.
-    public static func buildTsaRequest(digest: Data) -> Data {
-        esper_ffiFFI_buildTsaRequest(digest: digest)
+    /// Builds a deterministic RFC 3161 `TimeStampReq` (DER) for a 32-byte SHA-256 digest.
+    public static func buildTsaRequest(digest: Data) throws -> Data {
+        try esper_ffiFFI_buildTsaRequest(digest: digest)
+    }
+
+    /// Parses an RFC 3161 `TimeStampResp` (DER), extracts the canonical `TimeStampToken` (`ContentInfo`),
+    /// and verifies its CMS signature, ESS signing-certificate hash, chain against trusted roots,
+    /// `MessageImprint` (when `expectedDigest` is provided), and `TSTInfo.genTime`.
+    public static func verifyTsaResponse(
+        respBytes: Data,
+        expectedDigest: Data?,
+        allowTestRoots: Bool = false
+    ) throws -> VerifiedTsaToken {
+        try _verifyTsaResponseCore(
+            respBytes: respBytes,
+            expectedDigest: expectedDigest,
+            allowTestRoots: allowTestRoots
+        )
+    }
+
+    /// Builds a deterministic software-mock ML-DSA-65 `TimeStampToken` (DER) for tests only.
+    public static func buildTestTsaToken(
+        digest: Data,
+        genTimeUnixMs: UInt64
+    ) throws -> Data {
+        try _buildTestTsaTokenMldsa65Core(digest: digest, genTimeUnixMs: genTimeUnixMs)
     }
 
     /// Captures a signed still photo bound to its `<= 128`-byte Layer 1 Leaf 0 payload.
@@ -73,9 +96,22 @@ public enum EsperCore {
         try _capturePhotoCore(input: input, signer: signer, tMin: tMin)
     }
 
-    /// Attaches a delayed RFC 3161 `T_max` receipt to a finalized fMP4 (`uuid`) or JPEG (`APP11`) file.
+    /// Attaches a delayed RFC 3161 `T_max` receipt (`TimeStampToken` DER) to a finalized fMP4 (`uuid`) or JPEG (`APP11`) file.
     public static func attachTmaxReceipt(at url: URL, receipt: Data) throws {
         try _attachTmaxReceiptCore(path: url.path, receipt: receipt)
+    }
+
+    /// Attaches a delayed RFC 3161 `T_max` receipt with explicit test-root policy (`allowTestRoots`).
+    public static func attachTmaxReceiptWithOptions(
+        at url: URL,
+        receipt: Data,
+        allowTestRoots: Bool
+    ) throws {
+        try _attachTmaxReceiptWithOptionsCore(
+            path: url.path,
+            receipt: receipt,
+            allowTestRoots: allowTestRoots
+        )
     }
 
     /// Computes `Final_Chain_Hash` from an `.mp4` or `.jpg` container's embedded manifest.
@@ -105,6 +141,33 @@ private func _capturePhotoCore(
 
 private func _attachTmaxReceiptCore(path: String, receipt: Data) throws {
     try attachTmaxReceipt(path: path, receipt: receipt)
+}
+
+private func _attachTmaxReceiptWithOptionsCore(
+    path: String,
+    receipt: Data,
+    allowTestRoots: Bool
+) throws {
+    try attachTmaxReceiptWithOptions(path: path, receipt: receipt, allowTestRoots: allowTestRoots)
+}
+
+private func _verifyTsaResponseCore(
+    respBytes: Data,
+    expectedDigest: Data?,
+    allowTestRoots: Bool
+) throws -> VerifiedTsaToken {
+    try verifyTsaResponse(
+        respBytes: respBytes,
+        expectedDigest: expectedDigest,
+        allowTestRoots: allowTestRoots
+    )
+}
+
+private func _buildTestTsaTokenMldsa65Core(
+    digest: Data,
+    genTimeUnixMs: UInt64
+) throws -> Data {
+    try buildTestTsaTokenMldsa65(digest: digest, genTimeUnixMs: genTimeUnixMs)
 }
 
 private func _extractFinalChainHashCore(mediaBytes: Data) throws -> Data {
@@ -311,9 +374,12 @@ extension SessionConfig {
     }
 }
 
-private func esper_ffiFFI_buildTsaRequest(digest: Data) -> Data {
-    buildTsaRequest(digest: digest)
+private func esper_ffiFFI_buildTsaRequest(digest: Data) throws -> Data {
+    try buildTsaRequest(digest: digest)
 }
+
+extension TimeBoundsInfo: @unchecked Sendable {}
+extension VerifiedTsaToken: @unchecked Sendable {}
 
 extension Leaf0EvalReport: @unchecked Sendable {}
 extension DecodedLeaf0Report: @unchecked Sendable {}

@@ -32,6 +32,13 @@ struct EsperCamApp: App {
     /// test tokens) and drains any queued `T_max` receipts via shared Keychain / `EsperStorageManager` state.
     private func refreshTimeTokens() async {
         await securityManager.prefetchTMinIfNeeded(isTestMode: false)
-        await storageManager.processPendingTMaxQueue(securityManager: securityManager)
+        let upgraded = await storageManager.processPendingTMaxQueue(securityManager: securityManager)
+        if upgraded > 0 {
+            NotificationCenter.default.post(name: .esperTMaxQueueUpgraded, object: nil)
+        }
     }
+}
+
+extension Notification.Name {
+    static let esperTMaxQueueUpgraded = Notification.Name("EsperTMaxQueueUpgraded")
 }

@@ -88,6 +88,11 @@ public struct VerificationDetailsSheet: View {
                         value: tMaxValueText,
                         systemImage: "clock.badge.checkmark"
                     )
+                    DetailRow(
+                        label: "TSA Crypto",
+                        value: tsaCryptoLabel,
+                        systemImage: "key.radiowaves.forward"
+                    )
                 }
 
                 // Track 3: Layer 1 Physical Telemetry (esper-l1-v1)
@@ -311,12 +316,28 @@ public struct VerificationDetailsSheet: View {
 
     private var tMaxValueText: String {
         if let tMax = report.tMax {
-            return formatTimestamp(tMax)
+            let formatted = formatTimestamp(tMax)
+            return summary.tMinVerifiedOffline ? formatted : "\(formatted) (Test / Unverified)"
         }
         if let source = summary.tMaxSource, !source.isEmpty {
             return "Attached (\(source), Offline Verification Pending)"
         }
         return "Pending (Offline Queue)"
+    }
+
+    private var tsaCryptoLabel: String {
+        if summary.tsaPqProtected {
+            return summary.tMinVerifiedOffline
+                ? "Post-Quantum (ML-DSA)"
+                : "Post-Quantum (ML-DSA, Test Root)"
+        }
+        if summary.tMinVerifiedOffline {
+            return "Classical (RSA / ECDSA)"
+        }
+        if report.tMax != nil || summary.tMinSourceLabel.contains("RFC 3161") {
+            return "Classical (RSA / ECDSA, Test Root)"
+        }
+        return "Unverified"
     }
 
     private var headerSubtitle: String {

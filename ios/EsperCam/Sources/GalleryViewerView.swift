@@ -373,6 +373,16 @@ public struct AssetFullScreenViewer: View {
         .task {
             await loadAndVerify()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .esperTMaxQueueUpgraded)) { _ in
+            guard let url = mediaURL else { return }
+            Task {
+                self.report = await EsperCore.verify(
+                    at: url,
+                    allowTestRoots: allowDevTestRoots,
+                    verifyRedacted: true
+                )
+            }
+        }
         .onDisappear {
             detachPlayerObserver()
             player?.pause()

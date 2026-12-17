@@ -3020,6 +3020,120 @@ public func FfiConverterTypeTileId_lower(_ value: TileId) -> RustBuffer {
 }
 
 
+public struct TimeBoundsInfo {
+    public var tMin: UInt64
+    public var tMinIso: String?
+    public var tMinSource: String
+    public var tMax: UInt64?
+    public var tMaxIso: String?
+    public var tMaxSource: String?
+    public var verifiedOffline: Bool
+    public var tsaPqProtected: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tMin: UInt64, tMinIso: String?, tMinSource: String, tMax: UInt64?, tMaxIso: String?, tMaxSource: String?, verifiedOffline: Bool, tsaPqProtected: Bool) {
+        self.tMin = tMin
+        self.tMinIso = tMinIso
+        self.tMinSource = tMinSource
+        self.tMax = tMax
+        self.tMaxIso = tMaxIso
+        self.tMaxSource = tMaxSource
+        self.verifiedOffline = verifiedOffline
+        self.tsaPqProtected = tsaPqProtected
+    }
+}
+
+
+
+extension TimeBoundsInfo: Equatable, Hashable {
+    public static func ==(lhs: TimeBoundsInfo, rhs: TimeBoundsInfo) -> Bool {
+        if lhs.tMin != rhs.tMin {
+            return false
+        }
+        if lhs.tMinIso != rhs.tMinIso {
+            return false
+        }
+        if lhs.tMinSource != rhs.tMinSource {
+            return false
+        }
+        if lhs.tMax != rhs.tMax {
+            return false
+        }
+        if lhs.tMaxIso != rhs.tMaxIso {
+            return false
+        }
+        if lhs.tMaxSource != rhs.tMaxSource {
+            return false
+        }
+        if lhs.verifiedOffline != rhs.verifiedOffline {
+            return false
+        }
+        if lhs.tsaPqProtected != rhs.tsaPqProtected {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tMin)
+        hasher.combine(tMinIso)
+        hasher.combine(tMinSource)
+        hasher.combine(tMax)
+        hasher.combine(tMaxIso)
+        hasher.combine(tMaxSource)
+        hasher.combine(verifiedOffline)
+        hasher.combine(tsaPqProtected)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTimeBoundsInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TimeBoundsInfo {
+        return
+            try TimeBoundsInfo(
+                tMin: FfiConverterUInt64.read(from: &buf), 
+                tMinIso: FfiConverterOptionString.read(from: &buf), 
+                tMinSource: FfiConverterString.read(from: &buf), 
+                tMax: FfiConverterOptionUInt64.read(from: &buf), 
+                tMaxIso: FfiConverterOptionString.read(from: &buf), 
+                tMaxSource: FfiConverterOptionString.read(from: &buf), 
+                verifiedOffline: FfiConverterBool.read(from: &buf), 
+                tsaPqProtected: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TimeBoundsInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.tMin, into: &buf)
+        FfiConverterOptionString.write(value.tMinIso, into: &buf)
+        FfiConverterString.write(value.tMinSource, into: &buf)
+        FfiConverterOptionUInt64.write(value.tMax, into: &buf)
+        FfiConverterOptionString.write(value.tMaxIso, into: &buf)
+        FfiConverterOptionString.write(value.tMaxSource, into: &buf)
+        FfiConverterBool.write(value.verifiedOffline, into: &buf)
+        FfiConverterBool.write(value.tsaPqProtected, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTimeBoundsInfo_lift(_ buf: RustBuffer) throws -> TimeBoundsInfo {
+    return try FfiConverterTypeTimeBoundsInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTimeBoundsInfo_lower(_ value: TimeBoundsInfo) -> RustBuffer {
+    return FfiConverterTypeTimeBoundsInfo.lower(value)
+}
+
+
 public struct TimeToken {
     public var tokenType: UInt8
     public var bytes: Data
@@ -3094,6 +3208,7 @@ public struct VerificationReport {
     public var pqProtection: String
     public var tMin: UInt64?
     public var tMax: UInt64?
+    public var timeBounds: TimeBoundsInfo
     public var completeness: String
     public var overallVerdict: String
     public var ruleSetId: String
@@ -3107,7 +3222,7 @@ public struct VerificationReport {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(authenticityStatus: String, hardwareTrustRoot: String, identityMode: String, cryptoSuite: String, pqProtection: String, tMin: UInt64?, tMax: UInt64?, completeness: String, overallVerdict: String, ruleSetId: String, deviceModel: String, physicalContextSummary: String, latestLeaf0: DecodedLeaf0Report?, leaf0SummaryJson: String?, segmentLeaf0Json: String?, telemetryEvalJson: String?, reportJson: String) {
+    public init(authenticityStatus: String, hardwareTrustRoot: String, identityMode: String, cryptoSuite: String, pqProtection: String, tMin: UInt64?, tMax: UInt64?, timeBounds: TimeBoundsInfo, completeness: String, overallVerdict: String, ruleSetId: String, deviceModel: String, physicalContextSummary: String, latestLeaf0: DecodedLeaf0Report?, leaf0SummaryJson: String?, segmentLeaf0Json: String?, telemetryEvalJson: String?, reportJson: String) {
         self.authenticityStatus = authenticityStatus
         self.hardwareTrustRoot = hardwareTrustRoot
         self.identityMode = identityMode
@@ -3115,6 +3230,7 @@ public struct VerificationReport {
         self.pqProtection = pqProtection
         self.tMin = tMin
         self.tMax = tMax
+        self.timeBounds = timeBounds
         self.completeness = completeness
         self.overallVerdict = overallVerdict
         self.ruleSetId = ruleSetId
@@ -3151,6 +3267,9 @@ extension VerificationReport: Equatable, Hashable {
             return false
         }
         if lhs.tMax != rhs.tMax {
+            return false
+        }
+        if lhs.timeBounds != rhs.timeBounds {
             return false
         }
         if lhs.completeness != rhs.completeness {
@@ -3194,6 +3313,7 @@ extension VerificationReport: Equatable, Hashable {
         hasher.combine(pqProtection)
         hasher.combine(tMin)
         hasher.combine(tMax)
+        hasher.combine(timeBounds)
         hasher.combine(completeness)
         hasher.combine(overallVerdict)
         hasher.combine(ruleSetId)
@@ -3222,6 +3342,7 @@ public struct FfiConverterTypeVerificationReport: FfiConverterRustBuffer {
                 pqProtection: FfiConverterString.read(from: &buf), 
                 tMin: FfiConverterOptionUInt64.read(from: &buf), 
                 tMax: FfiConverterOptionUInt64.read(from: &buf), 
+                timeBounds: FfiConverterTypeTimeBoundsInfo.read(from: &buf), 
                 completeness: FfiConverterString.read(from: &buf), 
                 overallVerdict: FfiConverterString.read(from: &buf), 
                 ruleSetId: FfiConverterString.read(from: &buf), 
@@ -3243,6 +3364,7 @@ public struct FfiConverterTypeVerificationReport: FfiConverterRustBuffer {
         FfiConverterString.write(value.pqProtection, into: &buf)
         FfiConverterOptionUInt64.write(value.tMin, into: &buf)
         FfiConverterOptionUInt64.write(value.tMax, into: &buf)
+        FfiConverterTypeTimeBoundsInfo.write(value.timeBounds, into: &buf)
         FfiConverterString.write(value.completeness, into: &buf)
         FfiConverterString.write(value.overallVerdict, into: &buf)
         FfiConverterString.write(value.ruleSetId, into: &buf)
@@ -3269,6 +3391,88 @@ public func FfiConverterTypeVerificationReport_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeVerificationReport_lower(_ value: VerificationReport) -> RustBuffer {
     return FfiConverterTypeVerificationReport.lower(value)
+}
+
+
+public struct VerifiedTsaToken {
+    public var tokenDer: Data
+    public var genTimeUnixMs: UInt64
+    public var genTimeIso: String
+    public var tsaPqProtected: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tokenDer: Data, genTimeUnixMs: UInt64, genTimeIso: String, tsaPqProtected: Bool) {
+        self.tokenDer = tokenDer
+        self.genTimeUnixMs = genTimeUnixMs
+        self.genTimeIso = genTimeIso
+        self.tsaPqProtected = tsaPqProtected
+    }
+}
+
+
+
+extension VerifiedTsaToken: Equatable, Hashable {
+    public static func ==(lhs: VerifiedTsaToken, rhs: VerifiedTsaToken) -> Bool {
+        if lhs.tokenDer != rhs.tokenDer {
+            return false
+        }
+        if lhs.genTimeUnixMs != rhs.genTimeUnixMs {
+            return false
+        }
+        if lhs.genTimeIso != rhs.genTimeIso {
+            return false
+        }
+        if lhs.tsaPqProtected != rhs.tsaPqProtected {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tokenDer)
+        hasher.combine(genTimeUnixMs)
+        hasher.combine(genTimeIso)
+        hasher.combine(tsaPqProtected)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVerifiedTsaToken: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VerifiedTsaToken {
+        return
+            try VerifiedTsaToken(
+                tokenDer: FfiConverterData.read(from: &buf), 
+                genTimeUnixMs: FfiConverterUInt64.read(from: &buf), 
+                genTimeIso: FfiConverterString.read(from: &buf), 
+                tsaPqProtected: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: VerifiedTsaToken, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.tokenDer, into: &buf)
+        FfiConverterUInt64.write(value.genTimeUnixMs, into: &buf)
+        FfiConverterString.write(value.genTimeIso, into: &buf)
+        FfiConverterBool.write(value.tsaPqProtected, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedTsaToken_lift(_ buf: RustBuffer) throws -> VerifiedTsaToken {
+    return try FfiConverterTypeVerifiedTsaToken.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedTsaToken_lower(_ value: VerifiedTsaToken) -> RustBuffer {
+    return FfiConverterTypeVerifiedTsaToken.lower(value)
 }
 
 
@@ -4003,6 +4207,14 @@ public func attachTmaxReceipt(path: String, receipt: Data)throws  {try rustCallW
     )
 }
 }
+public func attachTmaxReceiptWithOptions(path: String, receipt: Data, allowTestRoots: Bool)throws  {try rustCallWithError(FfiConverterTypeEsperError.lift) {
+    uniffi_esper_ffi_fn_func_attach_tmax_receipt_with_options(
+        FfiConverterString.lower(path),
+        FfiConverterData.lower(receipt),
+        FfiConverterBool.lower(allowTestRoots),$0
+    )
+}
+}
 public func buildSyntheticPhoto(width: UInt32, height: UInt32) -> Data {
     return try!  FfiConverterData.lift(try! rustCall() {
     uniffi_esper_ffi_fn_func_build_synthetic_photo(
@@ -4011,8 +4223,20 @@ public func buildSyntheticPhoto(width: UInt32, height: UInt32) -> Data {
     )
 })
 }
-public func buildTsaRequest(digest: Data) -> Data {
-    return try!  FfiConverterData.lift(try! rustCall() {
+/**
+ * Builds a deterministic software-mock ML-DSA-65 `TimeStampToken` (DER) for testing only.
+ * Production verifiers (`allow_test_roots = false`) always reject tokens signed by this key.
+ */
+public func buildTestTsaTokenMldsa65(digest: Data, genTimeUnixMs: UInt64)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+    uniffi_esper_ffi_fn_func_build_test_tsa_token_mldsa65(
+        FfiConverterData.lower(digest),
+        FfiConverterUInt64.lower(genTimeUnixMs),$0
+    )
+})
+}
+public func buildTsaRequest(digest: Data)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
     uniffi_esper_ffi_fn_func_build_tsa_request(
         FfiConverterData.lower(digest),$0
     )
@@ -4121,6 +4345,15 @@ public func verifyMediaBytes(bytes: Data, options: VerifyOptions, decoder: Frame
     )
 })
 }
+public func verifyTsaResponse(respBytes: Data, expectedDigest: Data?, allowTestRoots: Bool)throws  -> VerifiedTsaToken {
+    return try  FfiConverterTypeVerifiedTsaToken.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+    uniffi_esper_ffi_fn_func_verify_tsa_response(
+        FfiConverterData.lower(respBytes),
+        FfiConverterOptionData.lower(expectedDigest),
+        FfiConverterBool.lower(allowTestRoots),$0
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -4143,10 +4376,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_esper_ffi_checksum_func_attach_tmax_receipt() != 54661) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_esper_ffi_checksum_func_attach_tmax_receipt_with_options() != 35236) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_esper_ffi_checksum_func_build_synthetic_photo() != 43493) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_build_tsa_request() != 21468) {
+    if (uniffi_esper_ffi_checksum_func_build_test_tsa_token_mldsa65() != 29897) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_esper_ffi_checksum_func_build_tsa_request() != 57887) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_func_capture_photo() != 21677) {
@@ -4186,6 +4425,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_func_verify_media_bytes() != 44220) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_esper_ffi_checksum_func_verify_tsa_response() != 50061) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_method_capturesession_on_init_segment() != 18787) {

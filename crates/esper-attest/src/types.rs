@@ -45,6 +45,7 @@ pub struct TimeBoundsReport {
     pub t_max_iso: Option<String>,
     pub t_max_source: Option<String>,
     pub verified_offline: bool,
+    pub tsa_pq_protected: bool,
 }
 
 #[derive(Debug, Clone)]

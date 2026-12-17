@@ -1,7 +1,7 @@
 use crate::report::{AuthenticityStatus, CompletenessStatus, RedactionSummary, VerificationReport};
 use esper_attest::{
-    verify_time_bounds_with_options, HardwareTrustRoot, IdentityMode, PqProtection,
-    TimeBoundsReport, TrustStore,
+    HardwareTrustRoot, IdentityMode, PqProtection, TimeBoundsInput, TimeBoundsReport, TrustStore,
+    TrustVerification,
 };
 use esper_bmff::{extract_esper_uuid, Fmp4Index};
 use esper_crypto::{derive_all_salts, leaf_hash, node_hash, perfect_tree_64, rfc6962_tree_20};
@@ -56,8 +56,17 @@ pub fn verify_session_with_decoder(
     allow_test_roots: bool,
     decoder: Option<&dyn FrameDecoder>,
 ) -> VerificationReport {
+    let trust_store = TrustStore::new(allow_test_roots);
+    verify_session_with_trust_store(media_bytes, &trust_store, decoder)
+}
+
+pub fn verify_session_with_trust_store(
+    media_bytes: &[u8],
+    trust_store: &TrustStore,
+    decoder: Option<&dyn FrameDecoder>,
+) -> VerificationReport {
     if media_bytes.starts_with(&[0xFF, 0xD8]) {
-        return verify_jpeg_session(media_bytes, allow_test_roots);
+        return verify_jpeg_session_with_trust_store(media_bytes, trust_store);
     }
 
     // 1. Locate top-level Esper UUID box
@@ -99,7 +108,7 @@ pub fn verify_session_with_decoder(
         }
     };
 
-    verify_manifest_and_media_with_decoder(&manifest, media_bytes, allow_test_roots, decoder)
+    verify_manifest_and_media_with_trust_store(&manifest, media_bytes, trust_store, decoder)
 }
 
 pub fn verify_manifest_and_media(
@@ -117,129 +126,90 @@ pub fn verify_manifest_and_media_with_decoder(
     decoder: Option<&dyn FrameDecoder>,
 ) -> VerificationReport {
     let trust_store = TrustStore::new(allow_test_roots);
+    verify_manifest_and_media_with_trust_store(manifest, mp4_bytes, &trust_store, decoder)
+}
+
+struct VerifiedManifestCore {
+    trust_ver: TrustVerification,
+    time_bounds: TimeBoundsReport,
+    completeness: CompletenessStatus,
+    is_final: bool,
+    checkpoints_verified: u64,
+}
+
+fn verify_manifest_core(
+    manifest: &EsperManifest,
+    trust_store: &TrustStore,
+) -> Result<VerifiedManifestCore, String> {
     let anchor = &manifest.session_anchor;
 
     if manifest.spec_version != SPEC_VERSION_U8 || anchor.spec_version != SPEC_VERSION_U8 {
-        return failure_report(
-            AuthenticityStatus::TamperedInvalid,
-            format!(
-                "Unsupported spec_version (manifest={}, anchor={}, expected={})",
-                manifest.spec_version, anchor.spec_version, SPEC_VERSION_U8
-            ),
-        );
+        return Err(format!(
+            "Unsupported spec_version (manifest={}, anchor={}, expected={})",
+            manifest.spec_version, anchor.spec_version, SPEC_VERSION_U8
+        ));
     }
 
-    // Validate certificate with TrustStore
-    let trust_ver = match trust_store.validate_signer_cert(
-        anchor.profile_id,
-        anchor.crypto_suite_id,
-        anchor.signer_certificate_type,
-        &anchor.signer_certificate,
-        &anchor.hardware_pubkeys,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Certificate validation failed: {e}"),
-            );
-        }
-    };
+    // 1. Validate signer certificate with TrustStore
+    let trust_ver = trust_store
+        .validate_signer_cert(
+            anchor.profile_id,
+            anchor.crypto_suite_id,
+            anchor.signer_certificate_type,
+            &anchor.signer_certificate,
+            &anchor.hardware_pubkeys,
+        )
+        .map_err(|e| format!("Certificate validation failed: {e}"))?;
 
-    // Validate time bounds
-    let time_bounds = match verify_time_bounds_with_options(
-        anchor.capture_start_unix_ms,
-        anchor.t_min_token_type,
-        &anchor.t_min_time_token,
-        manifest.t_max_receipt.as_ref(),
-        allow_test_roots,
-    ) {
-        Ok(tb) => tb,
-        Err(e) => {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Time bounds validation failed: {e}"),
-            );
-        }
-    };
+    // 2. Verify Anchor Hardware Signatures
+    verify_anchor_signatures(anchor)
+        .map_err(|e| format!("Anchor hardware signature invalid: {e}"))?;
 
-    // Verify Anchor Hardware Signatures
-    if let Err(e) = verify_anchor_signatures(anchor) {
-        return failure_report(
-            AuthenticityStatus::TamperedInvalid,
-            format!("Anchor hardware signature invalid: {e}"),
-        );
-    }
-
-    // Compute Chain_0
+    // 3. Compute Chain_0 and verify Layer 2 Chain Records up to Final_Chain_Hash
     let tbs = anchor.to_tbs();
-    let tbs_cbor = match tbs.to_cbor() {
-        Ok(b) => b,
-        Err(e) => {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Failed to encode Anchor_TBS: {e}"),
-            );
-        }
-    };
+    let tbs_cbor = tbs
+        .to_cbor()
+        .map_err(|e| format!("Failed to encode Anchor_TBS: {e}"))?;
     let tbs_hash = Sha256::digest(&tbs_cbor);
     let mut chain_hasher = Sha256::new();
     chain_hasher.update(TAG_CHAIN.as_bytes());
     chain_hasher.update(tbs_hash);
-    let chain_0: [u8; 32] = chain_hasher.finalize().into();
+    let mut current_chain: [u8; 32] = chain_hasher.finalize().into();
 
-    let mut current_chain = chain_0;
     let mut checkpoints_verified = 0u64;
     let mut last_index = 0u64;
 
-    // Verify Layer 2 Chain Records
     for (i, record) in manifest.chain_records.iter().enumerate() {
-        // Enforce strictly sequential segment index
         if record.segment_index != last_index + 1 {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!(
-                    "Discontinuous segment index at index {i}: expected {}, got {}",
-                    last_index + 1,
-                    record.segment_index
-                ),
-            );
+            return Err(format!(
+                "Discontinuous segment index at index {i}: expected {}, got {}",
+                last_index + 1,
+                record.segment_index
+            ));
         }
         last_index = record.segment_index;
 
-        // Verify segment chain transition and signatures
-        if let Err(e) = verify_segment_record(anchor, &current_chain, record) {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Segment {} verification failed: {e}", record.segment_index),
-            );
-        }
+        verify_segment_record(anchor, &current_chain, record)
+            .map_err(|e| format!("Segment {} verification failed: {e}", record.segment_index))?;
 
         if (record.flags & FLAG_FINAL != 0) && (i + 1 != manifest.chain_records.len()) {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!(
-                    "FLAG_FINAL set prematurely on non-final segment {}",
-                    record.segment_index
-                ),
-            );
+            return Err(format!(
+                "FLAG_FINAL set prematurely on non-final segment {}",
+                record.segment_index
+            ));
         }
 
         if record.segment_index.is_multiple_of(5) && (record.flags & FLAG_CHECKPOINT == 0) {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!(
-                    "Segment {} missing mandatory 5-segment FLAG_CHECKPOINT hardware counter-signature",
-                    record.segment_index
-                ),
-            );
+            return Err(format!(
+                "Segment {} missing mandatory 5-segment FLAG_CHECKPOINT hardware counter-signature",
+                record.segment_index
+            ));
         }
 
         if (record.flags & FLAG_CHECKPOINT != 0) || (record.flags & FLAG_FINAL != 0) {
             checkpoints_verified += 1;
         }
 
-        // Advance chain
         let mut next_hasher = Sha256::new();
         next_hasher.update(current_chain);
         next_hasher.update(record.segment_root);
@@ -247,18 +217,54 @@ pub fn verify_manifest_and_media_with_decoder(
         current_chain = next_hasher.finalize().into();
     }
 
-    // Check Completeness (FLAG_FINAL on the last record)
     let is_final = manifest
         .chain_records
         .last()
         .map(|r| r.flags & FLAG_FINAL != 0)
         .unwrap_or(false);
-
     let completeness = if is_final {
         CompletenessStatus::CompleteSession
     } else {
         CompletenessStatus::TruncatedSession
     };
+
+    // 4. Verify Two-Sided Time Bounds using computed Final_Chain_Hash
+    let expected_t_max_digest = (!manifest.chain_records.is_empty()).then_some(&current_chain);
+    let time_bounds = trust_store
+        .verify_time_bounds(&TimeBoundsInput {
+            capture_start_unix_ms: anchor.capture_start_unix_ms,
+            t_min_token_type: anchor.t_min_token_type,
+            t_min_time_token: &anchor.t_min_time_token,
+            t_max_receipt: manifest.t_max_receipt.as_ref(),
+            expected_t_max_digest,
+        })
+        .map_err(|e| format!("Time bounds validation failed: {e}"))?;
+
+    Ok(VerifiedManifestCore {
+        trust_ver,
+        time_bounds,
+        completeness,
+        is_final,
+        checkpoints_verified,
+    })
+}
+
+pub fn verify_manifest_and_media_with_trust_store(
+    manifest: &EsperManifest,
+    mp4_bytes: &[u8],
+    trust_store: &TrustStore,
+    decoder: Option<&dyn FrameDecoder>,
+) -> VerificationReport {
+    let core = match verify_manifest_core(manifest, trust_store) {
+        Ok(c) => c,
+        Err(reason) => return failure_report(AuthenticityStatus::TamperedInvalid, reason),
+    };
+    let anchor = &manifest.session_anchor;
+    let trust_ver = core.trust_ver;
+    let time_bounds = core.time_bounds;
+    let completeness = core.completeness;
+    let is_final = core.is_final;
+    let checkpoints_verified = core.checkpoints_verified;
 
     if manifest.segment_disclosures.is_empty()
         || manifest
@@ -929,6 +935,14 @@ pub fn verify_manifest_and_media_with_decoder(
 }
 
 pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> VerificationReport {
+    let trust_store = TrustStore::new(allow_test_roots);
+    verify_jpeg_session_with_trust_store(jpeg_bytes, &trust_store)
+}
+
+pub fn verify_jpeg_session_with_trust_store(
+    jpeg_bytes: &[u8],
+    trust_store: &TrustStore,
+) -> VerificationReport {
     // 1. Locate and extract APP11 JUMBF payload
     let jumbf_data = match esper_jpeg::extract_app11_jumbf(jpeg_bytes) {
         Ok(data) => data,
@@ -968,145 +982,16 @@ pub fn verify_jpeg_session(jpeg_bytes: &[u8], allow_test_roots: bool) -> Verific
         }
     };
 
-    let trust_store = TrustStore::new(allow_test_roots);
+    let core = match verify_manifest_core(&manifest, trust_store) {
+        Ok(c) => c,
+        Err(reason) => return failure_report(AuthenticityStatus::TamperedInvalid, reason),
+    };
     let anchor = &manifest.session_anchor;
-
-    if manifest.spec_version != SPEC_VERSION_U8 || anchor.spec_version != SPEC_VERSION_U8 {
-        return failure_report(
-            AuthenticityStatus::TamperedInvalid,
-            format!(
-                "Unsupported spec_version (manifest={}, anchor={}, expected={})",
-                manifest.spec_version, anchor.spec_version, SPEC_VERSION_U8
-            ),
-        );
-    }
-
-    // Validate certificate with TrustStore
-    let trust_ver = match trust_store.validate_signer_cert(
-        anchor.profile_id,
-        anchor.crypto_suite_id,
-        anchor.signer_certificate_type,
-        &anchor.signer_certificate,
-        &anchor.hardware_pubkeys,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Certificate validation failed: {e}"),
-            );
-        }
-    };
-
-    // Validate time bounds
-    let time_bounds = match verify_time_bounds_with_options(
-        anchor.capture_start_unix_ms,
-        anchor.t_min_token_type,
-        &anchor.t_min_time_token,
-        manifest.t_max_receipt.as_ref(),
-        allow_test_roots,
-    ) {
-        Ok(tb) => tb,
-        Err(e) => {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Time bounds validation failed: {e}"),
-            );
-        }
-    };
-
-    // Verify Anchor Hardware Signatures
-    if let Err(e) = verify_anchor_signatures(anchor) {
-        return failure_report(
-            AuthenticityStatus::TamperedInvalid,
-            format!("Anchor hardware signature invalid: {e}"),
-        );
-    }
-
-    // Compute Chain_0
-    let tbs = anchor.to_tbs();
-    let tbs_cbor = match tbs.to_cbor() {
-        Ok(b) => b,
-        Err(e) => {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Failed to encode Anchor_TBS: {e}"),
-            );
-        }
-    };
-    let tbs_hash = Sha256::digest(&tbs_cbor);
-    let mut chain_hasher = Sha256::new();
-    chain_hasher.update(TAG_CHAIN.as_bytes());
-    chain_hasher.update(tbs_hash);
-    let chain_0: [u8; 32] = chain_hasher.finalize().into();
-
-    let mut current_chain = chain_0;
-    let mut checkpoints_verified = 0u64;
-    let mut last_index = 0u64;
-
-    // Verify Layer 2 Chain Records
-    for (i, record) in manifest.chain_records.iter().enumerate() {
-        if record.segment_index != last_index + 1 {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!(
-                    "Discontinuous segment index at index {i}: expected {}, got {}",
-                    last_index + 1,
-                    record.segment_index
-                ),
-            );
-        }
-        last_index = record.segment_index;
-
-        if let Err(e) = verify_segment_record(anchor, &current_chain, record) {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!("Segment {} verification failed: {e}", record.segment_index),
-            );
-        }
-
-        if (record.flags & FLAG_FINAL != 0) && (i + 1 != manifest.chain_records.len()) {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!(
-                    "FLAG_FINAL set prematurely on non-final segment {}",
-                    record.segment_index
-                ),
-            );
-        }
-
-        if record.segment_index.is_multiple_of(5) && (record.flags & FLAG_CHECKPOINT == 0) {
-            return failure_report(
-                AuthenticityStatus::TamperedInvalid,
-                format!(
-                    "Segment {} missing mandatory 5-segment FLAG_CHECKPOINT hardware counter-signature",
-                    record.segment_index
-                ),
-            );
-        }
-
-        if (record.flags & FLAG_CHECKPOINT != 0) || (record.flags & FLAG_FINAL != 0) {
-            checkpoints_verified += 1;
-        }
-
-        let mut next_hasher = Sha256::new();
-        next_hasher.update(current_chain);
-        next_hasher.update(record.segment_root);
-        next_hasher.update((record.delta_time_ms as u16).to_be_bytes());
-        current_chain = next_hasher.finalize().into();
-    }
-
-    let is_final = manifest
-        .chain_records
-        .last()
-        .map(|r| r.flags & FLAG_FINAL != 0)
-        .unwrap_or(false);
-
-    let completeness = if is_final {
-        CompletenessStatus::CompleteSession
-    } else {
-        CompletenessStatus::TruncatedSession
-    };
+    let trust_ver = core.trust_ver;
+    let time_bounds = core.time_bounds;
+    let completeness = core.completeness;
+    let is_final = core.is_final;
+    let checkpoints_verified = core.checkpoints_verified;
 
     // Strip APP11 markers for canonical Leaf 1 bytes
     let stripped_jpeg = match esper_jpeg::strip_app11_markers(jpeg_bytes) {
@@ -1679,6 +1564,7 @@ fn failure_report(status: AuthenticityStatus, reason: String) -> VerificationRep
             t_max_iso: None,
             t_max_source: None,
             verified_offline: false,
+            tsa_pq_protected: false,
         },
         completeness: CompletenessStatus::MissingSegments,
         redaction_map: Vec::new(),

@@ -53,7 +53,7 @@ fn create_valid_signed_photo() -> (Vec<u8>, MockPhotoSigner) {
         esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
         1700000000000,
         1,
-        vec![1, 2, 3],
+        esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_signer.pubkey(),
         [0u8; 32],
         &signer,
@@ -264,7 +264,6 @@ fn test_adversarial_unimplemented_cert_types_and_bad_time_receipts_fail_closed()
 
     // Invalid t_max receipt_type must fail closed with Time bounds validation failed.
     let mut bad_receipt_manifest = base_manifest.clone();
-    bad_receipt_manifest.session_anchor.capture_start_unix_ms = u64::MAX;
     bad_receipt_manifest.t_max_receipt =
         Some(esper_types::TMaxReceipt::new(99, vec![0x01, 0x02, 0x03]));
     let bad_report = esper_verify::verify_manifest_and_media(&bad_receipt_manifest, &[], true);
@@ -278,15 +277,52 @@ fn test_adversarial_unimplemented_cert_types_and_bad_time_receipts_fail_closed()
         .unwrap_or("")
         .contains("Time bounds validation failed"));
 
-    // Valid receipt under allow_test_roots must not fabricate t_max or claim verified_offline.
-    let mut ok_receipt_manifest = base_manifest;
-    ok_receipt_manifest.t_max_receipt =
+    // Malformed / dummy t_max receipt bytes must fail closed with Time bounds validation failed.
+    let mut bad_bytes_manifest = base_manifest.clone();
+    bad_bytes_manifest.t_max_receipt =
         Some(esper_types::TMaxReceipt::new(1, vec![0x01, 0x02, 0x03]));
+    let bad_bytes_report = esper_verify::verify_manifest_and_media(&bad_bytes_manifest, &[], true);
+    assert_eq!(
+        bad_bytes_report.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(bad_bytes_report
+        .failure_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Time bounds validation failed"));
+
+    // Valid test TSA T_max receipt bound to Final_Chain_Hash populates t_max under allow_test_roots
+    // while keeping verified_offline = false (never claims production offline verification).
+    use esper_types::{CanonicalCbor, TAG_CHAIN};
+    use sha2::{Digest, Sha256};
+    let tbs_cbor = base_manifest.session_anchor.to_tbs().to_cbor().unwrap();
+    let mut chain: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(TAG_CHAIN.as_bytes());
+        h.update(Sha256::digest(&tbs_cbor));
+        h.finalize().into()
+    };
+    for rec in &base_manifest.chain_records {
+        let mut h = Sha256::new();
+        h.update(chain);
+        h.update(rec.segment_root);
+        h.update((rec.delta_time_ms as u16).to_be_bytes());
+        chain = h.finalize().into();
+    }
+    let mut ok_receipt_manifest = base_manifest;
+    let t_max_tok = esper_attest::build_test_tsa_token_mldsa65(&chain, 1_700_000_005_000);
+    ok_receipt_manifest.t_max_receipt = Some(esper_types::TMaxReceipt::new(1, t_max_tok));
     let stripped = strip_app11_markers(&signed_jpeg).unwrap();
     let new_manifest_cbor = esper_manifest::serialize_manifest(&ok_receipt_manifest).unwrap();
     let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&new_manifest_cbor);
     let crafted_jpeg = inject_app11_jumbf(&stripped, &new_jumbf, 1).unwrap();
     let ok_report = verify_session(&crafted_jpeg, true);
-    assert_eq!(ok_report.time_bounds.t_max, None);
+    assert_eq!(
+        ok_report.authenticity_status,
+        AuthenticityStatus::VerifiedExact
+    );
+    assert_eq!(ok_report.time_bounds.t_max, Some(1_700_000_005_000));
     assert!(!ok_report.time_bounds.verified_offline);
+    assert!(ok_report.time_bounds.tsa_pq_protected);
 }

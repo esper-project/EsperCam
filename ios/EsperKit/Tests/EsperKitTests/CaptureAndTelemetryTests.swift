@@ -208,8 +208,12 @@ final class CaptureAndTelemetryTests: XCTestCase {
         security.clearCachedTMinToken()
         XCTAssertNil(security.cachedTMinToken())
 
-        let seeded = Data("CACHED-RFC3161-TMIN-TOKEN".utf8)
-        security.cacheTMinToken(seeded)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let seeded = try! EsperCore.buildTestTsaToken(
+            digest: Data(repeating: 0xaa, count: 32),
+            genTimeUnixMs: nowMs
+        )
+        security.cacheTMinToken(seeded, genTimeUnixMs: nowMs)
 
         let cached = security.cachedTMinToken()
         XCTAssertEqual(cached?.tokenType, 0x01)
@@ -246,7 +250,12 @@ final class CaptureAndTelemetryTests: XCTestCase {
 
         let security = EsperSecurityManager()
         let signer = security.createSigner(testMode: true)
-        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let tMinBytes = try EsperCore.buildTestTsaToken(
+            digest: Data(repeating: 0xaa, count: 32),
+            genTimeUnixMs: nowMs
+        )
+        let tMin = TimeToken(tokenType: 0x01, bytes: tMinBytes)
         let engine = EsperCaptureEngine()
 
         let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
@@ -257,7 +266,7 @@ final class CaptureAndTelemetryTests: XCTestCase {
             leaf0Cbor: leaf0,
             rawJpegBytes: rawJpeg
         )
-        let digest = Data(SHA256.hash(data: signedBytes))
+        let digest = try EsperCore.extractFinalChainHash(from: signedBytes)
 
         let storage1 = EsperStorageManager(baseURL: tempRoot)
         let masterURL = try storage1.storePhotoMaster(data: signedBytes)
@@ -275,16 +284,22 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(persisted.first?.masterURL, masterURL)
         XCTAssertEqual(persisted.first?.manifestDigest, digest)
 
-        let fakeReceipt = Data([0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00])
+        let realTestToken = try EsperCore.buildTestTsaToken(
+            digest: digest,
+            genTimeUnixMs: nowMs + 1_000
+        )
         let upgraded = await storage2.processPendingTMaxQueue(
             securityManager: security,
-            receiptProvider: { _ in fakeReceipt }
+            receiptProvider: { _ in realTestToken },
+            allowTestRoots: true
         )
         XCTAssertEqual(upgraded, 1)
         XCTAssertTrue(storage2.pendingTMaxItems().isEmpty, "Queue should be empty after T_max attachment")
 
         let report = await EsperCore.verify(at: masterURL, allowTestRoots: true)
         XCTAssertTrue(report.isVerifiedExact, "Expected VERIFIED_EXACT after T_max attach, got \(report.authenticityStatus)")
+        XCTAssertNotNil(report.timeBounds.tMax)
+        XCTAssertTrue(report.timeBounds.tsaPqProtected)
     }
 
     // MARK: - Sensors 100 Hz Default
@@ -2078,7 +2093,9 @@ final class CaptureAndTelemetryTests: XCTestCase {
 
     func testDefaultTsaUrlUsesHttps() {
         XCTAssertEqual(EsperSecurityManager.defaultTSAURL.scheme, "https")
+        XCTAssertEqual(EsperSecurityManager.defaultTSAURL.host, "timestamp.acs.microsoft.com")
         XCTAssertEqual(EsperSecurityManager.fallbackTSAURL.scheme, "https")
+        XCTAssertEqual(EsperSecurityManager.fallbackTSAURL.host, "zeitstempel.dfn.de")
     }
 
     // MARK: - Self-Healing Pipeline Recovery & Error Escalation Tests
