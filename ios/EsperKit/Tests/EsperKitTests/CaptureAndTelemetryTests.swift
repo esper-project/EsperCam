@@ -2409,4 +2409,336 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(mgr.currentClockSkewNs, 0)
         mgr.stopGyroscopeStreaming()
     }
+
+    // MARK: - Consumer Viewfinder Scene Guidance & Luma Estimator
+
+    private func makeTelemetrySnapshot(
+        position: CameraPosition = .back,
+        verdict: String = "3D_VERIFIED",
+        reason: String = "3D_VERIFIED",
+        captureStatus: EsperCaptureStatus = .valid,
+        thermalStateLabel: String = "NOMINAL",
+        imuRotMeanUrps: UInt32 = 20_000,
+        primaryMeanLuma: UInt8? = 128,
+        tdMedianMm: UInt16? = nil,
+        is4k60UnsupportedMode: Bool = false
+    ) -> EsperLiveTelemetrySnapshot {
+        let eval = Leaf0EvalReport(
+            verdict: verdict,
+            verdictCode: verdict == "3D_VERIFIED" ? 0 : (verdict == "PLANAR_CONSISTENT" ? 1 : 2),
+            ruleSetId: "esper-l1-v1",
+            facing: position == .front ? "FRONT" : "REAR",
+            captureStatus: captureStatus.label,
+            captureStatusCode: captureStatus.rawValue,
+            pNonplanarBp: verdict == "3D_VERIFIED" ? 3_500 : 200,
+            centerPNonplanarBp: verdict == "3D_VERIFIED" ? 3_000 : 150,
+            epiOkPct: 95,
+            tilesPlanar: verdict == "PLANAR_CONSISTENT" ? 18 : 6,
+            tilesDepthStep: verdict == "3D_VERIFIED" ? 12 : 0,
+            tilesUnobservable: 6,
+            tileMap6x4: Data(repeating: 0, count: 24),
+            reason: reason
+        )
+        let leaf0 = DecodedLeaf0Report(
+            cborLen: 92,
+            cborHex: "",
+            schemaVer: 1,
+            captureUs: 1_000_000,
+            maxSkewUs: 800,
+            facing: position == .front ? "FRONT" : "REAR",
+            captureStatus: captureStatus.label,
+            captureStatusCode: captureStatus.rawValue,
+            flags: 0,
+            extId: position == .front ? 2 : 1,
+            lensPair: position == .front ? nil : "W_UW",
+            zoomD10: position == .front ? nil : 10,
+            wideLutApplied: position == .front ? nil : true,
+            ultrawideGdcOn: position == .front ? nil : true,
+            nMatches: position == .front ? nil : 120,
+            epiOkPct: position == .front ? nil : 95,
+            sigmaPerpUrad: position == .front ? nil : 220,
+            tauEpiUrad: position == .front ? nil : 675,
+            tdAccuracyAbs: position == .front ? true : nil,
+            tdQualityHigh: position == .front ? true : nil,
+            tdValidPct: position == .front ? 80 : nil,
+            tdMedianMm: tdMedianMm,
+            tauMmX10: position == .front ? 120 : nil,
+            pNonplanarBp: eval.pNonplanarBp,
+            centerPNonplanarBp: eval.centerPNonplanarBp,
+            tilesPlanar: eval.tilesPlanar,
+            tilesDepthStep: eval.tilesDepthStep,
+            tilesUnobservable: eval.tilesUnobservable,
+            tileMap6x4: eval.tileMap6x4,
+            eval: eval
+        )
+        return EsperLiveTelemetrySnapshot(
+            decodedLeaf0: leaf0,
+            deviceModel: "iPhone17,1",
+            position: position,
+            captureMode: .photo,
+            lensPair: position == .front ? .none : .wUw,
+            zoomFactor: 1.0,
+            hardwareCost: 0.25,
+            thermalStateLabel: thermalStateLabel,
+            schedulerPhase: position == .front ? "TRUEDEPTH_1HZ" : "SYNCED_PAIR",
+            imuSampleCount: 95,
+            imuRotMeanUrps: imuRotMeanUrps,
+            imuExcessSkewUs: 400,
+            isMultiCamActive: position == .back,
+            is4k60UnsupportedMode: is4k60UnsupportedMode,
+            primaryGdcEnabled: true,
+            shadowGdcEnabled: true,
+            wideLutCached: true,
+            pairSkewUs: 800,
+            primaryFrameCount: 30,
+            shadowFrameCount: 27,
+            primaryMeanLuma: primaryMeanLuma,
+            diagnosticMessage: nil
+        )
+    }
+
+    func testEsperCapturedYPlaneEstimateMeanLuma() {
+        let darkPlane = EsperCapturedYPlane(
+            data: Data(repeating: 14, count: 64 * 64),
+            width: 64,
+            height: 64,
+            stride: 64,
+            hostUs: 1_000,
+            intrinsics: .zero
+        )
+        XCTAssertEqual(darkPlane.estimateMeanLuma(), 14)
+
+        var paddedBytes = Data(repeating: 255, count: 32 * 40)
+        for row in 0..<32 {
+            let start = row * 40
+            for col in 0..<32 {
+                paddedBytes[start + col] = 180
+            }
+        }
+        let paddedPlane = EsperCapturedYPlane(
+            data: paddedBytes,
+            width: 32,
+            height: 32,
+            stride: 40,
+            hostUs: 2_000,
+            intrinsics: .zero
+        )
+        XCTAssertEqual(paddedPlane.estimateMeanLuma(), 180)
+
+        let emptyPlane = EsperCapturedYPlane(
+            data: Data(),
+            width: 32,
+            height: 32,
+            stride: 32,
+            hostUs: 3_000,
+            intrinsics: .zero
+        )
+        XCTAssertNil(emptyPlane.estimateMeanLuma())
+    }
+
+    func testSceneGuidanceVerified3DPlanar2DAndWarmupStates() {
+        let nilGuidance = EsperSceneGuidance.evaluate(
+            snapshot: nil,
+            isFlippingCamera: false,
+            isSessionInterrupted: false
+        )
+        XCTAssertEqual(nilGuidance.kind, .checkingScene)
+        XCTAssertEqual(nilGuidance.tone, .neutral)
+        XCTAssertTrue(nilGuidance.showsSpinner)
+
+        let rear3D = makeTelemetrySnapshot(position: .back, verdict: "3D_VERIFIED", reason: "3D_VERIFIED")
+        let flippingGuidance = EsperSceneGuidance.evaluate(
+            snapshot: rear3D,
+            isFlippingCamera: true,
+            isSessionInterrupted: false
+        )
+        XCTAssertEqual(flippingGuidance.kind, .checkingScene)
+
+        let interruptedGuidance = EsperSceneGuidance.evaluate(
+            snapshot: rear3D,
+            isFlippingCamera: false,
+            isSessionInterrupted: true
+        )
+        XCTAssertEqual(interruptedGuidance.kind, .checkingScene)
+
+        let verifiedGuidance = EsperSceneGuidance.evaluate(
+            snapshot: rear3D,
+            isFlippingCamera: false,
+            isSessionInterrupted: false
+        )
+        XCTAssertEqual(verifiedGuidance.kind, .verified3D)
+        XCTAssertEqual(verifiedGuidance.tone, .verified3D)
+        XCTAssertEqual(verifiedGuidance.pillTitle, "3D Scene")
+        XCTAssertNil(verifiedGuidance.actionHint)
+
+        let planarRear = makeTelemetrySnapshot(position: .back, verdict: "PLANAR_CONSISTENT", reason: "PLANAR_CONSISTENT")
+        let planarGuidance = EsperSceneGuidance.evaluate(
+            snapshot: planarRear,
+            isFlippingCamera: false,
+            isSessionInterrupted: false
+        )
+        XCTAssertEqual(planarGuidance.kind, .planar2D)
+        XCTAssertEqual(planarGuidance.tone, .planar2D)
+        XCTAssertEqual(planarGuidance.pillTitle, "2D Surface Detected")
+        XCTAssertNil(planarGuidance.actionHint)
+        XCTAssertTrue(planarGuidance.detailExplanation.contains(">3 m"))
+    }
+
+    func testSceneGuidanceRearUnobservableDiagnostics() {
+        let darkSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "INSUFFICIENT_OBSERVABILITY",
+            captureStatus: .unobservableLowSignal,
+            imuRotMeanUrps: 15_000,
+            primaryMeanLuma: 18
+        )
+        let darkGuidance = EsperSceneGuidance.evaluate(snapshot: darkSnap, isFlippingCamera: false, isSessionInterrupted: false)
+        XCTAssertEqual(darkGuidance.kind, .tooDark)
+        XCTAssertEqual(darkGuidance.tone, .unobservable)
+        XCTAssertEqual(darkGuidance.pillTitle, "Too Dark")
+        XCTAssertEqual(darkGuidance.actionHint, "Move to a brighter area")
+
+        let motionSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "INSUFFICIENT_OBSERVABILITY",
+            captureStatus: .unobservableLowSignal,
+            imuRotMeanUrps: 600_000,
+            primaryMeanLuma: 140
+        )
+        let motionGuidance = EsperSceneGuidance.evaluate(snapshot: motionSnap, isFlippingCamera: false, isSessionInterrupted: false)
+        XCTAssertEqual(motionGuidance.kind, .holdSteady)
+        XCTAssertEqual(motionGuidance.pillTitle, "Hold Steady")
+
+        let wallSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "INSUFFICIENT_OBSERVABILITY",
+            captureStatus: .unobservableLowSignal,
+            imuRotMeanUrps: 15_000,
+            primaryMeanLuma: 140
+        )
+        let wallGuidance = EsperSceneGuidance.evaluate(snapshot: wallSnap, isFlippingCamera: false, isSessionInterrupted: false)
+        XCTAssertEqual(wallGuidance.kind, .lowVisibility)
+        XCTAssertEqual(wallGuidance.pillTitle, "Low Visibility")
+        XCTAssertEqual(wallGuidance.actionHint, "Gently move phone or aim at detail")
+
+        let farSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "FAR_OR_BORDERLINE_PARALLAX",
+            captureStatus: .valid
+        )
+        let farGuidance = EsperSceneGuidance.evaluate(snapshot: farSnap, isFlippingCamera: false, isSessionInterrupted: false)
+        XCTAssertEqual(farGuidance.kind, .subjectTooFar)
+        XCTAssertEqual(farGuidance.pillTitle, "Subject Too Far")
+    }
+
+    func testSceneGuidanceFrontAndHardwareEdgeStates() {
+        let frontDarkRoom = makeTelemetrySnapshot(
+            position: .front,
+            verdict: "INCONCLUSIVE",
+            reason: "LOW_VALID_DEPTH",
+            captureStatus: .unobservableLowSignal,
+            imuRotMeanUrps: 10_000,
+            primaryMeanLuma: 0
+        )
+        let frontLowDepth = EsperSceneGuidance.evaluate(snapshot: frontDarkRoom, isFlippingCamera: false, isSessionInterrupted: false)
+        XCTAssertEqual(frontLowDepth.kind, .outOfDepthRange)
+        XCTAssertEqual(frontLowDepth.pillTitle, "Out of Depth Range")
+
+        let frontFar = makeTelemetrySnapshot(
+            position: .front,
+            verdict: "INCONCLUSIVE",
+            reason: "BORDERLINE_DEPTH",
+            captureStatus: .valid,
+            tdMedianMm: 2_600
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: frontFar, isFlippingCamera: false, isSessionInterrupted: false).pillTitle,
+            "Too Far Away"
+        )
+
+        let frontUnclear = makeTelemetrySnapshot(
+            position: .front,
+            verdict: "INCONCLUSIVE",
+            reason: "BORDERLINE_DEPTH",
+            captureStatus: .valid,
+            tdMedianMm: 900
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: frontUnclear, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .depthUnclear
+        )
+
+        let thermalSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "STATUS_SENSOR_BLOCKED_OR_DROPPED",
+            captureStatus: .sensorBlockedOrDropped,
+            thermalStateLabel: "CRITICAL_PAUSED"
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: thermalSnap, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .thermalPaused
+        )
+
+        let blockedSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "STATUS_SENSOR_BLOCKED_OR_DROPPED",
+            captureStatus: .sensorBlockedOrDropped,
+            thermalStateLabel: "NOMINAL"
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: blockedSnap, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .lensBlocked
+        )
+
+        let skewSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "STATUS_CLOCK_SKEW_EXCEEDED",
+            captureStatus: .clockSkewExceeded
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: skewSnap, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .holdSteady
+        )
+
+        let gdcSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "ULTRAWIDE_GDC_DISABLED",
+            captureStatus: .valid
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: gdcSnap, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .calibrating
+        )
+
+        let fourK60Snap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "STATUS_UNSUPPORTED_CAPTURE_MODE",
+            captureStatus: .unsupportedCaptureMode,
+            is4k60UnsupportedMode: true
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: fourK60Snap, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .unsupportedMode
+        )
+
+        let noHwSnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "INCONCLUSIVE",
+            reason: "STATUS_UNAVAILABLE_HARDWARE",
+            captureStatus: .unavailableHardware
+        )
+        XCTAssertEqual(
+            EsperSceneGuidance.evaluate(snapshot: noHwSnap, isFlippingCamera: false, isSessionInterrupted: false).kind,
+            .unavailableHardware
+        )
+    }
 }

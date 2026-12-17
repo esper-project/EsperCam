@@ -90,6 +90,34 @@ public struct EsperCapturedYPlane: Equatable, Sendable {
         }
         data.removeAll(keepingCapacity: false)
     }
+
+    /// Computes an approximate 8-bit mean luma (`0...255`) over a 16×16 subsampled grid.
+    /// Used solely for non-developer UI lighting guidance ("Too Dark"); never alters Layer 1 math or Leaf 0 CBOR.
+    public func estimateMeanLuma() -> UInt8? {
+        guard width > 0, height > 0, stride >= width else { return nil }
+        let needed = (height - 1) * stride + width
+        guard data.count >= needed else { return nil }
+        let stepX = max(1, width / 16)
+        let stepY = max(1, height / 16)
+        var sum: UInt64 = 0
+        var count: UInt64 = 0
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var rowIndex = stepY / 2
+            while rowIndex < height {
+                let row = rowIndex * stride
+                var colIndex = stepX / 2
+                while colIndex < width {
+                    sum += UInt64(base[row + colIndex])
+                    count += 1
+                    colIndex += stepX
+                }
+                rowIndex += stepY
+            }
+        }
+        guard count > 0 else { return nil }
+        return UInt8(min(255, sum / count))
+    }
 }
 
 /// Asynchronous timestamp-nearest Primary/Shadow frame pair matcher for `AVCaptureMultiCamSession`.

@@ -19,6 +19,7 @@ public struct CameraViewfinderView: View {
     @State private var focusReticlePoint: CGPoint? = nil
     @State private var focusReticleScale: CGFloat = 1.35
     @State private var focusReticleTask: Task<Void, Never>? = nil
+    @State private var showSceneGuidanceDetail: Bool = false
 
     public init(
         viewModel: CaptureViewModel,
@@ -49,6 +50,7 @@ public struct CameraViewfinderView: View {
                             handleHardwareTrigger()
                         },
                         onFocusTap: { viewPoint in
+                            showSceneGuidanceDetail = false
                             showFocusReticle(at: viewPoint)
                         }
                     )
@@ -89,6 +91,17 @@ public struct CameraViewfinderView: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
                     .allowsHitTesting(false)
+                } else if captureController.captureMode == .photo && viewModel.captureState == .idle {
+                    SceneReadinessPill(
+                        guidance: EsperSceneGuidance.evaluate(
+                            snapshot: viewModel.finalizedLiveTelemetry,
+                            isFlippingCamera: captureController.isFlippingCamera,
+                            isSessionInterrupted: captureController.isSessionInterrupted
+                        ),
+                        showDetail: $showSceneGuidanceDetail
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
                 }
 
                 Spacer()
@@ -236,6 +249,7 @@ public struct CameraViewfinderView: View {
 
             HStack(spacing: 8) {
                 Button {
+                    showSceneGuidanceDetail = false
                     viewModel.isDeveloperMode.toggle()
                 } label: {
                     Text("DEV")
@@ -361,6 +375,7 @@ public struct CameraViewfinderView: View {
             Group {
                 if viewModel.captureState == .idle {
                     Button {
+                        showSceneGuidanceDetail = false
                         captureController.switchCamera()
                     } label: {
                         Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
@@ -415,6 +430,7 @@ public struct CameraViewfinderView: View {
                 .onChanged { _ in
                     guard !isPressingShutter, !isBusy else { return }
                     isPressingShutter = true
+                    showSceneGuidanceDetail = false
 
                     if captureController.captureMode == .photo && viewModel.captureState == .idle {
                         shutterHoldTask = Task {
@@ -456,6 +472,7 @@ public struct CameraViewfinderView: View {
                 let isSelected = (captureController.captureMode == mode)
                 Button {
                     guard viewModel.captureState == .idle else { return }
+                    showSceneGuidanceDetail = false
                     captureController.captureMode = mode
                 } label: {
                     Text(mode.rawValue)
@@ -472,6 +489,7 @@ public struct CameraViewfinderView: View {
 
     private func handleHardwareTrigger() {
         guard viewModel.captureState != .finalizing else { return }
+        showSceneGuidanceDetail = false
         if captureController.captureMode == .photo {
             Task { await viewModel.capturePhoto() }
         } else {
@@ -674,6 +692,133 @@ private struct SimulatorViewfinder: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Consumer Scene Readiness Pill (Non-Developer Mode)
+
+private struct SceneReadinessPill: View {
+    let guidance: EsperSceneGuidance
+    @Binding var showDetail: Bool
+
+    private var accentColor: Color {
+        switch guidance.tone {
+        case .verified3D:
+            return .green
+        case .planar2D:
+            return .orange
+        case .unobservable:
+            switch guidance.kind {
+            case .thermalPaused, .lensBlocked:
+                return .orange
+            default:
+                return .yellow
+            }
+        case .neutral:
+            return .white.opacity(0.85)
+        }
+    }
+
+    private var backgroundWash: Color {
+        switch guidance.tone {
+        case .verified3D:
+            return Color.green.opacity(0.24)
+        case .planar2D:
+            return Color.orange.opacity(0.24)
+        case .unobservable:
+            return accentColor.opacity(0.20)
+        case .neutral:
+            return Color.black.opacity(0.42)
+        }
+    }
+
+    private var borderColor: Color {
+        switch guidance.tone {
+        case .neutral:
+            return Color.white.opacity(0.22)
+        default:
+            return accentColor.opacity(0.65)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showDetail.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if guidance.showsSpinner {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(accentColor)
+                    } else {
+                        Image(systemName: guidance.systemIconName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(accentColor)
+                    }
+                    Text(guidance.pillTitle)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(backgroundWash, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(borderColor, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(guidance.pillTitle)
+            .accessibilityValue(guidance.actionHint ?? "")
+            .accessibilityHint("Double-tap to show or hide scene details.")
+
+            if showDetail {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(guidance.detailExplanation)
+                        .font(.system(size: 11.5, weight: .regular, design: .rounded))
+                        .foregroundColor(.white.opacity(0.95))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showDetail = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss scene details")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: 320, alignment: .leading)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .background(Color.black.opacity(0.50), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if let hint = guidance.actionHint {
+                Text(hint)
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: guidance)
     }
 }
 
