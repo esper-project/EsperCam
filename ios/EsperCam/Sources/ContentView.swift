@@ -76,6 +76,7 @@ public final class CaptureViewModel: ObservableObject {
     }
 
     @Published public var liveTelemetry: EsperLiveTelemetrySnapshot?
+    @Published public private(set) var finalizedLiveTelemetry: EsperLiveTelemetrySnapshot?
     @Published public var lastPhotoReport: VerificationReport?
     @Published public var lastPhotoLeaf0: DecodedLeaf0Report?
     @Published public var lastPhotoURL: URL?
@@ -195,6 +196,11 @@ public final class CaptureViewModel: ObservableObject {
                 } else if !self.isRecoveringPipeline && !self.isThermalBannerActive {
                     self.recoveryStatusBanner = nil
                 }
+            }
+        }
+        captureController.onLiveTelemetryUpdated = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.finalizedLiveTelemetry = snapshot
             }
         }
         captureController.onSessionTransitionCompleted = { [weak self] in

@@ -93,6 +93,7 @@ public struct EsperLiveTelemetrySnapshot: Sendable {
     public let pairSkewUs: UInt32
     public let primaryFrameCount: Int
     public let shadowFrameCount: Int
+    public let primaryMeanLuma: UInt8?
     public let diagnosticMessage: String?
 
     public init(
@@ -116,6 +117,7 @@ public struct EsperLiveTelemetrySnapshot: Sendable {
         pairSkewUs: UInt32,
         primaryFrameCount: Int = 0,
         shadowFrameCount: Int = 0,
+        primaryMeanLuma: UInt8? = nil,
         diagnosticMessage: String? = nil
     ) {
         self.decodedLeaf0 = decodedLeaf0
@@ -138,6 +140,7 @@ public struct EsperLiveTelemetrySnapshot: Sendable {
         self.pairSkewUs = pairSkewUs
         self.primaryFrameCount = primaryFrameCount
         self.shadowFrameCount = shadowFrameCount
+        self.primaryMeanLuma = primaryMeanLuma
         self.diagnosticMessage = diagnosticMessage
     }
 }
@@ -401,6 +404,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     /// Emitted whenever a 1.0 s Layer 1 evaluation window completes (for bounded self-healing supervision).
     public var onWindowHealthSample: (@Sendable (EsperWindowHealthSample) -> Void)?
 
+    /// Emitted whenever a 1.0 s Layer 1 Photo window finalizes, or with `nil` when cleared on transitions.
+    public var onLiveTelemetryUpdated: (@Sendable (EsperLiveTelemetrySnapshot?) -> Void)?
+
     /// Emitted when an asynchronous AVFoundation session error or silent stream stall is detected.
     public var onPipelineFault: (@Sendable (EsperPipelineFault) -> Void)?
 
@@ -513,10 +519,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             internalCaptureMode = captureMode
             let pos = transitionState.desiredPosition
             let isRec = internalIsRecording
+            var liveCb: (@Sendable (EsperLiveTelemetrySnapshot?) -> Void)?
             if changed {
                 latestLiveSnapshot = nil
+                liveCb = onLiveTelemetryUpdated
             }
             stateLock.unlock()
+            if changed {
+                liveCb?(nil)
+            }
             if changed && !isRec {
                 configureSession(position: pos, startRunning: true)
             }
@@ -1094,6 +1105,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let (shouldBegin, next) = transitionState.toggleCamera(startRunning: true)
         internalIsTransitioning = isTransitionActiveLocked()
         internalIsFlipping = true
+        latestLiveSnapshot = nil
+        let liveCb = onLiveTelemetryUpdated
         currentDisplayZoom = 1.0
         if next == .front {
             internalMinZoomFactor = 1.0
@@ -1102,6 +1115,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             internalMaxZoomFactor = 5.0
         }
         stateLock.unlock()
+        liveCb?(nil)
 
         DispatchQueue.main.async {
             self.isFlippingCamera = true
@@ -1127,6 +1141,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         internalPosition = next
         internalIsTransitioning = false
         internalIsFlipping = false
+        latestLiveSnapshot = nil
+        let liveCb = onLiveTelemetryUpdated
         currentDisplayZoom = 1.0
         let pills: [EsperZoomPill] = (next == .front)
             ? [EsperZoomPill(id: "1x", label: "1×", factor: 1.0)]
@@ -1140,6 +1156,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         internalMinZoomFactor = minZoom
         internalMaxZoomFactor = maxZoom
         stateLock.unlock()
+        liveCb?(nil)
 
         engine.activeCameraPosition = next
         DispatchQueue.main.async {
@@ -1677,8 +1694,11 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         rearScheduler.resetWindow(startUs: nil)
         stateLock.lock()
         lastPrimaryFrameHostUs = Self.currentHostTimeUs()
+        latestLiveSnapshot = nil
         let transitionCompleteCb = onSessionTransitionCompleted
+        let liveCb = onLiveTelemetryUpdated
         stateLock.unlock()
+        liveCb?(nil)
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -1719,9 +1739,12 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
         let targetPos = transitionState.desiredPosition
         lastSessionDiagnostic = nil
+        latestLiveSnapshot = nil
+        let liveCb = onLiveTelemetryUpdated
         lastPrimaryFrameHostUs = 0
         sessionStartedHostUs = Self.currentHostTimeUs()
         stateLock.unlock()
+        liveCb?(nil)
 
         clearTransientWindowBuffers()
         rearScheduler.resetWindow(startUs: nil)
@@ -2218,7 +2241,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         dataOutputSynchronizer = nil
         latestLiveSnapshot = nil
         lastSessionDiagnostic = nil
+        let liveCb = onLiveTelemetryUpdated
         stateLock.unlock()
+        liveCb?(nil)
 
         cancelledStillCont?.resume(returning: nil)
         activeMultiCamPreviewPort = nil
@@ -3809,9 +3834,12 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             latestLiveSnapshot = snap
         }
         let healthCb = onWindowHealthSample
+        let liveCb = onLiveTelemetryUpdated
         stateLock.unlock()
 
-        guard isCurrent, let healthCb else { return }
+        guard isCurrent else { return }
+        liveCb?(snap)
+        guard let healthCb else { return }
         let sample = EsperWindowHealthSample(
             captureStatus: EsperCaptureStatus(code: decoded.captureStatusCode),
             facing: snap.position,
@@ -3898,6 +3926,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 dropDiag = nil
             }
             let effectiveDiag = diag ?? dropDiag
+            let meanLuma = payload.primaryPlane?.estimateMeanLuma()
 
             // Synchronous C-ABI invocation over tightly packed copied luma Data slices (zeroized in defer).
             if let cbor = EsperL1Bridge.processRearPhoto(
@@ -3946,6 +3975,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                     pairSkewUs: pairSkew,
                     primaryFrameCount: pFrames,
                     shadowFrameCount: sFrames,
+                    primaryMeanLuma: meanLuma,
                     diagnosticMessage: effectiveDiag
                 )
 
