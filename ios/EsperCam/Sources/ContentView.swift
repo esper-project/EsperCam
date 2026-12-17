@@ -579,31 +579,6 @@ public final class CaptureViewModel: ObservableObject {
         defer { isCapturingPhoto = false }
         errorMessage = nil
 
-        let useSoftwareScreenFlash = captureController.shouldUseSoftwareScreenFlash(for: captureController.activePosition)
-        if useSoftwareScreenFlash {
-            captureController.engine.recordPreFlashShutterTimestampNs(EsperCaptureController.currentHostTimeNs())
-            if activeScreenFlashCount == 0 {
-                savedPreFlashBrightness = UIScreen.main.brightness
-                captureController.setScreenFlashActive(true)
-                UIScreen.main.brightness = 1.0
-            }
-            activeScreenFlashCount += 1
-            try? await Task.sleep(nanoseconds: 140_000_000)
-        }
-        defer {
-            captureController.engine.recordPreFlashShutterTimestampNs(nil)
-            if useSoftwareScreenFlash {
-                activeScreenFlashCount = max(0, activeScreenFlashCount - 1)
-                if activeScreenFlashCount == 0 {
-                    captureController.setScreenFlashActive(false)
-                    if let prev = savedPreFlashBrightness {
-                        UIScreen.main.brightness = prev
-                        savedPreFlashBrightness = nil
-                    }
-                }
-            }
-        }
-
         do {
             let paths = try storageManager.createSessionPaths(isProfile2: isAnonymousMode)
             self.currentPaths = paths
@@ -628,6 +603,31 @@ public final class CaptureViewModel: ObservableObject {
                 tMin = cached
             } else {
                 tMin = try await securityManager.fetchTMinToken(isTestMode: isDev)
+            }
+
+            let useSoftwareScreenFlash = captureController.shouldUseSoftwareScreenFlash(for: captureController.activePosition)
+            if useSoftwareScreenFlash {
+                captureController.engine.recordPreFlashShutterTimestampNs(EsperCaptureController.currentHostTimeNs())
+                if activeScreenFlashCount == 0 {
+                    savedPreFlashBrightness = UIScreen.main.brightness
+                    captureController.setScreenFlashActive(true)
+                    UIScreen.main.brightness = 1.0
+                }
+                activeScreenFlashCount += 1
+                try? await Task.sleep(nanoseconds: 140_000_000)
+            }
+            defer {
+                captureController.engine.recordPreFlashShutterTimestampNs(nil)
+                if useSoftwareScreenFlash {
+                    activeScreenFlashCount = max(0, activeScreenFlashCount - 1)
+                    if activeScreenFlashCount == 0 {
+                        captureController.setScreenFlashActive(false)
+                        if let prev = savedPreFlashBrightness {
+                            UIScreen.main.brightness = prev
+                            savedPreFlashBrightness = nil
+                        }
+                    }
+                }
             }
 
             let engine = captureController.engine
