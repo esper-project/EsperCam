@@ -71,13 +71,21 @@ fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     b
 }
 
+fn make_test_t_min_token() -> TimeToken {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    TimeToken {
+        token_type: 0x01,
+        bytes: esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], now_ms),
+    }
+}
+
 #[test]
 fn test_invariant_empty_or_oversize_leaf0_rejected_fail_closed() {
     let signer = Arc::new(TestSigner::new());
-    let t_min = TimeToken {
-        token_type: 0x01,
-        bytes: vec![0x01, 0x02, 0x03],
-    };
+    let t_min = make_test_t_min_token();
     let raw_jpeg = esper_jpeg::build_synthetic_baseline_jpeg(64, 64);
 
     // 1. Empty Leaf 0 fails closed
@@ -132,10 +140,7 @@ fn test_invariant_video_session_emits_telemetry_blind_leaf0() {
             device_model: "iPhone16,2".to_string(),
         },
         Arc::new(TestSigner::new()),
-        TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02],
-        },
+        make_test_t_min_token(),
         journal_path.clone(),
     )
     .unwrap();
@@ -390,10 +395,7 @@ fn test_invariant_stop_session_propagates_signer_destroy_error() {
             device_model: "iPhone16,2".to_string(),
         },
         signer,
-        TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02],
-        },
+        make_test_t_min_token(),
         journal_path.clone(),
     )
     .unwrap();

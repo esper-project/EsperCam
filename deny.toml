@@ -12,6 +12,7 @@ feature-depth = 1
 ignore = [
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via ed25519-dalek 2.2.0 only enables the affected AVX-512 backend when compiled with a nightly Rust toolchain and run on CPUs with avx512ifma/avx512vl; Esper targets stable Rust (1.88+ / CI stable) and Apple aarch64. Remove once a stable ed25519-dalek release adopts curve25519-dalek >= 5.1.0." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via p256 0.13.2 is used for public-key ECDSA verification in esper-crypto/src/signature.rs and for test/dev MockHardwareSigner fixtures in esper-l2/src/signer.rs; production P-256 signing runs inside Apple Secure Enclave. Remove once a stable p256 release adopts crypto-bigint >= 0.7.6." },
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.x Marvin Attack affects RSA PKCS#1 v1.5 decryption/private-key operations only. Esper performs public-key signature verification (PKCS#1 v1.5 and RSASSA-PSS) in esper-attest only and never performs RSA decryption or RSA signing." },
     { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; transitive build-time codegen dependency of uniffi 0.28.3 via askama with no security vulnerability." },
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained; transitive build-time macro dependency of uniffi_macros 0.28.3 with no security vulnerability." },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is unmaintained; transitive build-time dependency of uniffi 0.28.3 with no security vulnerability." },

@@ -64,9 +64,11 @@ public struct PendingTMaxItem: Codable, Equatable, Sendable, Identifiable {
 
 /// Storage manager responsible for session filesystem layout, streaming crypto, journal/media recovery,
 /// and the persistent offline `T_max` receipt queue.
-public final class EsperStorageManager {
+public final class EsperStorageManager: @unchecked Sendable {
     public let baseURL: URL
     private let queueLock = NSLock()
+    private var activeTMaxDrainTask: Task<Int, Never>?
+    public static let maxPendingTMaxRetries: Int = 10
 
     public var pendingTMaxQueueURL: URL {
         baseURL.appendingPathComponent("pending_tmax_queue.json")
@@ -603,14 +605,74 @@ public final class EsperStorageManager {
     }
 
     /// Processes all pending `T_max` items, fetching `T_max` receipts and attaching them ONLY to the
-    /// `EsperStorage` master copies via `EsperCore.attachTmaxReceipt`.
+    /// `EsperStorage` master copies via `EsperCore.attachTmaxReceiptWithOptions`.
+    /// Concurrent default drains coalesce onto the active task to prevent overlapping file writes.
     /// Returns the number of items successfully upgraded with a `T_max` receipt.
     @discardableResult
     public func processPendingTMaxQueue(
         securityManager: EsperSecurityManager = EsperSecurityManager(),
         tsaURL: URL? = nil,
         timeout: TimeInterval = 1.5,
-        receiptProvider: ((Data) async -> Data?)? = nil
+        receiptProvider: ((Data) async -> Data?)? = nil,
+        allowTestRoots: Bool = false
+    ) async -> Int {
+        let isDefaultDrain = (tsaURL == nil && receiptProvider == nil && !allowTestRoots)
+
+        while true {
+            let priorTask = queueLock.withLock { () -> Task<Int, Never>? in
+                if let running = activeTMaxDrainTask {
+                    return running
+                }
+                return nil
+            }
+            if let prior = priorTask {
+                let result = await prior.value
+                if isDefaultDrain {
+                    return result
+                }
+                continue
+            }
+
+            let task = Task<Int, Never> {
+                defer {
+                    self.queueLock.withLock {
+                        self.activeTMaxDrainTask = nil
+                    }
+                }
+                return await self.runPendingTMaxDrain(
+                    securityManager: securityManager,
+                    tsaURL: tsaURL,
+                    timeout: timeout,
+                    receiptProvider: receiptProvider,
+                    allowTestRoots: allowTestRoots
+                )
+            }
+
+            let wonRace = queueLock.withLock { () -> Task<Int, Never>? in
+                if let existing = activeTMaxDrainTask {
+                    return existing
+                }
+                activeTMaxDrainTask = task
+                return nil
+            }
+            if let existing = wonRace {
+                task.cancel()
+                let result = await existing.value
+                if isDefaultDrain {
+                    return result
+                }
+                continue
+            }
+            return await task.value
+        }
+    }
+
+    private func runPendingTMaxDrain(
+        securityManager: EsperSecurityManager,
+        tsaURL: URL?,
+        timeout: TimeInterval,
+        receiptProvider: ((Data) async -> Data?)?,
+        allowTestRoots: Bool
     ) async -> Int {
         let snapshot = pendingTMaxItems()
         guard !snapshot.isEmpty else { return 0 }
@@ -636,16 +698,24 @@ public final class EsperStorageManager {
 
             if let receipt = receipt, !receipt.isEmpty {
                 do {
-                    try EsperCore.attachTmaxReceipt(at: item.masterURL, receipt: receipt)
+                    try EsperCore.attachTmaxReceiptWithOptions(
+                        at: item.masterURL,
+                        receipt: receipt,
+                        allowTestRoots: allowTestRoots
+                    )
                     upgradedCount += 1
                     continue
                 } catch {
                     item.retryCount += 1
-                    remaining.append(item)
+                    if item.retryCount < Self.maxPendingTMaxRetries {
+                        remaining.append(item)
+                    }
                 }
             } else {
                 item.retryCount += 1
-                remaining.append(item)
+                if item.retryCount < Self.maxPendingTMaxRetries {
+                    remaining.append(item)
+                }
             }
         }
 

@@ -483,9 +483,19 @@ void uniffi_esper_ffi_fn_func_apply_redaction(void*_Nonnull job, void*_Nonnull r
 void uniffi_esper_ffi_fn_func_attach_tmax_receipt(RustBuffer path, RustBuffer receipt, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_ATTACH_TMAX_RECEIPT_WITH_OPTIONS
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_ATTACH_TMAX_RECEIPT_WITH_OPTIONS
+void uniffi_esper_ffi_fn_func_attach_tmax_receipt_with_options(RustBuffer path, RustBuffer receipt, int8_t allow_test_roots, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_SYNTHETIC_PHOTO
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_SYNTHETIC_PHOTO
 RustBuffer uniffi_esper_ffi_fn_func_build_synthetic_photo(uint32_t width, uint32_t height, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
+RustBuffer uniffi_esper_ffi_fn_func_build_test_tsa_token_mldsa65(RustBuffer digest, uint64_t gen_time_unix_ms, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TSA_REQUEST
@@ -557,6 +567,11 @@ RustBuffer uniffi_esper_ffi_fn_func_verify_file(RustBuffer path, RustBuffer opti
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_MEDIA_BYTES
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_MEDIA_BYTES
 RustBuffer uniffi_esper_ffi_fn_func_verify_media_bytes(RustBuffer bytes, RustBuffer options, RustBuffer decoder, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_TSA_RESPONSE
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_TSA_RESPONSE
+RustBuffer uniffi_esper_ffi_fn_func_verify_tsa_response(RustBuffer resp_bytes, RustBuffer expected_digest, int8_t allow_test_roots, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUSTBUFFER_ALLOC
@@ -851,9 +866,21 @@ uint16_t uniffi_esper_ffi_checksum_func_attach_tmax_receipt(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_ATTACH_TMAX_RECEIPT_WITH_OPTIONS
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_ATTACH_TMAX_RECEIPT_WITH_OPTIONS
+uint16_t uniffi_esper_ffi_checksum_func_attach_tmax_receipt_with_options(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_SYNTHETIC_PHOTO
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_SYNTHETIC_PHOTO
 uint16_t uniffi_esper_ffi_checksum_func_build_synthetic_photo(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
+uint16_t uniffi_esper_ffi_checksum_func_build_test_tsa_token_mldsa65(void
     
 );
 #endif
@@ -938,6 +965,12 @@ uint16_t uniffi_esper_ffi_checksum_func_verify_file(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_VERIFY_MEDIA_BYTES
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_VERIFY_MEDIA_BYTES
 uint16_t uniffi_esper_ffi_checksum_func_verify_media_bytes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_VERIFY_TSA_RESPONSE
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_VERIFY_TSA_RESPONSE
+uint16_t uniffi_esper_ffi_checksum_func_verify_tsa_response(void
     
 );
 #endif

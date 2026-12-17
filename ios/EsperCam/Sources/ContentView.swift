@@ -394,7 +394,7 @@ public final class CaptureViewModel: ObservableObject {
             self.activeSigner = signer
 
             let tMin: TimeToken
-            if let cached = securityManager.cachedTMinToken(maxAge: 86_400) {
+            if let cached = securityManager.cachedTMinToken() {
                 tMin = cached
             } else {
                 tMin = try await securityManager.fetchTMinToken(isTestMode: isDev)
@@ -624,7 +624,7 @@ public final class CaptureViewModel: ObservableObject {
                 }
             }
             let tMin: TimeToken
-            if let cached = securityManager.cachedTMinToken(maxAge: 86_400) {
+            if let cached = securityManager.cachedTMinToken() {
                 tMin = cached
             } else {
                 tMin = try await securityManager.fetchTMinToken(isTestMode: isDev)
@@ -726,6 +726,15 @@ public final class CaptureViewModel: ObservableObject {
                         tmaxAttached = true
                         if self.lastPhotoURL == photoURL {
                             self.lastPhotoURL = persistedMaster
+                        }
+                        if self.isDeveloperMode && self.lastPhotoURL == persistedMaster {
+                            let refreshedReport = await EsperCore.verify(
+                                at: persistedMaster,
+                                allowTestRoots: allowTestRootsForVerify
+                            )
+                            await MainActor.run {
+                                self.lastPhotoReport = refreshedReport
+                            }
                         }
                     } catch {
                         self.errorMessage = "T_max timestamp attachment deferred: \(error.localizedDescription)"

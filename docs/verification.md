@@ -11,11 +11,12 @@ The `esper` CLI (`crates/esper-cli`) verifies media files, inspects container st
 Verifies an `.mp4` or `.jpg` file and exits with status `0` for `VERIFIED_EXACT`, `VERIFIED_REDACTED_EXACT`, or `VERIFIED_INCOMPLETE`, and non-zero otherwise.
 
 ```bash
-cargo run -q -p esper-cli -- verify [--json] [--allow-test-roots] <FILE>
+cargo run -q -p esper-cli -- verify [--json] [--allow-test-roots] [--tsa-root <PATH>] <FILE>
 ```
 
 * `--json`: Emit the machine-readable JSON report conforming to [docs/format/json-schema/verification-report.json](./format/json-schema/verification-report.json).
-* `--allow-test-roots`: Accept synthetic test root certificates (`ESPER-MOCK` / `cert_type = 0` or `255` / `t_min_token_type = 0`) and permit unverified App Attest envelopes as `UNKNOWN_UNTRUSTED`. Omit in production verification workflows.
+* `--allow-test-roots`: Accept synthetic test root certificates (`ESPER-MOCK` / `cert_type = 0` or `255` / `t_min_token_type = 0` / test ML-DSA TSA root) and permit unverified App Attest envelopes as `UNKNOWN_UNTRUSTED`. Omit in production verification workflows. Note that synthetic test TSA roots never set `time_bounds.verified_offline = true`.
+* `--tsa-root <PATH>`: Load an additional DER or PEM root CA certificate (repeatable) into the offline RFC 3161 TSA trust store.
 * **Note on `.mp4` verification:** Signed `.mp4` videos verify exact (`VERIFIED_EXACT` / `VERIFIED_INCOMPLETE`). Video/audio redaction in `0.1.0` is deferred as a future placeholder, while signed `.jpg` photos verify both unredacted and tile-wiped (`VERIFIED_REDACTED_EXACT`) directly in the CLI.
 
 ### `esper dump`
@@ -68,7 +69,7 @@ cargo run -q -p esper-cli -- vectors gen --out-dir test-vectors/v1
 | `INCONCLUSIVE` | Calibration, skew, or observability gate failed, or `1000 < p_nonplanar_bp < 1800`. |
 | `TELEMETRY_ABSENT` | No Layer 1 telemetry recorded (`ext_id = 0`, such as Video Mode). |
 
-> **Note on `time_bounds`:** While offline RFC 3161 CMS verification is unimplemented, `verified_offline` is unconditionally `false`, `t_max` is `null`, and `t_min` reflects the unverified device anchor clock (`capture_start_unix_ms`).
+> **Note on `time_bounds`:** Offline RFC 3161 CMS/ESS/X.509/TSTInfo verification validates `t_min` and `t_max` against bundled public TSA root CAs (and any `--tsa-root` certificates), setting `verified_offline = true` when all present tokens verify against production trusted roots and `tsa_pq_protected = true` when verified tokens use pure ML-DSA (RFC 9881/9882). Software mock test roots (`--allow-test-roots`) keep `verified_offline = false`.
 
 ---
 
@@ -92,10 +93,13 @@ produces (segments 2–5 in `segments`, `scorecard_summary`, and `segment_scorec
   "pq_protection": "SOFTWARE",
   "time_bounds": {
     "t_min": 1700000000000,
+    "t_min_iso": "2023-11-14T22:13:20Z",
     "t_min_source": "RFC3161_TSA",
-    "t_max": null,
-    "t_max_source": null,
-    "verified_offline": false
+    "t_max": 1700000005000,
+    "t_max_iso": "2023-11-14T22:13:25Z",
+    "t_max_source": "RFC3161_TSA",
+    "verified_offline": false,
+    "tsa_pq_protected": true
   },
   "completeness": "COMPLETE_SESSION",
   "redaction_map": [],

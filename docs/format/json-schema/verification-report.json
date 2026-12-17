@@ -207,13 +207,20 @@
     },
     "time_bounds": {
       "type": "object",
-      "required": ["t_min", "t_min_source", "t_max", "t_max_source", "verified_offline"],
+      "required": [
+        "t_min",
+        "t_min_source",
+        "t_max",
+        "t_max_source",
+        "verified_offline",
+        "tsa_pq_protected"
+      ],
       "additionalProperties": false,
       "properties": {
         "t_min": {
           "type": "integer",
           "minimum": 0,
-          "description": "Unix timestamp in milliseconds for lower time bound (reflects the unverified anchor capture_start_unix_ms whenever verified_offline is false)."
+          "description": "Unix timestamp in milliseconds for lower time bound (reflects the verified TSA genTime or the unverified anchor capture_start_unix_ms when verified_offline is false)."
         },
         "t_min_iso": {
           "type": ["string", "null"],
@@ -221,12 +228,12 @@
         },
         "t_min_source": {
           "type": "string",
-          "description": "Protocol supplying the lower bound token (e.g. RFC3161_TSA, ROUGHTIME)."
+          "description": "Protocol supplying the lower bound token (e.g. RFC3161_TSA, TEST_OFFLINE, ROUGHTIME)."
         },
         "t_max": {
           "type": ["integer", "null"],
           "minimum": 0,
-          "description": "Unix timestamp in milliseconds for upper bound (null until receipt is attached)."
+          "description": "Unix timestamp in milliseconds for upper bound (null until verified receipt is attached)."
         },
         "t_max_iso": {
           "type": ["string", "null"],
@@ -238,7 +245,11 @@
         },
         "verified_offline": {
           "type": "boolean",
-          "description": "True if time bounds were verified offline against embedded certificate chains."
+          "description": "True only if all present time-bound tokens verified offline against production trusted TSA root chains."
+        },
+        "tsa_pq_protected": {
+          "type": "boolean",
+          "description": "True if all present RFC 3161 TSA token(s) use pure post-quantum ML-DSA (RFC 9881/9882), including software ML-DSA test TSA roots when allow_test_roots is enabled (where verified_offline remains false); false for classical RSA/ECDSA or non-TSA time bounds."
         }
       }
     },

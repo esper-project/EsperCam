@@ -218,6 +218,26 @@ pub struct VerifyOptions {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct TimeBoundsInfo {
+    pub t_min: u64,
+    pub t_min_iso: Option<String>,
+    pub t_min_source: String,
+    pub t_max: Option<u64>,
+    pub t_max_iso: Option<String>,
+    pub t_max_source: Option<String>,
+    pub verified_offline: bool,
+    pub tsa_pq_protected: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerifiedTsaToken {
+    pub token_der: Vec<u8>,
+    pub gen_time_unix_ms: u64,
+    pub gen_time_iso: String,
+    pub tsa_pq_protected: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct VerificationReport {
     pub authenticity_status: String,
     pub hardware_trust_root: String,
@@ -226,6 +246,7 @@ pub struct VerificationReport {
     pub pq_protection: String,
     pub t_min: Option<u64>,
     pub t_max: Option<u64>,
+    pub time_bounds: TimeBoundsInfo,
     pub completeness: String,
     pub overall_verdict: String,
     pub rule_set_id: String,
@@ -682,10 +703,7 @@ impl CaptureSession {
         let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
         let ephemeral_pubkey = ephemeral_signer.pubkey();
 
-        let capture_start_unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let capture_start_unix_ms = resolve_capture_start_ms(&t_min)?;
 
         let anchor = esper_l2::anchor::build_anchor(
             config.profile_id as u32,
@@ -1181,10 +1199,7 @@ pub fn capture_photo(
     let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
     let ephemeral_pubkey = ephemeral_signer.pubkey();
 
-    let capture_start_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let capture_start_unix_ms = resolve_capture_start_ms(&t_min)?;
 
     let anchor = esper_l2::anchor::build_anchor(
         esper_types::PROFILE_STANDARD,
@@ -1427,6 +1442,17 @@ fn convert_verify_report(
     let report_json = serde_json::to_string_pretty(&report)
         .unwrap_or_else(|_| serde_json::json!({ "source": source_tag }).to_string());
 
+    let time_bounds = TimeBoundsInfo {
+        t_min: report.time_bounds.t_min,
+        t_min_iso: report.time_bounds.t_min_iso.clone(),
+        t_min_source: report.time_bounds.t_min_source.clone(),
+        t_max: report.time_bounds.t_max,
+        t_max_iso: report.time_bounds.t_max_iso.clone(),
+        t_max_source: report.time_bounds.t_max_source.clone(),
+        verified_offline: report.time_bounds.verified_offline,
+        tsa_pq_protected: report.time_bounds.tsa_pq_protected,
+    };
+
     VerificationReport {
         authenticity_status,
         hardware_trust_root,
@@ -1435,6 +1461,7 @@ fn convert_verify_report(
         pq_protection,
         t_min: Some(report.time_bounds.t_min),
         t_max: report.time_bounds.t_max,
+        time_bounds,
         completeness,
         overall_verdict,
         rule_set_id,
@@ -1465,6 +1492,16 @@ pub fn verify_file(
                 pq_protection: "NONE".to_string(),
                 t_min: None,
                 t_max: None,
+                time_bounds: TimeBoundsInfo {
+                    t_min: 0,
+                    t_min_iso: None,
+                    t_min_source: "NONE".to_string(),
+                    t_max: None,
+                    t_max_iso: None,
+                    t_max_source: None,
+                    verified_offline: false,
+                    tsa_pq_protected: false,
+                },
                 completeness: "MISSING_SEGMENTS".to_string(),
                 overall_verdict: Verdict::Inconclusive.as_str().to_string(),
                 rule_set_id: esper_telemetry::RULE_SET_ID.to_string(),
@@ -1589,117 +1626,150 @@ pub fn redact_jpeg_tiles(jpeg_bytes: Vec<u8>, wiped_tiles: Vec<u8>) -> Result<Ve
     Ok(redacted_jpeg)
 }
 
-#[uniffi::export]
-pub fn build_tsa_request(digest: Vec<u8>) -> Vec<u8> {
-    esper_attest::build_tsa_request(&digest)
+fn resolve_capture_start_ms(t_min: &TimeToken) -> Result<u64, EsperError> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    if t_min.token_type == 1 {
+        let gen_time_ms =
+            esper_attest::parse_timestamp_token_gen_time_ms(&t_min.bytes).map_err(|e| {
+                EsperError::CaptureError {
+                    reason: format!("Invalid RFC 3161 T_min TimeStampToken: {e}"),
+                }
+            })?;
+        if now_ms.saturating_add(esper_attest::MAX_DEVICE_CLOCK_SKEW_MS) < gen_time_ms {
+            return Err(EsperError::CaptureError {
+                reason: format!(
+                    "Device clock ({now_ms}) lags T_min genTime ({gen_time_ms}) beyond permitted skew"
+                ),
+            });
+        }
+        let clamped = now_ms.max(gen_time_ms);
+        if clamped > gen_time_ms.saturating_add(esper_attest::MAX_T_MIN_WINDOW_MS) {
+            return Err(EsperError::CaptureError {
+                reason: format!(
+                    "Cached T_min token expired (> 24h old): genTime={gen_time_ms}, now={clamped}"
+                ),
+            });
+        }
+        return Ok(clamped);
+    }
+
+    Ok(now_ms)
 }
 
-fn parse_der_tlv(bytes: &[u8]) -> Result<(u8, &[u8], &[u8]), EsperError> {
-    let tag = *bytes.first().ok_or_else(|| EsperError::CaptureError {
-        reason: "Empty DER TLV element in RFC 3161 receipt".to_string(),
-    })?;
-    let len_byte = *bytes.get(1).ok_or_else(|| EsperError::CaptureError {
-        reason: "Truncated DER length in RFC 3161 receipt".to_string(),
-    })?;
+#[uniffi::export]
+pub fn build_tsa_request(digest: Vec<u8>) -> Result<Vec<u8>, EsperError> {
+    let arr: [u8; 32] = digest
+        .try_into()
+        .map_err(|v: Vec<u8>| EsperError::CaptureError {
+            reason: format!("RFC 3161 SHA-256 digest must be 32 bytes, got {}", v.len()),
+        })?;
+    Ok(esper_attest::build_tsa_request_sha256(&arr))
+}
 
-    let (content_len, header_len) = if len_byte < 0x80 {
-        (len_byte as usize, 2usize)
-    } else if len_byte == 0x80 {
-        return Err(EsperError::CaptureError {
-            reason: "Indefinite DER length is invalid in RFC 3161 receipt".to_string(),
-        });
-    } else {
-        let count = (len_byte & 0x7F) as usize;
-        if count > 4 {
-            return Err(EsperError::CaptureError {
-                reason: "Oversized DER length in RFC 3161 receipt".to_string(),
-            });
-        }
-        let header_end = 2 + count;
-        let len_slice = bytes
-            .get(2..header_end)
-            .ok_or_else(|| EsperError::CaptureError {
-                reason: "Truncated multi-byte DER length in RFC 3161 receipt".to_string(),
-            })?;
-        if len_slice[0] == 0 {
-            return Err(EsperError::CaptureError {
-                reason: "Non-minimal DER length in RFC 3161 receipt".to_string(),
-            });
-        }
-        let mut len = 0usize;
-        for &b in len_slice {
-            len = (len << 8) | (b as usize);
-        }
-        if len < 0x80 {
-            return Err(EsperError::CaptureError {
-                reason: "Non-canonical long-form DER length in RFC 3161 receipt".to_string(),
-            });
-        }
-        (len, header_end)
+/// Builds a deterministic software-mock ML-DSA-65 `TimeStampToken` (DER) for testing only.
+/// Production verifiers (`allow_test_roots = false`) always reject tokens signed by this key.
+#[uniffi::export]
+pub fn build_test_tsa_token_mldsa65(
+    digest: Vec<u8>,
+    gen_time_unix_ms: u64,
+) -> Result<Vec<u8>, EsperError> {
+    let arr: [u8; 32] = digest
+        .try_into()
+        .map_err(|v: Vec<u8>| EsperError::CaptureError {
+            reason: format!("RFC 3161 SHA-256 digest must be 32 bytes, got {}", v.len()),
+        })?;
+    Ok(esper_attest::build_test_tsa_token_mldsa65(
+        &arr,
+        gen_time_unix_ms,
+    ))
+}
+
+#[uniffi::export]
+pub fn verify_tsa_response(
+    resp_bytes: Vec<u8>,
+    expected_digest: Option<Vec<u8>>,
+    allow_test_roots: bool,
+) -> Result<VerifiedTsaToken, EsperError> {
+    let expected_arr: Option<[u8; 32]> = match expected_digest {
+        Some(v) => Some(
+            v.try_into()
+                .map_err(|bad: Vec<u8>| EsperError::CaptureError {
+                    reason: format!("Expected TSA digest must be 32 bytes, got {}", bad.len()),
+                })?,
+        ),
+        None => None,
     };
 
-    let content_end =
-        header_len
-            .checked_add(content_len)
-            .ok_or_else(|| EsperError::CaptureError {
-                reason: "DER length overflow in RFC 3161 receipt".to_string(),
-            })?;
-    let content = bytes
-        .get(header_len..content_end)
-        .ok_or_else(|| EsperError::CaptureError {
-            reason: "Truncated DER content in RFC 3161 receipt".to_string(),
+    let token_der = esper_attest::extract_timestamp_token_from_resp(&resp_bytes).map_err(|e| {
+        EsperError::CryptoError {
+            reason: format!("Invalid RFC 3161 TimeStampResp: {e}"),
+        }
+    })?;
+
+    let store = esper_attest::TsaTrustStore::for_policy(allow_test_roots);
+    let verified = esper_attest::verify_rfc3161_token(&token_der, expected_arr.as_ref(), &store)
+        .map_err(|e| EsperError::CryptoError {
+            reason: format!("RFC 3161 verification failed: {e}"),
         })?;
-    Ok((tag, content, &bytes[content_end..]))
+
+    Ok(VerifiedTsaToken {
+        token_der,
+        gen_time_unix_ms: verified.gen_time_unix_ms,
+        gen_time_iso: verified.gen_time_iso,
+        tsa_pq_protected: verified.pq_protected,
+    })
 }
 
-fn validate_rfc3161_receipt_der(receipt: &[u8]) -> Result<(), EsperError> {
-    if receipt.is_empty() {
-        return Err(EsperError::CaptureError {
-            reason: "RFC 3161 receipt cannot be empty".to_string(),
+fn compute_manifest_final_chain_hash(
+    manifest: &esper_types::EsperManifest,
+) -> Result<[u8; 32], EsperError> {
+    if manifest.chain_records.is_empty() {
+        return Err(EsperError::VerificationError {
+            reason: "Manifest has no segment chain records".to_string(),
         });
     }
-    let (outer_tag, outer_body, outer_rest) = parse_der_tlv(receipt)?;
-    if outer_tag != 0x30 || !outer_rest.is_empty() {
-        return Err(EsperError::CaptureError {
-            reason: "RFC 3161 receipt must be a single complete DER SEQUENCE".to_string(),
-        });
+    let tbs = manifest.session_anchor.to_tbs();
+    let tbs_hash = esper_l2::compute_tbs_hash(&tbs).map_err(|e| EsperError::VerificationError {
+        reason: format!("Failed to hash Anchor_TBS: {e}"),
+    })?;
+    let mut chain = esper_l2::compute_chain_0(&tbs_hash);
+    for record in &manifest.chain_records {
+        let delta_u16 =
+            u16::try_from(record.delta_time_ms).map_err(|_| EsperError::VerificationError {
+                reason: format!("delta_time_ms overflow: {}", record.delta_time_ms),
+            })?;
+        chain = esper_l2::compute_chain_step(&chain, &record.segment_root, delta_u16);
     }
-    let (status_info_tag, status_info_body, token_slice) = parse_der_tlv(outer_body)?;
-    if status_info_tag != 0x30 {
-        return Err(EsperError::CaptureError {
-            reason: "RFC 3161 receipt missing PKIStatusInfo SEQUENCE".to_string(),
-        });
-    }
-    let (pki_status_tag, pki_status_val, _) = parse_der_tlv(status_info_body)?;
-    if pki_status_tag != 0x02 || pki_status_val.len() != 1 || pki_status_val[0] > 1 {
-        return Err(EsperError::CaptureError {
-            reason: "RFC 3161 receipt PKIStatus must be granted (0 or 1)".to_string(),
-        });
-    }
-    if token_slice.is_empty() {
-        return Err(EsperError::CaptureError {
-            reason: "RFC 3161 receipt missing timeStampToken SEQUENCE".to_string(),
-        });
-    }
-    let (token_tag, _token_body, token_rest) = parse_der_tlv(token_slice)?;
-    if token_tag != 0x30 || !token_rest.is_empty() {
-        return Err(EsperError::CaptureError {
-            reason: "RFC 3161 receipt timeStampToken must be a single complete DER SEQUENCE"
-                .to_string(),
-        });
-    }
-    Ok(())
+    Ok(chain)
 }
 
 #[uniffi::export]
 pub fn attach_tmax_receipt(path: String, receipt: Vec<u8>) -> Result<(), EsperError> {
-    validate_rfc3161_receipt_der(&receipt)?;
+    attach_tmax_receipt_with_options(path, receipt, false)
+}
+
+#[uniffi::export]
+pub fn attach_tmax_receipt_with_options(
+    path: String,
+    receipt: Vec<u8>,
+    allow_test_roots: bool,
+) -> Result<(), EsperError> {
+    if receipt.is_empty() {
+        return Err(EsperError::CaptureError {
+            reason: "RFC 3161 T_max receipt cannot be empty".to_string(),
+        });
+    }
 
     let media_bytes = std::fs::read(&path).map_err(|e| EsperError::IoError {
         reason: e.to_string(),
     })?;
 
-    if media_bytes.starts_with(&[0xFF, 0xD8]) {
+    let is_jpeg = media_bytes.starts_with(&[0xFF, 0xD8]);
+    let mut manifest = if is_jpeg {
         let jumbf_data = esper_jpeg::extract_app11_jumbf(&media_bytes).map_err(|e| {
             EsperError::CaptureError {
                 reason: format!("Failed to extract APP11 JUMBF: {e}"),
@@ -1710,42 +1780,49 @@ pub fn attach_tmax_receipt(path: String, receipt: Vec<u8>) -> Result<(), EsperEr
                 reason: format!("Failed to extract JUMBF manifest: {e}"),
             }
         })?;
-        let mut manifest = esper_manifest::deserialize_manifest(&manifest_cbor).map_err(|e| {
+        esper_manifest::deserialize_manifest(&manifest_cbor).map_err(|e| {
             EsperError::CaptureError {
                 reason: format!("Failed to deserialize JPEG manifest: {e}"),
             }
-        })?;
-
-        manifest.t_max_receipt = Some(esper_types::TMaxReceipt::new(
-            esper_types::T_MAX_RECEIPT_RFC3161,
-            receipt,
-        ));
-
-        let cbor_bytes = esper_manifest::serialize_manifest(&manifest).map_err(|e| {
+        })?
+    } else {
+        esper_manifest::extract_manifest_from_fmp4(&media_bytes).map_err(|e| {
             EsperError::CaptureError {
                 reason: e.to_string(),
             }
-        })?;
-        let new_jumbf = esper_jumbf::wrap_jumbf_manifest(&cbor_bytes);
-        let updated_jpeg =
-            esper_jpeg::inject_app11_jumbf(&media_bytes, &new_jumbf, 1).map_err(|e| {
-                EsperError::CaptureError {
-                    reason: format!("Failed to inject APP11 JUMBF: {e}"),
-                }
-            })?;
+        })?
+    };
 
-        std::fs::write(&path, updated_jpeg).map_err(|e| EsperError::IoError {
-            reason: e.to_string(),
-        })?;
+    let final_chain_hash = compute_manifest_final_chain_hash(&manifest)?;
+    let tsa_store = esper_attest::TsaTrustStore::for_policy(allow_test_roots);
+    let verified_max =
+        esper_attest::verify_rfc3161_token(&receipt, Some(&final_chain_hash), &tsa_store).map_err(
+            |e| EsperError::CaptureError {
+                reason: format!("T_max RFC 3161 TimeStampToken verification failed: {e}"),
+            },
+        )?;
 
-        return Ok(());
+    let (t_min_ms, t_min_acc) = if manifest.session_anchor.t_min_token_type == 1 {
+        esper_attest::parse_timestamp_token_gen_time_and_accuracy_ms(
+            &manifest.session_anchor.t_min_time_token,
+        )
+        .map_err(|e| EsperError::CaptureError {
+            reason: format!("Invalid RFC 3161 T_min TimeStampToken in manifest: {e}"),
+        })?
+    } else {
+        (manifest.session_anchor.capture_start_unix_ms, 0u64)
+    };
+    let allowed_skew = esper_attest::MAX_INTER_TSA_SKEW_MS
+        .saturating_add(t_min_acc)
+        .saturating_add(verified_max.accuracy_ms);
+    if verified_max.gen_time_unix_ms.saturating_add(allowed_skew) < t_min_ms {
+        return Err(EsperError::CaptureError {
+            reason: format!(
+                "T_max ({}) precedes T_min ({t_min_ms}) beyond {allowed_skew} ms skew",
+                verified_max.gen_time_unix_ms
+            ),
+        });
     }
-
-    let mut manifest = esper_manifest::extract_manifest_from_fmp4(&media_bytes).map_err(|e| {
-        EsperError::CaptureError {
-            reason: e.to_string(),
-        }
-    })?;
 
     manifest.t_max_receipt = Some(esper_types::TMaxReceipt::new(
         esper_types::T_MAX_RECEIPT_RFC3161,
@@ -1758,16 +1835,62 @@ pub fn attach_tmax_receipt(path: String, receipt: Vec<u8>) -> Result<(), EsperEr
         })?;
     let jumbf_payload = esper_jumbf::wrap_jumbf_manifest(&cbor_bytes);
 
-    let updated_mp4 =
+    let updated_media = if is_jpeg {
+        esper_jpeg::inject_app11_jumbf(&media_bytes, &jumbf_payload, 1).map_err(|e| {
+            EsperError::CaptureError {
+                reason: format!("Failed to inject APP11 JUMBF: {e}"),
+            }
+        })?
+    } else {
         esper_bmff::replace_esper_uuid(&media_bytes, &jumbf_payload).map_err(|e| {
             EsperError::CaptureError {
                 reason: e.to_string(),
             }
-        })?;
+        })?
+    };
 
-    std::fs::write(&path, updated_mp4).map_err(|e| EsperError::IoError {
-        reason: e.to_string(),
-    })?;
+    atomic_write_file(&path, &updated_media)?;
+
+    Ok(())
+}
+
+fn atomic_write_file(path: &str, data: &[u8]) -> Result<(), EsperError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let target = std::path::Path::new(path);
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{}", std::process::id(), seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(EsperError::IoError {
+            reason: e.to_string(),
+        });
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(EsperError::IoError {
+            reason: e.to_string(),
+        });
+    }
 
     Ok(())
 }
@@ -1797,25 +1920,7 @@ pub fn extract_final_chain_hash(media_bytes: Vec<u8>) -> Result<Vec<u8>, EsperEr
         })?
     };
 
-    if manifest.chain_records.is_empty() {
-        return Err(EsperError::VerificationError {
-            reason: "Manifest has no segment chain records".to_string(),
-        });
-    }
-
-    let tbs = manifest.session_anchor.to_tbs();
-    let tbs_hash = esper_l2::compute_tbs_hash(&tbs).map_err(|e| EsperError::VerificationError {
-        reason: format!("Failed to hash Anchor_TBS: {e}"),
-    })?;
-    let mut chain = esper_l2::compute_chain_0(&tbs_hash);
-    for record in &manifest.chain_records {
-        let delta_u16 =
-            u16::try_from(record.delta_time_ms).map_err(|_| EsperError::VerificationError {
-                reason: format!("delta_time_ms overflow: {}", record.delta_time_ms),
-            })?;
-        chain = esper_l2::compute_chain_step(&chain, &record.segment_root, delta_u16);
-    }
-    Ok(chain.to_vec())
+    compute_manifest_final_chain_hash(&manifest).map(|h| h.to_vec())
 }
 
 // ==============================================================================
@@ -1832,6 +1937,20 @@ mod tests {
     };
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::SigningKey;
+
+    fn now_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn test_t_min_token() -> TimeToken {
+        TimeToken {
+            token_type: 0x01,
+            bytes: esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], now_unix_ms()),
+        }
+    }
 
     struct TestSigner {
         sk: SigningKey,
@@ -2046,10 +2165,7 @@ mod tests {
             device_model: "iPhone16,2".to_string(),
         };
         let signer = Arc::new(TestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
 
         session
@@ -2137,10 +2253,7 @@ mod tests {
             device_model: "iPhone16,2".to_string(),
         };
         let signer = Arc::new(TestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
 
         let moof = make_test_box(b"moof", b"moof_sample_content_1");
@@ -2192,8 +2305,17 @@ mod tests {
     #[test]
     fn test_tsa_request_and_tmax_attachment() {
         let digest = vec![0x33u8; 32];
-        let req = build_tsa_request(digest);
+        let req = build_tsa_request(digest.clone()).expect("build_tsa_request");
         assert_eq!(req.len(), 59);
+        assert!(build_tsa_request(vec![0x33u8; 31]).is_err());
+
+        // Verify TimeStampResp verification & canonical token extraction
+        let test_resp = esper_attest::build_test_tsa_response_mldsa65(&[0x33u8; 32], now_unix_ms());
+        assert!(verify_tsa_response(test_resp.clone(), Some(digest.clone()), false).is_err());
+        let verified_resp =
+            verify_tsa_response(test_resp, Some(digest), true).expect("verify_tsa_response");
+        assert!(verified_resp.tsa_pq_protected);
+        assert!(!verified_resp.token_der.is_empty());
 
         let tmp_dir = std::env::temp_dir();
         let pid = std::process::id();
@@ -2215,10 +2337,7 @@ mod tests {
             device_model: "iPhone16,2".to_string(),
         };
         let signer = Arc::new(TestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
         let _ = session.on_media_segment(
             vec![0xaa],
@@ -2242,30 +2361,58 @@ mod tests {
 
         let _ = recover_session(journal_path.clone(), media_path.clone()).unwrap();
 
-        let receipt = vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00];
-        let attach_res = attach_tmax_receipt(media_path.clone(), receipt);
-        assert!(attach_res.is_ok());
+        let signed_bytes = std::fs::read(&media_path).unwrap();
+        let final_chain_hash: [u8; 32] = extract_final_chain_hash(signed_bytes)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let t_max_tok =
+            esper_attest::build_test_tsa_token_mldsa65(&final_chain_hash, now_unix_ms() + 1_000);
 
-        // Empty and malformed receipts (including tokenless TimeStampResp) must fail closed
+        // Production mode rejects software mock test root
+        assert!(attach_tmax_receipt(media_path.clone(), t_max_tok.clone()).is_err());
+
+        // Test-root mode succeeds when digest & T_min ordering match
+        attach_tmax_receipt_with_options(media_path.clone(), t_max_tok, true).unwrap();
+
+        // Empty, wrong-digest, and malformed receipts must fail closed without altering file
         let snapshot = std::fs::read(&media_path).unwrap();
-        assert!(attach_tmax_receipt(media_path.clone(), vec![]).is_err());
-        assert!(attach_tmax_receipt(media_path.clone(), vec![0x30, 0x06, 0x01, 0x02]).is_err());
-        assert!(attach_tmax_receipt(
+        assert!(attach_tmax_receipt_with_options(media_path.clone(), vec![], true).is_err());
+        assert!(attach_tmax_receipt_with_options(
             media_path.clone(),
-            vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00] // missing timeStampToken
+            vec![0x30, 0x06, 0x01, 0x02],
+            true
         )
         .is_err());
-        assert!(attach_tmax_receipt(
-            media_path.clone(),
-            vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00, 0xFF] // trailing bytes
-        )
-        .is_err());
-        assert!(attach_tmax_receipt(
-            media_path.clone(),
-            vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x02, 0x30, 0x00] // PKIStatus rejection
-        )
-        .is_err());
+        let wrong_digest_tok =
+            esper_attest::build_test_tsa_token_mldsa65(&[0xffu8; 32], now_unix_ms() + 1_000);
+        assert!(
+            attach_tmax_receipt_with_options(media_path.clone(), wrong_digest_tok, true).is_err()
+        );
+        let earlier_tok = esper_attest::build_test_tsa_token_mldsa65(&final_chain_hash, 1_000_000);
+        assert!(attach_tmax_receipt_with_options(media_path.clone(), earlier_tok, true).is_err());
         assert_eq!(std::fs::read(&media_path).unwrap(), snapshot);
+
+        // Corrupted T_min token must fail closed on attach_tmax_receipt instead of falling back
+        let mut bad_tmin_manifest = esper_manifest::extract_manifest_from_fmp4(&snapshot).unwrap();
+        bad_tmin_manifest.session_anchor.t_min_time_token = vec![0x30, 0x03, 0x02, 0x01, 0x00];
+        let bad_tmin_mp4 =
+            esper_manifest::embed_manifest_in_fmp4(&mp4, &bad_tmin_manifest).unwrap();
+        let bad_tmin_path = tmp_dir
+            .join(format!("tmax_bad_tmin_{pid}.mp4"))
+            .to_string_lossy()
+            .to_string();
+        std::fs::write(&bad_tmin_path, &bad_tmin_mp4).unwrap();
+        let bad_tmin_hash: [u8; 32] = extract_final_chain_hash(bad_tmin_mp4)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let matching_tmax =
+            esper_attest::build_test_tsa_token_mldsa65(&bad_tmin_hash, now_unix_ms() + 2_000);
+        assert!(
+            attach_tmax_receipt_with_options(bad_tmin_path.clone(), matching_tmax, true).is_err()
+        );
+        let _ = std::fs::remove_file(bad_tmin_path);
 
         let _ = std::fs::remove_file(journal_path);
         let _ = std::fs::remove_file(media_path);
@@ -2274,10 +2421,7 @@ mod tests {
     #[test]
     fn test_capture_photo_l1_leaf0_and_verification() {
         let signer = Arc::new(TestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
 
         // 1. Missing/empty Leaf 0 fails closed
         let empty_input = PhotoInput {
@@ -2323,10 +2467,7 @@ mod tests {
     #[test]
     fn test_ffi_redact_jpeg_tiles_and_attach_tmax_receipt_jpeg() {
         let signer = Arc::new(TestSigner::new());
-        let t_min = TimeToken {
-            token_type: 1,
-            bytes: vec![0x11; 16],
-        };
+        let t_min = test_t_min_token();
         let leaf0_bytes = esper_telemetry::default_rear_3d_leaf0(777_000)
             .to_cbor()
             .unwrap();
@@ -2347,9 +2488,18 @@ mod tests {
 
         let tmp_jpg = std::env::temp_dir().join(format!("esper_tmax_{}.jpg", std::process::id()));
         std::fs::write(&tmp_jpg, &signed).unwrap();
-        let receipt = vec![0x30, 0x07, 0x30, 0x03, 0x02, 0x01, 0x00, 0x30, 0x00];
-        attach_tmax_receipt(tmp_jpg.to_string_lossy().to_string(), receipt.clone())
-            .expect("attach_tmax_receipt on JPEG");
+        let final_chain_hash: [u8; 32] = extract_final_chain_hash(signed)
+            .expect("extract_final_chain_hash")
+            .try_into()
+            .unwrap();
+        let receipt =
+            esper_attest::build_test_tsa_token_mldsa65(&final_chain_hash, now_unix_ms() + 1_000);
+        attach_tmax_receipt_with_options(
+            tmp_jpg.to_string_lossy().to_string(),
+            receipt.clone(),
+            true,
+        )
+        .expect("attach_tmax_receipt on JPEG");
 
         let updated_bytes = std::fs::read(&tmp_jpg).unwrap();
         let jumbf = esper_jpeg::extract_app11_jumbf(&updated_bytes).unwrap();
@@ -2411,10 +2561,7 @@ mod tests {
     #[test]
     fn test_ffi_capture_photo_hybrid_mldsa65_suites_and_tamper_rejection() {
         let signer = Arc::new(HybridTestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(888_000)
             .to_cbor()
             .unwrap();
@@ -2480,10 +2627,7 @@ mod tests {
     #[test]
     fn test_ffi_unsupported_suite_0x0003_rejected_fail_closed() {
         let signer = Arc::new(HybridTestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(999_000)
             .to_cbor()
             .unwrap();
@@ -2523,10 +2667,7 @@ mod tests {
     #[test]
     fn test_ffi_verify_redacted_false_rejects_redacted_photo() {
         let signer = Arc::new(HybridTestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(999_000)
             .to_cbor()
             .unwrap();
@@ -2572,10 +2713,7 @@ mod tests {
     #[test]
     fn test_ffi_extract_final_chain_hash_and_recover_session_id() {
         let signer = Arc::new(HybridTestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let leaf0_bytes = esper_telemetry::default_front_3d_leaf0(999_000)
             .to_cbor()
             .unwrap();
@@ -2705,10 +2843,7 @@ mod tests {
                 device_model: "iPhone16,2".to_string(),
             },
             signer,
-            TimeToken {
-                token_type: 0x01,
-                bytes: vec![0x01, 0x02, 0x03],
-            },
+            test_t_min_token(),
             tmp_journal.clone(),
         )
         .expect("start");
@@ -2758,10 +2893,7 @@ mod tests {
         let _ = std::fs::remove_file(&media_path);
 
         let signer = Arc::new(TestSigner::new());
-        let t_min = TimeToken {
-            token_type: 0x01,
-            bytes: vec![0x01, 0x02, 0x03],
-        };
+        let t_min = test_t_min_token();
         let session = CaptureSession::start(
             SessionConfig {
                 profile_id: 0x01,

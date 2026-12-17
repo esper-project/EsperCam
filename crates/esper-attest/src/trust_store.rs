@@ -1,19 +1,46 @@
 use crate::app_attest::{AppAttestEnvelope, ParsedAuthData};
 use crate::error::AttestError;
+use crate::tsa_roots::TsaTrustStore;
 use crate::types::{HardwareTrustRoot, IdentityMode, PqProtection, TrustVerification};
 use esper_types::{
     CRYPTO_SUITE_P256_SE_MLDSA, CRYPTO_SUITE_P256_SW_MLDSA, PROFILE_ANONYMOUS, PROFILE_STANDARD,
 };
 
-/// Trust Store holding validated roots and policy flags.
+/// Trust Store holding validated hardware and RFC 3161 TSA roots and policy flags.
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     pub allow_test_roots: bool,
+    tsa_roots: TsaTrustStore,
 }
 
 impl TrustStore {
     pub fn new(allow_test_roots: bool) -> Self {
-        Self { allow_test_roots }
+        Self {
+            allow_test_roots,
+            tsa_roots: TsaTrustStore::for_policy(allow_test_roots),
+        }
+    }
+
+    pub fn production() -> Self {
+        Self::new(false)
+    }
+
+    pub fn with_test_roots() -> Self {
+        Self::new(true)
+    }
+
+    pub fn with_extra_tsa_root_der(mut self, cert_der: &[u8]) -> Result<Self, AttestError> {
+        self.tsa_roots = self.tsa_roots.with_extra_root_der(cert_der)?;
+        Ok(self)
+    }
+
+    pub fn with_extra_tsa_root_bytes(mut self, bytes: &[u8]) -> Result<Self, AttestError> {
+        self.tsa_roots = self.tsa_roots.with_extra_root_bytes(bytes)?;
+        Ok(self)
+    }
+
+    pub fn tsa_roots(&self) -> &TsaTrustStore {
+        &self.tsa_roots
     }
 
     /// Validates the signer certificate and determines the root of trust, identity mode,

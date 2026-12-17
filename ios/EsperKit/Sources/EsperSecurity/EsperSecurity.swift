@@ -8,6 +8,11 @@ import Security
 #endif
 import EsperCore
 
+private struct CachedTsaToken: Codable {
+    let tokenDer: Data
+    let genTimeUnixMs: UInt64
+}
+
 #if !targetEnvironment(simulator) && !os(macOS) && canImport(Security)
 private enum AppAttestKeychainStore {
     private static let service = "org.esper.security.attestation"
@@ -18,8 +23,9 @@ private enum AppAttestKeychainStore {
     private static let mldsaSeKey = "dsk_mldsa65_se_data"
     private static let mldsaSwKey = "dsk_mldsa65_sw_icr"
     private static let mldsaSeedKey = "dsk_mldsa65_seed"
-    private static let tsaTokenKey = "dsk_cached_tsa_token"
-    private static let tsaTimestampKey = "dsk_cached_tsa_timestamp"
+    private static let tsaTokenV2Key = "dsk_cached_tsa_token_v2"
+    private static let legacyTsaTokenKey = "dsk_cached_tsa_token"
+    private static let legacyTsaTimestampKey = "dsk_cached_tsa_timestamp"
 
     @discardableResult
     private static func saveData(_ data: Data, account: String) -> Bool {
@@ -130,30 +136,29 @@ private enum AppAttestKeychainStore {
         return str
     }
 
-    static func saveTsaToken(_ data: Data) {
-        saveData(data, account: tsaTokenKey)
-        let now = String(Date().timeIntervalSince1970)
-        if let tsData = now.data(using: .utf8) {
-            saveData(tsData, account: tsaTimestampKey)
+    static func saveTsaToken(_ tokenDer: Data, genTimeUnixMs: UInt64) {
+        let entry = CachedTsaToken(tokenDer: tokenDer, genTimeUnixMs: genTimeUnixMs)
+        if let encoded = try? JSONEncoder().encode(entry) {
+            saveData(encoded, account: tsaTokenV2Key)
         }
     }
 
-    static func loadCachedTsaToken(maxAge: TimeInterval = 86_400) -> Data? {
-        guard let token = loadData(account: tsaTokenKey),
-              let tsData = loadData(account: tsaTimestampKey),
-              let tsStr = String(data: tsData, encoding: .utf8),
-              let timestamp = Double(tsStr) else {
+    static func loadCachedTsaToken(maxAge: TimeInterval = 79_200) -> Data? {
+        guard let encoded = loadData(account: tsaTokenV2Key),
+              let entry = try? JSONDecoder().decode(CachedTsaToken.self, from: encoded),
+              !entry.tokenDer.isEmpty else {
             return nil
         }
-        let age = Date().timeIntervalSince1970 - timestamp
-        guard age >= 0 && age <= maxAge else {
+        let tokenSec = TimeInterval(entry.genTimeUnixMs) / 1000.0
+        let age = Date().timeIntervalSince1970 - tokenSec
+        guard age >= -60.0 && age <= maxAge else {
             return nil
         }
-        return token
+        return entry.tokenDer
     }
 
     static func clearCachedTsaToken() {
-        for account in [tsaTokenKey, tsaTimestampKey] {
+        for account in [tsaTokenV2Key, legacyTsaTokenKey, legacyTsaTimestampKey] {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
@@ -165,28 +170,32 @@ private enum AppAttestKeychainStore {
 }
 #else
 private enum AppAttestKeychainStore {
-    private static var inMemoryTsaToken: Data?
-    private static var inMemoryTsaTimestamp: TimeInterval?
+    private static let lock = NSLock()
+    private static var inMemoryTsaToken: CachedTsaToken?
 
-    static func saveTsaToken(_ data: Data) {
-        inMemoryTsaToken = data
-        inMemoryTsaTimestamp = Date().timeIntervalSince1970
+    static func saveTsaToken(_ tokenDer: Data, genTimeUnixMs: UInt64) {
+        lock.withLock {
+            inMemoryTsaToken = CachedTsaToken(tokenDer: tokenDer, genTimeUnixMs: genTimeUnixMs)
+        }
     }
 
-    static func loadCachedTsaToken(maxAge: TimeInterval = 86_400) -> Data? {
-        guard let token = inMemoryTsaToken, let timestamp = inMemoryTsaTimestamp else {
+    static func loadCachedTsaToken(maxAge: TimeInterval = 79_200) -> Data? {
+        let entry = lock.withLock { inMemoryTsaToken }
+        guard let entry, !entry.tokenDer.isEmpty else {
             return nil
         }
-        let age = Date().timeIntervalSince1970 - timestamp
-        guard age >= 0 && age <= maxAge else {
+        let tokenSec = TimeInterval(entry.genTimeUnixMs) / 1000.0
+        let age = Date().timeIntervalSince1970 - tokenSec
+        guard age >= -60.0 && age <= maxAge else {
             return nil
         }
-        return token
+        return entry.tokenDer
     }
 
     static func clearCachedTsaToken() {
-        inMemoryTsaToken = nil
-        inMemoryTsaTimestamp = nil
+        lock.withLock {
+            inMemoryTsaToken = nil
+        }
     }
 }
 #endif
@@ -608,8 +617,24 @@ public final class EsperSecurityManager {
         EsperHardwareSigner(testMode: testMode, ephemeral: ephemeral)
     }
 
-    public static let defaultTSAURL = URL(string: "https://timestamp.sectigo.com")!
-    public static let fallbackTSAURL = URL(string: "https://freetsa.org/tsr")!
+    public static let defaultTSAURL = URL(string: "https://timestamp.acs.microsoft.com")!
+    public static let fallbackTSAURL = URL(string: "https://zeitstempel.dfn.de")!
+    public static let defaultTSAURLs: [URL] = [defaultTSAURL, fallbackTSAURL]
+    public static let defaultTMinCacheMaxAge: TimeInterval = 79_200
+
+    private static func randomSeed32() -> Data {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        #if canImport(Security)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return Data(bytes)
+        }
+        #endif
+        var rng = SystemRandomNumberGenerator()
+        for idx in bytes.indices {
+            bytes[idx] = UInt8.random(in: 0...255, using: &rng)
+        }
+        return Data(bytes)
+    }
 
     /// Performs hardware App Attest enrollment using a production hardware signer.
     public func enrollWithAppAttest() async throws -> SignerCertificate {
@@ -621,28 +646,23 @@ public final class EsperSecurityManager {
         try await signer.enrollWithAppAttest()
     }
 
-    /// Fetches a T_min time-bound token from an RFC 3161 TSA server.
+    /// Fetches a `T_min` time-bound `TimeStampToken` from an RFC 3161 TSA server.
     ///
-    /// 1. Queries RFC 3161 TSA server with 2.0s timeout and genuine SHA-256 TimeStampReq.
-    /// 2. If online fetch succeeds, caches the token for up to 24 hours.
-    /// 3. If offline/timed out, returns cached token if <= 24 hours old.
+    /// 1. Queries RFC 3161 TSA server(s) with a 2.0s timeout and a fresh random SHA-256 `TimeStampReq`.
+    /// 2. Verifies the returned `TimeStampResp` offline against trusted WebPKI roots (`allowTestRoots: false`)
+    ///    and caches the unwrapped canonical `TimeStampToken` DER for up to 22 hours against its `genTime`.
+    /// 3. If offline/timed out, returns cached token if `<= 22` hours old.
     /// 4. If no cached token is available:
-    ///    - `isTestMode == true`: returns tokenType: 0x00 (strictly marked test token, rejected by production verifiers).
-    ///    - `isTestMode == false`: fails closed by throwing EsperError.SecurityError.
+    ///    - `isTestMode == true`: returns `tokenType: 0x00` (strictly marked test token, rejected by production verifiers).
+    ///    - `isTestMode == false`: fails closed by throwing `EsperError.SecurityError`.
     public func fetchTMinToken(
         tsaURL: URL? = nil,
         timeout: TimeInterval = 2.0,
         isTestMode: Bool = false
     ) async throws -> TimeToken {
-        let targetURL = tsaURL ?? Self.defaultTSAURL
-        let dummyDigest = Data(repeating: 0xaa, count: 32)
-        let requestBody = EsperCore.buildTsaRequest(digest: dummyDigest)
-
-        var request = URLRequest(url: targetURL, timeoutInterval: timeout)
-        request.httpMethod = "POST"
-        request.setValue("application/timestamp-query", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/timestamp-reply", forHTTPHeaderField: "Accept")
-        request.httpBody = requestBody
+        let seed = Self.randomSeed32()
+        let requestBody = try EsperCore.buildTsaRequest(digest: seed)
+        let candidateURLs = tsaURL.map { [$0] } ?? Self.defaultTSAURLs
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
@@ -650,45 +670,46 @@ public final class EsperSecurityManager {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        var fetchedData: Data? = nil
-        do {
-            let (data, response) = try await session.data(for: request)
-            if let httpResponse = response as? HTTPURLResponse,
-               httpResponse.statusCode == 200,
-               Self.isValidRfc3161GrantedResponse(data) {
-                fetchedData = data
+        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        var verifiedToken: VerifiedTsaToken? = nil
+        for (index, candidateURL) in candidateURLs.enumerated() {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.05 else { break }
+            let budget: TimeInterval = (candidateURLs.count > 1 && index == 0)
+                ? min(remaining, max(0.2, timeout * 0.6))
+                : remaining
+
+            var request = URLRequest(url: candidateURL, timeoutInterval: budget)
+            request.httpMethod = "POST"
+            request.setValue("application/timestamp-query", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/timestamp-reply", forHTTPHeaderField: "Accept")
+            request.httpBody = requestBody
+
+            if let (data, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               http.statusCode == 200,
+               let verified = try? EsperCore.verifyTsaResponse(
+                   respBytes: data,
+                   expectedDigest: seed,
+                   allowTestRoots: false
+               ) {
+                verifiedToken = verified
+                break
             }
-        } catch {
-            // Primary TSA failed or timed out
         }
 
-        // If primary default TSA failed, attempt fallback HTTPS TSA server
-        if fetchedData == nil && tsaURL == nil {
-            var fallbackReq = URLRequest(url: Self.fallbackTSAURL, timeoutInterval: timeout)
-            fallbackReq.httpMethod = "POST"
-            fallbackReq.setValue("application/timestamp-query", forHTTPHeaderField: "Content-Type")
-            fallbackReq.setValue("application/timestamp-reply", forHTTPHeaderField: "Accept")
-            fallbackReq.httpBody = requestBody
-            if let (fbData, fbResp) = try? await session.data(for: fallbackReq),
-               let fbHttp = fbResp as? HTTPURLResponse,
-               fbHttp.statusCode == 200,
-               Self.isValidRfc3161GrantedResponse(fbData) {
-                fetchedData = fbData
-            }
+        if let verified = verifiedToken {
+            AppAttestKeychainStore.saveTsaToken(verified.tokenDer, genTimeUnixMs: verified.genTimeUnixMs)
+            return TimeToken(tokenType: 0x01, bytes: verified.tokenDer)
         }
 
-        if let validData = fetchedData {
-            AppAttestKeychainStore.saveTsaToken(validData)
-            return TimeToken(tokenType: 0x01, bytes: validData)
-        }
-
-        if let cached = AppAttestKeychainStore.loadCachedTsaToken(maxAge: 86_400) {
-            return TimeToken(tokenType: 0x01, bytes: cached)
+        if let cached = cachedTMinToken(maxAge: Self.defaultTMinCacheMaxAge) {
+            return cached
         }
 
         if !isTestMode {
             throw EsperError.SecurityError(
-                reason: "RFC 3161 TSA server unreachable and no valid cached token available within 24 hours"
+                reason: "RFC 3161 TSA server unreachable and no valid cached token available within 22 hours"
             )
         }
 
@@ -696,8 +717,8 @@ public final class EsperSecurityManager {
         return TimeToken(tokenType: 0x00, bytes: Data("ESPER-TEST-TSA-TOKEN".utf8))
     }
 
-    /// Returns the cached `T_min` token if one is available and within `maxAge` (default 24h).
-    public func cachedTMinToken(maxAge: TimeInterval = 86_400) -> TimeToken? {
+    /// Returns the cached `T_min` token if one is available and within `maxAge` (default 22h).
+    public func cachedTMinToken(maxAge: TimeInterval = EsperSecurityManager.defaultTMinCacheMaxAge) -> TimeToken? {
         guard let cached = AppAttestKeychainStore.loadCachedTsaToken(maxAge: maxAge) else {
             return nil
         }
@@ -705,8 +726,11 @@ public final class EsperSecurityManager {
     }
 
     /// Explicitly seeds the `T_min` cache (primarily for deterministic testing).
-    public func cacheTMinToken(_ bytes: Data) {
-        AppAttestKeychainStore.saveTsaToken(bytes)
+    public func cacheTMinToken(
+        _ tokenDer: Data,
+        genTimeUnixMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        AppAttestKeychainStore.saveTsaToken(tokenDer, genTimeUnixMs: genTimeUnixMs)
     }
 
     /// Clears the cached `T_min` token (primarily for deterministic testing).
@@ -722,13 +746,14 @@ public final class EsperSecurityManager {
         timeout: TimeInterval = 2.0,
         isTestMode: Bool = false
     ) async -> TimeToken? {
-        if let cached = cachedTMinToken(maxAge: 86_400) {
+        if let cached = cachedTMinToken(maxAge: Self.defaultTMinCacheMaxAge) {
             return cached
         }
         return try? await fetchTMinToken(tsaURL: tsaURL, timeout: timeout, isTestMode: isTestMode)
     }
 
-    /// Fetches a `T_max` RFC 3161 timestamp receipt bound to a capture's 32-byte manifest/chain digest.
+    /// Fetches and cryptographically verifies a canonical `T_max` RFC 3161 `TimeStampToken` (DER)
+    /// bound to a capture's 32-byte `Final_Chain_Hash` digest.
     ///
     /// Waits at most `timeout` seconds (default `1.5s` on capture stop per Esper v1 spec) across primary
     /// and fallback TSA servers. Returns `nil` if offline or timed out so the caller can save with
@@ -738,9 +763,9 @@ public final class EsperSecurityManager {
         tsaURL: URL? = nil,
         timeout: TimeInterval = 1.5
     ) async -> Data? {
-        guard !digest.isEmpty, timeout > 0 else { return nil }
+        guard digest.count == 32, timeout > 0 else { return nil }
+        guard let requestBody = try? EsperCore.buildTsaRequest(digest: digest) else { return nil }
 
-        let requestBody = EsperCore.buildTsaRequest(digest: digest)
         let deadline = Date().addingTimeInterval(timeout)
 
         func queryTSA(_ url: URL, budget: TimeInterval) async -> Data? {
@@ -761,8 +786,12 @@ public final class EsperSecurityManager {
                 let (data, response) = try await session.data(for: req)
                 if let http = response as? HTTPURLResponse,
                    http.statusCode == 200,
-                   Self.isValidRfc3161GrantedResponse(data) {
-                    return data
+                   let verified = try? EsperCore.verifyTsaResponse(
+                       respBytes: data,
+                       expectedDigest: digest,
+                       allowTestRoots: false
+                   ) {
+                    return verified.tokenDer
                 }
             } catch {
                 // Offline or timed out
@@ -772,62 +801,18 @@ public final class EsperSecurityManager {
 
         let primaryURL = tsaURL ?? Self.defaultTSAURL
         let primaryBudget = tsaURL == nil ? min(timeout, max(0.2, timeout * 0.6)) : timeout
-        if let receipt = await queryTSA(primaryURL, budget: primaryBudget) {
-            return receipt
+        if let tokenDer = await queryTSA(primaryURL, budget: primaryBudget) {
+            return tokenDer
         }
 
         if tsaURL == nil {
             let remaining = deadline.timeIntervalSinceNow
-            if remaining > 0.05, let fallbackReceipt = await queryTSA(Self.fallbackTSAURL, budget: remaining) {
-                return fallbackReceipt
+            if remaining > 0.05, let fallbackTokenDer = await queryTSA(Self.fallbackTSAURL, budget: remaining) {
+                return fallbackTokenDer
             }
         }
 
         return nil
-    }
-
-    /// Parses an RFC 3161 DER `TimeStampResp` header (`SEQUENCE { PKIStatusInfo SEQUENCE { INTEGER status ... } ... }`)
-    /// and returns `true` only if `PKIStatus` is `0` (`granted`) or `1` (`grantedWithMods`) with a non-empty token.
-    private static func isValidRfc3161GrantedResponse(_ data: Data) -> Bool {
-        func readTLV(at offset: Int, in bytes: Data) -> (tag: UInt8, valueStart: Int, valueEnd: Int)? {
-            guard offset < bytes.count else { return nil }
-            let tag = bytes[offset]
-            let lenPos = offset + 1
-            guard lenPos < bytes.count else { return nil }
-            let firstLen = bytes[lenPos]
-            var headerEnd = lenPos + 1
-            let length: Int
-            if firstLen < 0x80 {
-                length = Int(firstLen)
-            } else {
-                let numBytes = Int(firstLen & 0x7f)
-                guard numBytes >= 1, numBytes <= 4, headerEnd + numBytes <= bytes.count else { return nil }
-                var acc = 0
-                for i in 0..<numBytes {
-                    acc = (acc << 8) | Int(bytes[headerEnd + i])
-                }
-                guard acc >= 0x80 else { return nil }
-                headerEnd += numBytes
-                length = acc
-            }
-            guard length >= 0, headerEnd + length <= bytes.count else { return nil }
-            return (tag, headerEnd, headerEnd + length)
-        }
-
-        guard let outer = readTLV(at: 0, in: data),
-              outer.tag == 0x30,
-              outer.valueEnd == data.count,
-              let statusInfo = readTLV(at: outer.valueStart, in: data),
-              statusInfo.tag == 0x30,
-              statusInfo.valueEnd <= outer.valueEnd,
-              let statusInt = readTLV(at: statusInfo.valueStart, in: data),
-              statusInt.tag == 0x02,
-              statusInt.valueEnd - statusInt.valueStart == 1 else {
-            return false
-        }
-        let status = data[statusInt.valueStart]
-        // Require granted (0) or grantedWithMods (1) and a trailing TimeStampToken element.
-        return (status == 0 || status == 1) && statusInfo.valueEnd < outer.valueEnd
     }
 }
 

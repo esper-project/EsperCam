@@ -61,8 +61,17 @@ final class EsperCoreTests: XCTestCase {
             frameHeight: 1080,
             fps: 30
         )
+        let req = try EsperCore.buildTsaRequest(digest: Data(repeating: 0x33, count: 32))
+        XCTAssertEqual(req.count, 59)
+        XCTAssertThrowsError(try EsperCore.buildTsaRequest(digest: Data(repeating: 0x33, count: 31)))
+
         let signer = MockHardwareSigner()
-        let tMin = TimeToken(tokenType: 0x01, bytes: Data([0x01, 0x02, 0x03]))
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let tMinBytes = try EsperCore.buildTestTsaToken(
+            digest: Data(repeating: 0xaa, count: 32),
+            genTimeUnixMs: nowMs
+        )
+        let tMin = TimeToken(tokenType: 0x01, bytes: tMinBytes)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("esper_core_tests_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

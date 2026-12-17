@@ -38,7 +38,7 @@ fn sign_test_photo(raw_jpeg: &[u8]) -> Vec<u8> {
         CRYPTO_SUITE_P256_SW_MLDSA,
         1_700_000_000_000,
         1,
-        vec![1, 2, 3],
+        esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_signer.pubkey(),
         [0u8; 32],
         &signer,

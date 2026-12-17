@@ -3,9 +3,10 @@
 mod generator;
 
 use clap::{Parser, Subcommand};
+use esper_attest::TrustStore;
 use esper_bmff::Fmp4Index;
 use esper_manifest::extract_manifest_from_fmp4;
-use esper_verify::{verify_session, AuthenticityStatus};
+use esper_verify::{verify_session_with_trust_store, AuthenticityStatus};
 use generator::generate_conformance_vectors;
 use std::fs;
 use std::path::PathBuf;
@@ -37,6 +38,10 @@ enum Commands {
         /// Allow software mock test roots (for conformance tests and development)
         #[arg(long)]
         allow_test_roots: bool,
+
+        /// Additional trusted TSA root CA certificate path (DER or PEM; repeatable)
+        #[arg(long = "tsa-root")]
+        tsa_roots: Vec<PathBuf>,
     },
 
     /// Conformance vector generator
@@ -96,6 +101,7 @@ fn main() -> ExitCode {
             file,
             json,
             allow_test_roots,
+            tsa_roots,
         } => {
             let data = match fs::read(&file) {
                 Ok(bytes) => bytes,
@@ -105,7 +111,29 @@ fn main() -> ExitCode {
                 }
             };
 
-            let report = verify_session(&data, allow_test_roots);
+            let mut trust_store = TrustStore::new(allow_test_roots);
+            for root_path in &tsa_roots {
+                let root_bytes = match fs::read(root_path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("Error reading TSA root {}: {}", root_path.display(), e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                trust_store = match trust_store.with_extra_tsa_root_bytes(&root_bytes) {
+                    Ok(store) => store,
+                    Err(e) => {
+                        eprintln!(
+                            "Invalid TSA root certificate {}: {}",
+                            root_path.display(),
+                            e
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+
+            let report = verify_session_with_trust_store(&data, &trust_store, None);
 
             if json {
                 let json_output = serde_json::to_string_pretty(&report)
@@ -129,6 +157,43 @@ fn main() -> ExitCode {
                 if let Some(ckpts) = report.checkpoints_verified {
                     println!("Hardware Checkpoints:  {}", ckpts);
                 }
+                println!(
+                    "Time Bounds (T_min):   {} ({})",
+                    report
+                        .time_bounds
+                        .t_min_iso
+                        .as_deref()
+                        .unwrap_or("unavailable"),
+                    report.time_bounds.t_min_source
+                );
+                if let Some(t_max_iso) = &report.time_bounds.t_max_iso {
+                    println!(
+                        "Time Bounds (T_max):   {} ({})",
+                        t_max_iso,
+                        report
+                            .time_bounds
+                            .t_max_source
+                            .as_deref()
+                            .unwrap_or("RFC3161")
+                    );
+                } else {
+                    println!(
+                        "Time Bounds (T_max):   none ({})",
+                        report
+                            .time_bounds
+                            .t_max_source
+                            .as_deref()
+                            .unwrap_or("unattached")
+                    );
+                }
+                println!(
+                    "Time Verified Offline: {}",
+                    report.time_bounds.verified_offline
+                );
+                println!(
+                    "TSA Post-Quantum:      {}",
+                    report.time_bounds.tsa_pq_protected
+                );
                 if let Some(tel) = &report.telemetry_evaluation {
                     println!("Telemetry Rule Set:    {}", tel.rule_set_id);
                     println!("Physical Verdict:      {}", tel.overall_verdict);
@@ -224,6 +289,19 @@ fn main() -> ExitCode {
                                 .map(|l| l.len())
                                 .unwrap_or(0)
                         );
+                        println!(
+                            "T_min Token Type: {} ({} bytes)",
+                            manifest.session_anchor.t_min_token_type,
+                            manifest.session_anchor.t_min_time_token.len()
+                        );
+                        println!(
+                            "T_max Receipt:    {}",
+                            manifest
+                                .t_max_receipt
+                                .as_ref()
+                                .map(|r| format!("present ({} bytes)", r.receipt_bytes.len()))
+                                .unwrap_or_else(|| "none".to_string())
+                        );
                     }
                     Err(e) => println!("No valid manifest: {}", e),
                 }
@@ -270,6 +348,19 @@ fn main() -> ExitCode {
                             .as_ref()
                             .map(|l| l.len())
                             .unwrap_or(0)
+                    );
+                    println!(
+                        "T_min Token Type: {} ({} bytes)",
+                        manifest.session_anchor.t_min_token_type,
+                        manifest.session_anchor.t_min_time_token.len()
+                    );
+                    println!(
+                        "T_max Receipt:    {}",
+                        manifest
+                            .t_max_receipt
+                            .as_ref()
+                            .map(|r| format!("present ({} bytes)", r.receipt_bytes.len()))
+                            .unwrap_or_else(|| "none".to_string())
                     );
                 }
                 Err(e) => println!("No valid manifest: {}", e),

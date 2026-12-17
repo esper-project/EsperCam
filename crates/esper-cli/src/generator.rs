@@ -120,7 +120,7 @@ pub fn generate_golden_session(
         esper_types::CRYPTO_SUITE_P256_SW_MLDSA, // Suite 1 (0x0001): P-256 + ML-DSA-65 (Software)
         1_700_000_000_000,
         1, // RFC 3161
-        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00],
+        esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_pubkey,
         segment_roots[0],
         &signer,
@@ -140,11 +140,17 @@ pub fn generate_golden_session(
         chain_records.push(record);
     }
 
+    let final_chain = *engine.current_chain();
     engine
         .stop_session(Some(&mut signer))
         .map_err(std::io::Error::other)?;
 
     let mut manifest_builder = ManifestBuilder::new(session_id, anchor);
+    let t_max_token = esper_attest::build_test_tsa_token_mldsa65(&final_chain, 1_700_000_005_000);
+    manifest_builder.set_t_max_receipt(esper_types::TMaxReceipt::new(
+        esper_types::T_MAX_RECEIPT_RFC3161,
+        t_max_token,
+    ));
     let mut diagnostics = BTreeMap::new();
     diagnostics.insert("device_model".to_string(), "iPhone16,2".to_string());
     manifest_builder.set_diagnostics(diagnostics);
