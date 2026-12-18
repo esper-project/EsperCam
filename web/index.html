@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EsperCam — iOS Camera App for Verifiable Photos &amp; Selective Redaction</title>
+  <title>EsperCam — Capture-Time Cryptographic Proof &amp; Redaction for iOS</title>
   <link rel="icon" type="image/png" href="./assets/esper-logo.png" />
   <meta
     name="description"
-    content="EsperCam is an open-source iOS camera app that seals cryptographic proof and 3D depth inside photos at the moment of capture—verifiable offline anywhere, even after redacting private details."
+    content="Open-source iOS camera app that seals hardware signatures, 3D scene depth, and offline timestamps inside standard JPEG and MP4 files—even after selective redaction."
   />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -17,12 +17,12 @@
       <a href="#top" class="brand">
         <img src="./assets/esper-logo.png" alt="EsperCam" class="brand-logo" />
         <span class="brand-name">EsperCam</span>
-        <span class="brand-tag">Pre-Release · v0.1</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#how-it-works">How capture works</a>
-        <a href="#verifier">Inspect sample captures</a>
-        <a href="#applications">Use cases</a>
+        <a href="#walkthrough">Live Proof</a>
+        <a href="#verify-file">Break-It Test</a>
+        <a href="#applications">Use Cases</a>
+        <a href="#status">Status</a>
         <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer" class="nav-github">
           <span>GitHub</span>
           <span aria-hidden="true">&#8599;</span>
@@ -32,41 +32,38 @@
   </header>
 
   <main id="top">
-    <!-- Split Hero: Core Message + Real EsperCam iPhone Viewfinder -->
+    <!-- Hero: Clean Single-Screen Focus -->
     <section class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <div class="hero-kicker">
-            <span class="rec-dot" aria-hidden="true"></span>
-            <span>Pre-Release iOS App (Not on App Store yet — build via Xcode) · Apache-2.0</span>
-          </div>
-          <h1>A camera app that seals proof the moment you take a photo.</h1>
+          <p class="eyebrow">Open-Source iOS Camera &middot; Apache-2.0</p>
+          <h1>Seal proof inside a photo the moment you press the shutter.</h1>
           <p class="hero-lead">
-            You cannot prove an ordinary photo is real after the fact. <strong>Proof only exists when you shoot inside the EsperCam app</strong>—locking a hardware-backed signature, 3D room depth, and an independent timestamp straight into the <code>.jpg</code> at the click of the shutter.
-          </p>
-          <p class="hero-sublead">
-            Once captured, the file is still a normal JPEG: anyone can view it anywhere, redact private details without breaking the original seal, and verify it offline without needing the app.
+            Ordinary photos carry no proof of how they were taken. Shoot in <strong>EsperCam</strong> to lock a hardware signature, 3D room depth, and an offline timestamp straight into a standard <code>.jpg</code>.
           </p>
 
           <div class="hero-cta">
-            <a href="#verifier" class="btn btn-primary">Inspect real EsperCam photos &#8595;</a>
-            <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">View iOS &amp; Rust source &#8599;</a>
+            <a href="#walkthrough" class="btn btn-primary">Explore the 4 live proofs &#8595;</a>
+            <a href="#verify-file" class="btn btn-secondary">Try breaking a sealed .jpg</a>
           </div>
 
-          <div class="origin-callout">
-            <div class="origin-step">
-              <span class="origin-badge">1 · In the iOS App</span>
-              <span>Take the photo in <strong>EsperCam</strong> to create the seal</span>
+          <dl class="hero-specs">
+            <div class="spec-cell">
+              <dt>01 &middot; In-Camera Seal</dt>
+              <dd>P-256 + ML-DSA-65 at shutter</dd>
             </div>
-            <span class="origin-arrow" aria-hidden="true">&#8594;</span>
-            <div class="origin-step">
-              <span class="origin-badge">2 · Anywhere Offline</span>
-              <span>Anyone verifies the <code>.jpg</code>—no app or account needed</span>
+            <div class="spec-cell">
+              <dt>02 &middot; Redactable</dt>
+              <dd>Wipe blocks, keep the proof</dd>
             </div>
-          </div>
+            <div class="spec-cell">
+              <dt>03 &middot; Standard .jpg</dt>
+              <dd>Verify offline anywhere</dd>
+            </div>
+          </dl>
         </div>
 
-        <!-- Authentic Interactive EsperCam iOS Viewfinder Preview -->
+        <!-- Authentic Interactive EsperCam iOS Viewfinder -->
         <div class="hero-phone-col">
           <div class="iphone-frame" aria-label="Interactive preview of the EsperCam iPhone camera app">
             <div class="iphone-btn-side iphone-btn-vol1" aria-hidden="true"></div>
@@ -78,7 +75,6 @@
                 <span class="island-lens"></span>
               </div>
 
-              <!-- Top Camera Controls (matches CameraViewfinderView.swift) -->
               <div class="cam-topbar">
                 <span class="cam-pill">
                   <svg width="11" height="13" viewBox="0 0 12 14" fill="none" aria-hidden="true">
@@ -92,65 +88,57 @@
                 </div>
               </div>
 
-              <!-- Live Camera Feed Area -->
               <div id="phone-viewfinder" class="cam-feed">
-                <img src="./samples/original.jpg" alt="Live camera viewfinder framing desk and notebook" draggable="false" />
-
-                <!-- Shutter screen flash -->
+                <img src="./samples/original.jpg" alt="EsperCam viewfinder framing desk, laptop, and handwritten notebook" draggable="false" />
                 <div id="phone-flash" class="cam-flash" aria-hidden="true"></div>
 
-                <!-- Consumer Scene Readiness Pill (from EsperSceneGuidance.swift) -->
                 <div id="phone-scene-wrap" class="cam-scene-wrap">
                   <button type="button" id="phone-scene-pill" class="cam-scene-pill">
                     <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M8 1.5L14 4.8V11.2L8 14.5L2 11.2V4.8L8 1.5Z" stroke="#4ade80" stroke-width="1.6" fill="rgba(34,197,94,0.25)"/>
-                      <path d="M8 8V14.5M8 8L14 4.8M8 8L2 4.8" stroke="#4ade80" stroke-width="1.3"/>
+                      <path d="M8 1.5L14 4.8V11.2L8 14.5L2 11.2V4.8L8 1.5Z" stroke="#34d399" stroke-width="1.6" fill="rgba(52,211,153,0.22)"/>
+                      <path d="M8 8V14.5M8 8L14 4.8M8 8L2 4.8" stroke="#34d399" stroke-width="1.3"/>
                     </svg>
                     <span>3D Scene</span>
                   </button>
                   <div id="phone-scene-detail" class="cam-scene-detail hidden">
-                    Real 3D depth confirmed. Your photo will be sealed with verified 3D scene proof.
+                    Real 3D room depth confirmed. Shutter will seal physical depth telemetry.
                   </div>
                 </div>
 
-                <!-- Focus reticle -->
                 <span id="phone-reticle" class="cam-reticle" aria-hidden="true"></span>
 
-                <!-- Post-Shutter Sealed Toast (appears when visitor taps the shutter) -->
                 <div id="phone-sealed-toast" class="cam-sealed-toast hidden">
                   <div class="sealed-toast-icon" aria-hidden="true">&#10003;</div>
                   <div class="sealed-toast-copy">
-                    <strong>Sealed: Verified 3D Scene</strong>
-                    <span>P-256 + ML-DSA-65 · RFC 3161 · Embedded in .jpg</span>
+                    <strong>Sealed &middot; 3D Verified</strong>
+                    <span>P-256 + ML-DSA-65 &middot; RFC 3161</span>
                   </div>
-                  <a href="#verifier" class="sealed-toast-link">Verify &#8595;</a>
+                  <a href="#walkthrough" class="sealed-toast-link">Inspect &#8595;</a>
                 </div>
 
-                <!-- Zoom Pills Capsule (.5 / 1x / 2) -->
                 <div class="cam-zoom-bar" aria-hidden="true">
                   <span class="zoom-dot">.5</span>
-                  <span class="zoom-dot active">1×</span>
+                  <span class="zoom-dot active">1&times;</span>
                   <span class="zoom-dot">2</span>
                 </div>
               </div>
 
-              <!-- Bottom Camera Controls (matches CameraViewfinderView.swift) -->
               <div class="cam-bottom">
                 <div class="cam-controls-row">
                   <div class="cam-left-group">
-                    <a href="#verifier" class="cam-thumb-wrap" title="Jump to captured photo in verifier">
+                    <a href="#walkthrough" class="cam-thumb-wrap" title="Inspect captured photo">
                       <img src="./samples/original.jpg" alt="" />
                       <span class="cam-thumb-seal" aria-hidden="true">&#10003;</span>
                     </a>
-                    <span class="cam-shield-btn" aria-hidden="true" title="In-app verifier">
+                    <span class="cam-shield-btn" aria-hidden="true">
                       <svg width="15" height="16" viewBox="0 0 16 18" fill="none">
                         <path d="M8 1L2 3.6V8.5C2 12.6 4.6 16.2 8 17.3C11.4 16.2 14 12.6 14 8.5V3.6L8 1Z" fill="rgba(255,255,255,0.88)"/>
-                        <path d="M5.6 9.1L7.2 10.7L10.6 7.3" stroke="#09090b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M5.6 9.1L7.2 10.7L10.6 7.3" stroke="#08080a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
                       </svg>
                     </span>
                   </div>
 
-                  <button type="button" id="phone-shutter-btn" class="cam-shutter" aria-label="Tap shutter to simulate capturing and sealing a photo in EsperCam">
+                  <button type="button" id="phone-shutter-btn" class="cam-shutter" aria-label="Tap shutter to simulate sealing a photo in EsperCam">
                     <span class="cam-shutter-inner"></span>
                   </button>
 
@@ -171,151 +159,233 @@
               </div>
             </div>
           </div>
-          <p class="phone-caption">
-            <strong>EsperCam iOS app</strong> — tap the shutter button or <code>3D Scene</code> pill above to see how a capture is sealed.
-          </p>
         </div>
       </div>
     </section>
 
-    <!-- 3-Column Lifecycle: From EsperCam Shutter to Any Offline Verifier -->
-    <section id="how-it-works" class="principles">
+    <!-- 4 Editorial Live WebAssembly Verification Bands -->
+    <section id="walkthrough" class="walkthrough-section">
       <div class="container">
-        <div class="principles-grid">
-          <div class="principle-item">
-            <span class="stage-tag">Step 1 · Inside the EsperCam App</span>
-            <h2>Shoot with EsperCam—not a standard camera</h2>
-            <p>
-              Standard camera apps discard 3D sensor context and save unsigned pixels, so no tool can truly "prove" them later. Only photos taken inside EsperCam are cryptographically sealed and timestamped at the shutter.
-            </p>
-          </div>
-          <div class="principle-item">
-            <span class="stage-tag">Step 2 · Optional In-App Redaction</span>
-            <h2>Wipe sensitive blocks, keep the shutter seal</h2>
-            <p>
-              Need to hide a secret code or bystander’s face before sharing? EsperCam permanently zeroes those raw JPEG blocks and punctures its seed tree so the original capture signature still proves the rest of the image.
-            </p>
-          </div>
-          <div class="principle-item">
-            <span class="stage-tag">Step 3 · Anywhere Offline</span>
-            <h2>Share a normal <code>.jpg</code>—anyone can verify it</h2>
-            <p>
-              The proof rides inside standard JPEG and MP4 metadata. Recipients view it like any photo and verify it offline in a browser or CLI. Any photo <em>not</em> shot in EsperCam—or altered outside it—has no valid seal.
-            </p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Unified Interactive Verifier Console -->
-    <section id="verifier" class="console-section">
-      <div class="container">
-        <div class="console-intro">
+        <div class="walkthrough-head">
           <div>
-            <h2>Inspect real files captured in the EsperCam iOS app</h2>
-            <p>
-              The iPhone app is currently in private beta, so below is our real Rust verification engine running locally in WebAssembly on files shot in EsperCam. Try redacting the photo—or drop any normal photo from your device to see why unsealed files cannot claim proof.
-            </p>
+            <p class="eyebrow">Live WebAssembly Verifier</p>
+            <h2>Four real captures. Each verified live in your browser.</h2>
           </div>
-          <div id="wasm-status-pill" class="engine-badge loading">
+          <div id="wasm-status-pill" class="engine-readout loading">
             <span class="engine-dot" aria-hidden="true"></span>
-            <span id="wasm-status-text">Loading Rust WASM…</span>
+            <span id="wasm-status-text">Loading Rust WASM&hellip;</span>
           </div>
         </div>
 
-        <div class="console-shell">
-          <!-- 4-Step Scenario Bar -->
-          <div class="scenario-bar" role="tablist" aria-label="Verification scenarios">
-            <button type="button" class="scenario-tab active" role="tab" aria-selected="true" data-tab="original">
-              <span class="scenario-step">01</span>
-              <span class="scenario-copy">
-                <strong>Shot in EsperCam</strong>
-                <small>Unedited .jpg from the app</small>
-              </span>
-            </button>
-            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-tab="redact">
-              <span class="scenario-step">02</span>
-              <span class="scenario-copy">
-                <strong>Hide Private Info</strong>
-                <small>Redact &amp; keep shutter seal</small>
-              </span>
-            </button>
-            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-tab="altered">
-              <span class="scenario-step">03</span>
-              <span class="scenario-copy">
-                <strong>Edited Outside App</strong>
-                <small>Altered after capture &#8594; Fails</small>
-              </span>
-            </button>
-            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-tab="spoof">
-              <span class="scenario-step">04</span>
-              <span class="scenario-copy">
-                <strong>Aimed at a Monitor</strong>
-                <small>Shot in app, caught by 3D depth</small>
-              </span>
-            </button>
-          </div>
+        <div class="exhibits-list">
+          <!-- 01: Authentic Unedited Capture -->
+          <article id="exhibit-01" class="exhibit-band">
+            <div class="exhibit-head">
+              <div class="exhibit-title-group">
+                <p class="exhibit-kicker">01 &middot; Baseline Capture</p>
+                <h3>Shot in EsperCam. Sealed at the shutter.</h3>
+                <p>
+                  At the shutter click, the iOS app signs all 64 JPEG tile blocks, dual-camera 3D depth, and an offline timestamp directly into the file.
+                </p>
+              </div>
+              <div class="exhibit-actions">
+                <a href="./samples/original.jpg" download="espercam-original.jpg" class="btn btn-secondary btn-sm">
+                  &#8595; Download Original .jpg
+                </a>
+              </div>
+            </div>
 
-          <!-- Split Inspection Body -->
-          <div class="console-body">
-            <!-- Left Pane: Visual Stage -->
-            <div class="stage-pane">
-              <div class="story-bar">
-                <div class="story-heading-row">
-                  <h3 id="viewer-title">Shot in EsperCam (Unedited)</h3>
-                  <span id="spoof-flow-pill" class="spoof-flow hidden">
-                    Paused video on monitor &#8594; Shot in EsperCam &#8594; Caught as flat 2D screen
-                  </span>
+            <div class="exhibit-body">
+              <div class="exhibit-stage">
+                <div class="media-box portrait">
+                  <img src="./samples/original.jpg" alt="Original unedited EsperCam iPhone photo" draggable="false" />
                 </div>
-                <p id="viewer-caption">
-                  Captured directly in the EsperCam iPhone app. At the shutter click, the app sealed the pixels, dual-camera 3D depth, and an offline timestamp inside this JPEG.
+              </div>
+
+              <div class="exhibit-report" data-report="original">
+                <div class="report-topbar">
+                  <span class="report-label">Verifier Output</span>
+                  <div class="report-meta">
+                    <span class="timing-readout" data-field="timing">&mdash;</span>
+                    <button type="button" class="json-toggle-btn" data-toggle-json="original" aria-expanded="false">JSON</button>
+                  </div>
+                </div>
+                <div class="json-panel hidden" data-json-panel="original">
+                  <pre data-field="json">{}</pre>
+                </div>
+                <div class="verdict-bar neutral" data-field="banner">
+                  <div class="verdict-heading-row">
+                    <strong class="verdict-title" data-field="badge">Verifying&hellip;</strong>
+                    <span class="verdict-code" data-field="code">PENDING</span>
+                  </div>
+                  <p class="verdict-desc" data-field="headline">Running local WebAssembly check.</p>
+                </div>
+                <div class="checks-list">
+                  <div class="check-row" data-field="integrity">
+                    <span class="check-name">Pixels</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="physical">
+                    <span class="check-name">3D Depth</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="timestamp">
+                    <span class="check-name">Capture Time</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="crypto">
+                    <span class="check-name">Shutter Seal</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                </div>
+                <p class="report-note">
+                  Signed on iPhone with an EsperCam beta device key &amp; offline RFC 3161 timestamp.
+                </p>
+              </div>
+            </div>
+          </article>
+
+          <!-- 02: Interactive Live WASM Redaction -->
+          <article id="exhibit-02" class="exhibit-band">
+            <div class="exhibit-head">
+              <div class="exhibit-title-group">
+                <p class="exhibit-kicker">02 &middot; Interactive Redaction &mdash; Try It Live</p>
+                <h3>Wipe private details. Keep the original seal.</h3>
+                <p>
+                  Click the target over <code>ESP-007</code> on the notebook—or drag across any part of the photo. EsperCam zeroes those JPEG blocks in WebAssembly while the shutter seal still proves the rest of the image.
                 </p>
               </div>
 
-              <!-- Redact Toolbar (Tab 2) -->
-              <div id="redact-controls" class="redact-bar hidden">
-                <div class="redact-bar-main">
-                  <button type="button" id="btn-preset-redact" class="btn btn-primary btn-sm">
-                    Auto-Redact Secret Code
+              <div class="exhibit-actions">
+                <button type="button" id="btn-preset-redact" class="btn btn-primary btn-sm">
+                  Wipe &ldquo;ESP-007&rdquo; Secret
+                </button>
+                <button type="button" id="btn-preset-screen" class="btn btn-secondary btn-sm">
+                  Wipe Laptop Screen
+                </button>
+                <button type="button" id="btn-apply-redact" class="btn btn-primary btn-sm hidden">
+                  Wipe Selected Blocks
+                </button>
+                <button type="button" id="btn-clear-selection" class="btn btn-ghost btn-sm hidden">
+                  Clear
+                </button>
+                <button type="button" id="btn-reset-redact" class="btn btn-secondary btn-sm hidden">
+                  Reset Photo
+                </button>
+                <a id="btn-download-redacted" class="btn btn-primary btn-sm hidden" download="espercam-redacted.jpg">
+                  &#8595; Download Redacted .jpg
+                </a>
+              </div>
+            </div>
+
+            <div class="exhibit-body">
+              <div class="exhibit-stage">
+                <div id="redact-stage" class="media-box portrait redact-interactive">
+                  <img id="redact-img" src="./samples/original.jpg" alt="Interactive EsperCam photo ready for block redaction" draggable="false" />
+                  <div id="tile-grid-overlay" class="tile-grid-overlay" aria-hidden="true"></div>
+                  <div id="drag-selection" class="drag-selection hidden" aria-hidden="true"></div>
+
+                  <!-- Clean Optical Reticle Callout Over ESP-007 -->
+                  <button
+                    type="button"
+                    id="onphoto-redact-target"
+                    class="onphoto-target"
+                    aria-label="Click to wipe the handwritten ESP-007 secret code on the notebook"
+                  >
+                    <span class="target-action">Click to wipe &ldquo;ESP-007&rdquo;</span>
                   </button>
-                  <button type="button" id="btn-apply-redact" class="btn btn-accent btn-sm hidden">
-                    Wipe Selected Blocks
-                  </button>
-                  <button type="button" id="btn-clear-selection" class="btn btn-ghost btn-sm hidden">
-                    Clear
-                  </button>
-                  <button type="button" id="btn-reset-redact" class="btn btn-secondary btn-sm hidden">
-                    Reset to Original
-                  </button>
-                  <a id="btn-download-redacted" class="btn btn-ghost btn-sm hidden" download="espercam-redacted.jpg">
-                    Download .jpg &#8595;
-                  </a>
                 </div>
-                <div class="redact-bar-sub">
+
+                <div class="stage-subbar">
                   <span id="redact-selection-info">
-                    Click <strong>Auto-Redact Secret Code</strong>, or click/drag any blocks directly on the photo below.
+                    Click the target on the notebook, or drag across any blocks on the photo.
                   </span>
                   <label id="grid-toggle-wrap" class="grid-toggle hidden">
                     <input type="checkbox" id="chk-show-grid" />
-                    <span>Show 8×8 grid</span>
+                    <span>Show 8&times;8 grid</span>
                   </label>
                 </div>
               </div>
 
-              <!-- Photo Viewport -->
-              <div class="viewport-well">
-                <div id="canvas-stage" class="media-box portrait">
-                  <img id="stage-img" src="./samples/original.jpg" alt="EsperCam inspection photo" draggable="false" />
-                  <div id="tile-grid-overlay" class="tile-grid-overlay hidden" aria-hidden="true"></div>
-                  <div id="drag-selection" class="drag-selection hidden" aria-hidden="true"></div>
-                  <span class="vf-corner vf-tl" aria-hidden="true"></span>
-                  <span class="vf-corner vf-tr" aria-hidden="true"></span>
-                  <span class="vf-corner vf-bl" aria-hidden="true"></span>
-                  <span class="vf-corner vf-br" aria-hidden="true"></span>
+              <div id="redact-report-card" class="exhibit-report" data-report="redact">
+                <div class="report-topbar">
+                  <span class="report-label">Verifier Output</span>
+                  <div class="report-meta">
+                    <span class="timing-readout" data-field="timing">&mdash;</span>
+                    <button type="button" class="json-toggle-btn" data-toggle-json="redact" aria-expanded="false">JSON</button>
+                  </div>
                 </div>
+                <div class="json-panel hidden" data-json-panel="redact">
+                  <pre data-field="json">{}</pre>
+                </div>
+                <div class="verdict-bar neutral" data-field="banner">
+                  <div class="verdict-heading-row">
+                    <strong class="verdict-title" data-field="badge">Verifying&hellip;</strong>
+                    <span class="verdict-code" data-field="code">PENDING</span>
+                  </div>
+                  <p class="verdict-desc" data-field="headline">Wipe blocks on the left to re-verify live.</p>
+                </div>
+                <div class="checks-list">
+                  <div class="check-row" data-field="integrity">
+                    <span class="check-name">Pixels</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="physical">
+                    <span class="check-name">3D Depth</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="timestamp">
+                    <span class="check-name">Capture Time</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="crypto">
+                    <span class="check-name">Shutter Seal</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                </div>
+                <p id="redact-report-note" class="report-note">
+                  Currently unredacted (64/64 blocks intact). Wipe an area to puncture the seed tree in WebAssembly.
+                </p>
+              </div>
+            </div>
+          </article>
 
-                <!-- Before / After Comparison Slider Stage (Tab 3) -->
-                <div id="compare-stage" class="media-box portrait compare-box hidden">
+          <!-- 03: Post-Capture External Edit Caught -->
+          <article id="exhibit-03" class="exhibit-band">
+            <div class="exhibit-head">
+              <div class="exhibit-title-group">
+                <p class="exhibit-kicker">03 &middot; External Edit</p>
+                <h3>Edited outside the app. Caught immediately.</h3>
+                <p>
+                  Someone changed <code>ESP-007</code> to <code>ESP-914</code> in an external editor and copied the original EsperCam seal back onto the file. Drag the divider across the notebook to compare.
+                </p>
+              </div>
+              <div class="exhibit-actions">
+                <a href="./samples/altered.jpg" download="espercam-edited-forgery.jpg" class="btn btn-secondary btn-sm">
+                  &#8595; Download Edited .jpg
+                </a>
+              </div>
+            </div>
+
+            <div class="exhibit-body">
+              <div class="exhibit-stage">
+                <div id="compare-stage" class="media-box portrait compare-box">
                   <img id="compare-after-img" src="./samples/altered.jpg" alt="Edited photo showing ESP-914" draggable="false" />
                   <div id="compare-before-wrap" class="compare-before-wrap">
                     <img id="compare-before-img" src="./samples/original.jpg" alt="Original photo showing ESP-007" draggable="false" />
@@ -330,162 +400,371 @@
                     min="0"
                     max="100"
                     value="50"
-                    aria-label="Slide to compare original ESP-007 and forged ESP-914"
+                    aria-label="Drag slider to compare original ESP-007 and edited ESP-914"
                   />
-                  <span class="compare-chip compare-chip-left">EsperCam Original · ESP-007</span>
-                  <span class="compare-chip compare-chip-right">Edited Outside App · ESP-914</span>
+                </div>
+                <div class="compare-legend">
+                  <span>Left: Original &middot; ESP-007</span>
+                  <span>Right: Edited &middot; ESP-914</span>
                 </div>
               </div>
-            </div>
 
-            <!-- Right Pane: Forensic Report -->
-            <div class="report-pane">
-              <div class="report-header">
-                <span>Offline Verifier Output</span>
-                <span id="verify-timing" class="timing-readout">—</span>
-              </div>
-
-              <!-- Main Verdict Card -->
-              <div id="verdict-banner" class="verdict-card neutral">
-                <div class="verdict-title-row">
-                  <span id="verdict-icon" class="verdict-icon" aria-hidden="true">&#8226;</span>
-                  <span id="verdict-badge" class="verdict-title">Inspecting file…</span>
+              <div class="exhibit-report" data-report="altered">
+                <div class="report-topbar">
+                  <span class="report-label">Verifier Output</span>
+                  <div class="report-meta">
+                    <span class="timing-readout" data-field="timing">&mdash;</span>
+                    <button type="button" class="json-toggle-btn" data-toggle-json="altered" aria-expanded="false">JSON</button>
+                  </div>
                 </div>
-                <p id="verdict-headline" class="verdict-desc">
-                  Initializing local WebAssembly verifier…
+                <div class="json-panel hidden" data-json-panel="altered">
+                  <pre data-field="json">{}</pre>
+                </div>
+                <div class="verdict-bar neutral" data-field="banner">
+                  <div class="verdict-heading-row">
+                    <strong class="verdict-title" data-field="badge">Verifying&hellip;</strong>
+                    <span class="verdict-code" data-field="code">PENDING</span>
+                  </div>
+                  <p class="verdict-desc" data-field="headline">Running local WebAssembly check.</p>
+                </div>
+                <div class="checks-list">
+                  <div class="check-row" data-field="integrity">
+                    <span class="check-name">Pixels</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="physical">
+                    <span class="check-name">3D Depth</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="timestamp">
+                    <span class="check-name">Capture Time</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="crypto">
+                    <span class="check-name">Shutter Seal</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                </div>
+                <p class="report-note">
+                  Diagnostic: <code>Leaf 1 &amp; tile digest mismatch</code> — even with the original proof reattached.
                 </p>
               </div>
+            </div>
+          </article>
 
-              <!-- 4 Structured Checks with Status Icons -->
-              <div class="checks-panel">
-                <div id="item-integrity" class="check-item">
-                  <span class="check-dot" aria-hidden="true"></span>
-                  <div class="check-body">
-                    <span class="check-name">Pixel Integrity</span>
-                    <strong id="row-integrity" class="check-val">—</strong>
-                  </div>
+          <!-- 04: Screen-Spoof Attack Caught by 3D Depth -->
+          <article id="exhibit-04" class="exhibit-band">
+            <div class="exhibit-head">
+              <div class="exhibit-title-group">
+                <p class="exhibit-kicker">04 &middot; Screen Replay</p>
+                <h3>Aimed at a monitor. Caught by 3D depth.</h3>
+                <p>
+                  Someone opened the real EsperCam app and photographed a paused video on a monitor close-up. The shutter signature passes, yet dual-camera 3D depth catches the flat screen.
+                </p>
+              </div>
+              <div class="exhibit-actions">
+                <a href="./samples/screen_spoof.jpg" download="espercam-screen-spoof.jpg" class="btn btn-secondary btn-sm">
+                  &#8595; Download Spoof .jpg
+                </a>
+              </div>
+            </div>
+
+            <div class="exhibit-body">
+              <div class="exhibit-stage">
+                <div class="media-box spoof-landscape">
+                  <img id="spoof-img" src="./samples/screen_spoof.jpg" alt="Monitor screen photograph caught as a flat 2D plane by EsperCam 3D depth" draggable="false" />
                 </div>
-                <div id="item-physical" class="check-item">
-                  <span class="check-dot" aria-hidden="true"></span>
-                  <div class="check-body">
-                    <span class="check-name">3D Scene Depth</span>
-                    <strong id="row-physical" class="check-val">—</strong>
-                  </div>
-                </div>
-                <div id="item-timestamp" class="check-item">
-                  <span class="check-dot" aria-hidden="true"></span>
-                  <div class="check-body">
-                    <span class="check-name">Capture Time</span>
-                    <strong id="row-timestamp" class="check-val">—</strong>
-                  </div>
-                </div>
-                <div id="item-crypto" class="check-item">
-                  <span class="check-dot" aria-hidden="true"></span>
-                  <div class="check-body">
-                    <span class="check-name">EsperCam Shutter Seal</span>
-                    <strong id="row-crypto" class="check-val">—</strong>
-                  </div>
+                <div class="stage-subbar">
+                  <span>Paused video on monitor &rarr; Shot in EsperCam &rarr; Detected as flat 2D surface</span>
                 </div>
               </div>
 
-              <!-- Contextual Footnote -->
-              <p id="beta-root-note" class="context-note">
-                Shot on an iPhone in the EsperCam beta app with an offline RFC 3161 timestamp. Uses a development device key while Apple App Attest X.509 validation is finalized.
-              </p>
+              <div class="exhibit-report" data-report="spoof">
+                <div class="report-topbar">
+                  <span class="report-label">Verifier Output</span>
+                  <div class="report-meta">
+                    <span class="timing-readout" data-field="timing">&mdash;</span>
+                    <button type="button" class="json-toggle-btn" data-toggle-json="spoof" aria-expanded="false">JSON</button>
+                  </div>
+                </div>
+                <div class="json-panel hidden" data-json-panel="spoof">
+                  <pre data-field="json">{}</pre>
+                </div>
+                <div class="verdict-bar neutral" data-field="banner">
+                  <div class="verdict-heading-row">
+                    <strong class="verdict-title" data-field="badge">Verifying&hellip;</strong>
+                    <span class="verdict-code" data-field="code">PENDING</span>
+                  </div>
+                  <p class="verdict-desc" data-field="headline">Running local WebAssembly check.</p>
+                </div>
+                <div class="checks-list">
+                  <div class="check-row" data-field="integrity">
+                    <span class="check-name">Pixels</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="physical">
+                    <span class="check-name">3D Depth</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="timestamp">
+                    <span class="check-name">Capture Time</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                  <div class="check-row" data-field="crypto">
+                    <span class="check-name">Shutter Seal</span>
+                    <span class="check-val-wrap">
+                      <strong class="check-val">&mdash;</strong>
+                    </span>
+                  </div>
+                </div>
+                <p class="report-note">
+                  Separates camera signature validity from physical 3D room geometry (<code>esper-l1-v1</code>).
+                </p>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
 
-              <!-- Raw JSON Drawer -->
+    <!-- Round-Trip Tamper & Verification Lab -->
+    <section id="verify-file" class="verify-own-section">
+      <div class="container">
+        <div class="verify-own-grid">
+          <div class="verify-own-copy">
+            <p class="eyebrow">Round-Trip Challenge &middot; 0 Bytes Uploaded</p>
+            <h2>Don&rsquo;t take our word for it&mdash;try to break a sealed <code>.jpg</code> yourself.</h2>
+            <ol class="tamper-steps">
+              <li>
+                <strong>01 &middot; Download a sealed photo</strong> below (or your custom redacted <code>.jpg</code> from section 02).
+              </li>
+              <li>
+                <strong>02 &middot; Modify it anywhere</strong>&mdash;alter a single pixel in Preview, Photoshop, or an AI editor, or keep it untouched.
+              </li>
+              <li>
+                <strong>03 &middot; Drop it into the verifier</strong> to watch the Rust engine inspect your file locally.
+              </li>
+            </ol>
+
+            <div class="sample-grab-row">
+              <a href="./samples/original.jpg" download="espercam-original.jpg" class="btn btn-secondary btn-sm">
+                &#8595; Original Sealed .jpg
+              </a>
+              <button type="button" id="btn-grab-redacted" class="btn btn-secondary btn-sm">
+                &#8595; Redacted .jpg
+              </button>
+            </div>
+
+            <label class="dev-toggle">
+              <input type="checkbox" id="chk-allow-test-roots" checked />
+              <span>Accept pre-release beta signing keys</span>
+            </label>
+          </div>
+
+          <div class="verify-own-target">
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop or browse a JPEG or MP4 file to verify offline">
+              <input id="file-input" type="file" accept=".jpg,.jpeg,.mp4,image/jpeg,video/mp4" hidden />
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                  <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 17V18.5C4 19.6 4.9 20.5 6 20.5H18C19.1 20.5 20 19.6 20 18.5V17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="dropzone-text">
+                <strong>Drop your untouched or edited <code>.jpg</code> / <code>.mp4</code> here</strong>
+                <span>Runs locally in WebAssembly &middot; Nothing leaves your device</span>
+              </div>
+              <span class="btn btn-primary btn-sm">Choose file to verify</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Expandable Custom File Report -->
+        <div id="custom-result-panel" class="custom-result hidden">
+          <div class="custom-result-topbar">
+            <div class="custom-file-id">
+              <strong id="custom-file-name">photo.jpg</strong>
+              <span id="custom-file-meta">0 KB</span>
+            </div>
+            <div class="custom-result-actions">
+              <span id="custom-verify-timing" class="timing-readout">&mdash;</span>
+              <button type="button" id="btn-clear-custom" class="btn btn-ghost btn-sm">Close</button>
+            </div>
+          </div>
+
+          <div class="custom-result-body">
+            <div id="custom-preview-wrap" class="custom-preview-box">
+              <img id="custom-preview-img" alt="Uploaded file preview" />
+              <div id="custom-preview-placeholder" class="custom-mp4-badge hidden">MP4 Media Stream</div>
+            </div>
+
+            <div class="custom-telemetry">
+              <div id="custom-verdict-banner" class="verdict-bar neutral">
+                <div class="verdict-heading-row">
+                  <strong id="custom-verdict-badge" class="verdict-title">&mdash;</strong>
+                  <span id="custom-verdict-code" class="verdict-code">&mdash;</span>
+                </div>
+                <p id="custom-verdict-headline" class="verdict-desc">&mdash;</p>
+              </div>
+
+              <div class="checks-list">
+                <div id="custom-item-integrity" class="check-row">
+                  <span class="check-name">Pixels</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+                <div id="custom-item-physical" class="check-row">
+                  <span class="check-name">3D Depth</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+                <div id="custom-item-timestamp" class="check-row">
+                  <span class="check-name">Capture Time</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+                <div id="custom-item-crypto" class="check-row">
+                  <span class="check-name">Shutter Seal</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+              </div>
+
               <details class="json-drawer">
                 <summary>View raw verifier JSON</summary>
-                <pre id="raw-json-output">{}</pre>
+                <pre id="custom-raw-json">{}</pre>
               </details>
-
-              <!-- Custom File Dropzone -->
-              <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Verify a JPEG or MP4 file locally">
-                <input id="file-input" type="file" accept=".jpg,.jpeg,.mp4,image/jpeg,video/mp4" hidden />
-                <div class="dropzone-row">
-                  <div>
-                    <strong>Test any <code>.jpg</code> or <code>.mp4</code> from your device</strong>
-                    <p>Drop a normal photo to see why files not shot in EsperCam carry no seal—or drop the redacted <code>.jpg</code> you downloaded.</p>
-                  </div>
-                  <span class="dropzone-action">Browse</span>
-                </div>
-                <div class="dropzone-meta">
-                  <div class="dev-toggle-group" onclick="event.stopPropagation()">
-                    <label class="dev-toggle">
-                      <input type="checkbox" id="chk-allow-test-roots" checked />
-                      <span>Accept beta/dev signing keys</span>
-                    </label>
-                    <small class="dev-toggle-note">On by default during pre-release beta (only dev keys exist until App Store release).</small>
-                  </div>
-                  <span class="local-guarantee">Offline · 0 bytes uploaded</span>
-                </div>
-              </div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Applications -->
-    <section id="applications" class="section">
+    <!-- Where It Matters: Real Documentary Photography & Clean Portable File Ledger -->
+    <section id="applications" class="usecases-section">
       <div class="container">
         <div class="section-head">
-          <h2>Where capture-time proof matters</h2>
-          <p>Built for situations where you know ahead of time a photo will be scrutinized—and where protecting privacy in frame is just as important as proving authenticity.</p>
+          <p class="eyebrow">Where It Matters</p>
+          <h2>Built for moments where photos face scrutiny.</h2>
         </div>
-        <div class="use-grid">
-          <article class="use-card">
-            <h3>Reporting &amp; Witness Safety</h3>
-            <p>
-              Capture field evidence in EsperCam, wipe faces or sensitive documents inside the app, and publish a standard JPEG whose remaining pixels still carry their original shutter proof.
-            </p>
+
+        <div class="showcase-duo">
+          <!-- Left Photo: Witness Redaction Mask Kept (Clean Neutral Border, Zero Pills) -->
+          <article class="scenario-panel">
+            <div class="scenario-visual">
+              <img src="./assets/scenario-reporting.jpg" alt="Voice of America field reporter interviewing witnesses with witness faces wiped by JPEG block redaction" loading="lazy" />
+              <div class="visual-redact-mask" aria-hidden="true">
+                <span></span><span></span><span></span>
+                <span></span><span></span><span></span>
+                <span></span><span></span><span></span>
+              </div>
+            </div>
+            <div class="scenario-text">
+              <h3>Reporting &amp; Witness Safety</h3>
+              <p>
+                Wipe faces, badges, or documents inside EsperCam before publishing. Zeroed JPEG blocks cannot be recovered, while the shutter signature still proves the interview happened on location.
+              </p>
+            </div>
           </article>
-          <article class="use-card">
-            <h3>Claims, Inspections &amp; Compliance</h3>
-            <p>
-              Require on-site photos to be taken in EsperCam so AI edits, altered serial numbers, and photos snapped off a laptop monitor get caught automatically offline.
-            </p>
-          </article>
-          <article class="use-card">
-            <h3>Open Verifier, No Walled Garden</h3>
-            <p>
-              You need the EsperCam camera app to create a sealed photo—never to view or verify one. Proofs live inside standard JPEG/MP4 files under an Apache-2.0 open specification.
-            </p>
+
+          <!-- Right Photo: Clean Unadorned Real Vehicle Damage Photo (Zero Green Outlines or Pills) -->
+          <article class="scenario-panel">
+            <div class="scenario-visual">
+              <img src="./assets/scenario-claims.jpg" alt="Close-up vehicle fender paint damage photographed in the field" loading="lazy" />
+            </div>
+            <div class="scenario-text">
+              <h3>Claims, Damage &amp; Field Inspections</h3>
+              <p>
+                Require claim photos to be shot in EsperCam. AI-added damage breaks the cryptographic seal, and old crash photos snapped off a laptop monitor get flagged by 3D depth.
+              </p>
+            </div>
           </article>
         </div>
+
+        <!-- Clean, Arrow-Free, Pill-Free Portable JPEG Ledger -->
+        <article class="portable-band">
+          <div class="portable-copy">
+            <p class="eyebrow">No Walled Garden &middot; Apache-2.0</p>
+            <h3>Still just a normal <code>.jpg</code>. No app needed to view or verify.</h3>
+            <p>
+              You only use the EsperCam iPhone app to take the photo. What it saves is an ordinary JPEG file that opens everywhere today—and verifies offline forever without an account or server.
+            </p>
+          </div>
+
+          <div class="portable-sheet">
+            <dl class="sheet-rows">
+              <div class="sheet-item">
+                <dt>01 &middot; Everyday Viewing</dt>
+                <dd>
+                  <strong>Opens in every app you already use</strong>
+                  <span>View and share in Apple Photos, Messages, WhatsApp, Signal, Email, or any browser—recipients never install an app.</span>
+                </dd>
+              </div>
+              <div class="sheet-item">
+                <dt>02 &middot; Offline Verification</dt>
+                <dd>
+                  <strong>Proof travels inside the file itself</strong>
+                  <span>Verify locally in any web browser or with the open-source CLI—no account, cloud service, or EsperCam server required.</span>
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </article>
       </div>
     </section>
 
-    <!-- Candid Engineering Roadmap -->
-    <section class="section roadmap-section">
-      <div class="container">
-        <div class="roadmap-card">
-          <div class="roadmap-intro">
-            <h2>Engineering status · <code>v0.1.0</code> pre-audit beta</h2>
-            <p>
-              EsperCam is open-source experimental software and has not yet undergone an external cryptographic audit. The iOS app currently runs via Xcode on physical iPhones ahead of public TestFlight release.
-            </p>
+    <!-- Clean Engineering Status Matrix -->
+    <section id="status" class="status-section">
+      <div class="container status-grid">
+        <div class="status-intro">
+          <p class="eyebrow">Engineering Status</p>
+          <h2>Experimental open-source software, built in public.</h2>
+          <p>
+            EsperCam runs on physical iPhones via Xcode ahead of TestFlight release and has not yet completed a third-party cryptographic audit.
+          </p>
+          <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">
+            Explore Rust &amp; Swift repo &#8599;
+          </a>
+        </div>
+
+        <div class="status-columns">
+          <div class="status-track">
+            <h3>Working Today</h3>
+            <ul class="track-list shipped">
+              <li>Native iOS camera &amp; live 3D guidance</li>
+              <li>Hybrid <code>P-256 + ML-DSA-65</code> seals</li>
+              <li>Lossless JPEG block &amp; seed-tree wiping</li>
+              <li>Dual-camera 3D flat-screen detection</li>
+              <li>Offline RFC 3161, CLI &amp; WASM verifier</li>
+            </ul>
           </div>
-          <div class="roadmap-cols">
-            <div class="roadmap-col">
-              <h3>Working today</h3>
-              <ul>
-                <li>Native iOS camera app (<code>EsperCam</code>) with live 3D scene guidance &amp; in-app photo redaction</li>
-                <li>Hybrid <code>P-256 + ML-DSA-65</code> shutter signatures &amp; rolling video segment chains</li>
-                <li>Lossless JPEG block wiping with GGM seed-tree puncturing</li>
-                <li>Deterministic dual-camera &amp; TrueDepth 3D flat-screen detection</li>
-                <li>Offline RFC 3161 CMS &amp; post-quantum timestamp verification (CLI &amp; browser WASM)</li>
-              </ul>
-            </div>
-            <div class="roadmap-col">
-              <h3>In progress before v1.0</h3>
-              <ul>
-                <li>Public iOS TestFlight beta &amp; App Store distribution</li>
-                <li>Production Apple App Attest X.509 certificate chain validation</li>
-                <li>Third-party cryptographic &amp; security audit</li>
-                <li>Selective redaction for fragmented <code>.mp4</code> video</li>
-              </ul>
-            </div>
+
+          <div class="status-track">
+            <h3>Next Before Release</h3>
+            <ul class="track-list upcoming">
+              <li>Public iOS TestFlight distribution</li>
+              <li>Apple App Attest X.509 chain validation</li>
+              <li>Independent cryptographic audit</li>
+              <li>Selective <code>.mp4</code> video redaction</li>
+            </ul>
           </div>
         </div>
       </div>
@@ -496,7 +775,7 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./assets/esper-logo.png" alt="" class="footer-logo" />
-        <span><strong>EsperCam</strong> · Licensed under <a href="https://github.com/esper-project/EsperCam/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a></span>
+        <span><strong>EsperCam</strong> &middot; <a href="https://github.com/esper-project/EsperCam/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a></span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -507,7 +786,11 @@
       </div>
     </div>
     <div class="container footer-contact">
-      <span>Built by <strong>Stan Wancerski</strong> · Questions, research feedback, or TestFlight interest?</span>
+      <span>
+        Built by <strong>Stan Wancerski</strong> &middot; Scenario photos: Voice of America (Public Domain) &amp;
+        <a href="https://commons.wikimedia.org/wiki/File:Car_damage_on_fender_observed_in_a_parking_lot.jpg" target="_blank" rel="noopener noreferrer">Shixart1985</a>
+        (<a href="https://creativecommons.org/licenses/by/2.0/" target="_blank" rel="noopener noreferrer">CC BY 2.0</a>, cropped)
+      </span>
       <div class="footer-contact-links">
         <a href="https://www.linkedin.com/in/stan-wancerski/" target="_blank" rel="noopener noreferrer">LinkedIn</a>
         <a href="https://github.com/StanWski" target="_blank" rel="noopener noreferrer">GitHub (@StanWski)</a>
