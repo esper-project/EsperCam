@@ -9,6 +9,14 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const CLICK_DRAG_THRESHOLD_PX = 6;
 const LAPTOP_SCREEN_BOX = { x0: 0.12, y0: 0.05, x1: 0.70, y1: 0.35 };
 
+// Reveal timing for verifier results. The WASM run itself finishes before the
+// first frame; this stagger only paces how the real result is shown.
+const REVEAL_LEAD_MS = 140;
+const REVEAL_STEP_MS = 90;
+const REVEAL_EASE = "cubic-bezier(0.2, 0.7, 0.2, 1)";
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const revealTimers = new WeakMap();
+
 const state = {
   wasmReady: false,
   config: null,
@@ -28,6 +36,7 @@ const state = {
   customFileName: null,
   customFileSize: 0,
   customBytes: null,
+  verifiedCards: new Set(),
 };
 
 const el = {
@@ -53,6 +62,7 @@ const el = {
   redactReportNote: document.getElementById("redact-report-note"),
 
   // Exhibit 03 Comparison Slider
+  compareBox: document.getElementById("compare-stage"),
   compareBeforeWrap: document.getElementById("compare-before-wrap"),
   compareDivider: document.getElementById("compare-divider"),
   compareSlider: document.getElementById("compare-slider"),
@@ -130,38 +140,38 @@ function evaluateReportData(report, options = {}) {
   let verdictClass = "neutral";
   let code = "UNSIGNED";
   let badge = "No EsperCam Seal Found";
-  let headline = "Unsigned file (or metadata stripped by an editor). Proof only exists when shot inside EsperCam.";
+  let headline = "Not shot in EsperCam, or an editor stripped the seal.";
 
   if (isStrictDevKeyRejection) {
     verdictClass = "warning";
     code = "DEV KEY";
     badge = "Beta Signing Key (Strict Mode)";
-    headline = "Signed with a beta device key. Enable “Accept pre-release beta signing keys” to inspect.";
+    headline = "Signed with a beta key. Tick “Accept pre-release beta signing keys” to inspect it.";
   } else if (isSpoofFlagged) {
     verdictClass = "warning";
     code = "2D PLANE";
     badge = "Screen Spoof Flagged";
-    headline = "Valid EsperCam signature, but 3D depth telemetry detected a flat 2D screen instead of a real room.";
+    headline = "Valid signature, but the depth reading shows a flat screen, not a room.";
   } else if (auth === "VERIFIED_EXACT") {
     verdictClass = "verified";
     code = "VERIFIED";
     badge = "Authentic EsperCam Capture";
-    headline = "Every pixel matches the cryptographic shutter seal created at capture.";
+    headline = "Every pixel matches the seal from capture.";
   } else if (auth === "VERIFIED_REDACTED_EXACT") {
     verdictClass = "verified";
     code = "REDACTED";
     badge = "Authentic · Selectively Redacted";
-    headline = "Wiped blocks are zeroed permanently; the original shutter seal still proves every remaining block.";
+    headline = "Wiped blocks are gone for good. Every other block still matches the seal.";
   } else if (auth === "VERIFIED_INCOMPLETE") {
     verdictClass = "warning";
     code = "PARTIAL";
     badge = "Authentic · Incomplete Session";
-    headline = "Present segments verify against the session seal before final stream closure.";
+    headline = "The segments present verify. The recording never closed.";
   } else if (auth === "TAMPERED_INVALID") {
     verdictClass = "tampered";
     code = "INVALID";
     badge = "Seal Broken · Digest Mismatch";
-    headline = "Image pixels were modified after capture. Verification fails closed.";
+    headline = "Pixels changed after capture.";
   }
 
   let integrity = ["muted", "Unverified file"];
@@ -235,11 +245,99 @@ function evaluateReportData(report, options = {}) {
   };
 }
 
+function fadeUp(node) {
+  if (!node || reducedMotion.matches || typeof node.animate !== "function") {
+    return;
+  }
+  node.animate(
+    [
+      { opacity: 0, transform: "translateY(4px)" },
+      { opacity: 1, transform: "none" },
+    ],
+    { duration: 180, easing: REVEAL_EASE }
+  );
+}
+
+/**
+ * Paints a verifier result into a report card.
+ * `t` = { root, timing, banner, code, badge, headline, rows: [rowEl x4] }.
+ * With motion: a short "Checking" state, then the four rows, then the verdict.
+ */
+function paintReport(t, d, elapsedMs, onDone) {
+  const pending = revealTimers.get(t.root) || [];
+  pending.forEach(clearTimeout);
+  revealTimers.set(t.root, []);
+
+  const tuples = [d.integrity, d.physical, d.timestamp, d.crypto];
+
+  const showVerdict = () => {
+    t.banner.className = `verdict-bar ${d.verdictClass}`;
+    t.code.textContent = d.code;
+    t.badge.textContent = d.badge;
+    t.headline.textContent = d.headline;
+    if (t.timing) {
+      t.timing.textContent = `${elapsedMs} ms · WASM`;
+    }
+    fadeUp(t.banner.querySelector(".verdict-heading-row"));
+    fadeUp(t.headline);
+    if (onDone) {
+      onDone(d);
+    }
+  };
+
+  if (reducedMotion.matches) {
+    t.rows.forEach((row, i) => setCheckRow(row, ...tuples[i]));
+    showVerdict();
+    return;
+  }
+
+  t.banner.className = "verdict-bar neutral";
+  t.badge.textContent = "Checking…";
+  t.code.textContent = "";
+  t.headline.textContent = "Running in WebAssembly on this device.";
+  if (t.timing) {
+    t.timing.textContent = "— ms";
+  }
+  t.rows.forEach((row) => setCheckRow(row, "muted", "—"));
+
+  const timers = [];
+  t.rows.forEach((row, i) => {
+    timers.push(
+      setTimeout(() => {
+        setCheckRow(row, ...tuples[i]);
+        fadeUp(row && row.querySelector(".check-val"));
+      }, REVEAL_LEAD_MS + i * REVEAL_STEP_MS)
+    );
+  });
+  timers.push(setTimeout(showVerdict, REVEAL_LEAD_MS + t.rows.length * REVEAL_STEP_MS + 60));
+  revealTimers.set(t.root, timers);
+}
+
+function cardTargets(card) {
+  const q = (f) => card.querySelector(`[data-field="${f}"]`);
+  return {
+    root: card,
+    timing: q("timing"),
+    banner: q("banner"),
+    code: q("code"),
+    badge: q("badge"),
+    headline: q("headline"),
+    rows: [q("integrity"), q("physical"), q("timestamp"), q("crypto")],
+  };
+}
+
+function setEditMark(visible) {
+  if (el.compareBox) {
+    el.compareBox.classList.toggle("is-marked", visible);
+  }
+}
+
 function verifyIntoCard(reportKey, bytes, allowTestRoots = true, options = {}) {
   const card = document.querySelector(`[data-report="${reportKey}"]`);
   if (!card || !state.wasmReady || !bytes) {
     return;
   }
+  state.verifiedCards.add(reportKey);
 
   const t0 = performance.now();
   const reportJson = verify_media_json(bytes, allowTestRoots);
@@ -247,36 +345,58 @@ function verifyIntoCard(reportKey, bytes, allowTestRoots = true, options = {}) {
   const report = JSON.parse(reportJson);
   const d = evaluateReportData(report, options);
 
-  const timingEl = card.querySelector('[data-field="timing"]');
   const jsonEl = card.querySelector('[data-field="json"]');
-  const bannerEl = card.querySelector('[data-field="banner"]');
-  const codeEl = card.querySelector('[data-field="code"]');
-  const badgeEl = card.querySelector('[data-field="badge"]');
-  const headlineEl = card.querySelector('[data-field="headline"]');
-
-  if (timingEl) {
-    timingEl.textContent = `${elapsedMs} ms · WASM`;
-  }
   if (jsonEl) {
     jsonEl.textContent = JSON.stringify(report, null, 2);
   }
-  if (bannerEl) {
-    bannerEl.className = `verdict-bar ${d.verdictClass}`;
-  }
-  if (codeEl) {
-    codeEl.textContent = d.code;
-  }
-  if (badgeEl) {
-    badgeEl.textContent = d.badge;
-  }
-  if (headlineEl) {
-    headlineEl.textContent = d.headline;
-  }
 
-  setCheckRow(card.querySelector('[data-field="integrity"]'), ...d.integrity);
-  setCheckRow(card.querySelector('[data-field="physical"]'), ...d.physical);
-  setCheckRow(card.querySelector('[data-field="timestamp"]'), ...d.timestamp);
-  setCheckRow(card.querySelector('[data-field="crypto"]'), ...d.crypto);
+  if (reportKey === "altered") {
+    setEditMark(false);
+  }
+  paintReport(cardTargets(card), d, elapsedMs, (res) => {
+    if (reportKey === "altered") {
+      setEditMark(res.verdictClass === "tampered");
+    }
+  });
+}
+
+function bytesForCard(reportKey) {
+  switch (reportKey) {
+    case "original":
+      return state.buffers.original;
+    case "redact":
+      return state.redactCurrentBytes;
+    case "altered":
+      return state.buffers.altered;
+    case "spoof":
+      return state.buffers.screen_spoof;
+    default:
+      return null;
+  }
+}
+
+function observeReportCards() {
+  const cards = document.querySelectorAll("[data-report]");
+  if (!("IntersectionObserver" in window)) {
+    cards.forEach((card) => verifyIntoCard(card.dataset.report, bytesForCard(card.dataset.report), true));
+    return;
+  }
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) {
+          continue;
+        }
+        const key = entry.target.dataset.report;
+        io.unobserve(entry.target);
+        if (!state.verifiedCards.has(key)) {
+          verifyIntoCard(key, bytesForCard(key), true);
+        }
+      }
+    },
+    { threshold: 0.4 }
+  );
+  cards.forEach((card) => io.observe(card));
 }
 
 function setRedactImageBytes(bytes) {
@@ -328,9 +448,9 @@ function syncRedactStudio() {
     el.gridToggleWrap.classList.remove("hidden");
     el.tileOverlay.classList.toggle("hidden", !el.chkShowGrid.checked);
     el.redactStage.classList.remove("redact-interactive");
-    el.redactSelectionInfo.innerHTML = `<strong>${count} of 64 blocks wiped permanently.</strong> Download this <code>.jpg</code> to test below, or press <em>Reset Photo</em>.`;
+    el.redactSelectionInfo.innerHTML = `<strong>${count} of 64 blocks wiped.</strong> Download it to test below, or reset.`;
     el.redactReportNote.innerHTML =
-      "Redacted live in your browser via Rust WebAssembly. Download the new <code>.jpg</code> and test it in the challenge section below.";
+      "Redacted in your browser. Download it and try it below.";
   } else {
     el.btnPresetRedact.classList.remove("hidden");
     el.btnPresetScreen.classList.remove("hidden");
@@ -345,16 +465,16 @@ function syncRedactStudio() {
       el.btnApplyRedact.textContent = `Wipe ${count} Selected Block${count === 1 ? "" : "s"}`;
       el.btnApplyRedact.classList.remove("hidden");
       el.btnClearSelection.classList.remove("hidden");
-      el.redactSelectionInfo.innerHTML = `<strong>${count} block${count === 1 ? "" : "s"} selected</strong> — press <em>Wipe ${count} Selected Block${count === 1 ? "" : "s"}</em> above.`;
+      el.redactSelectionInfo.innerHTML = `<strong>${count} block${count === 1 ? "" : "s"} selected.</strong>`;
     } else {
       el.onphotoTarget.classList.remove("hidden");
       el.btnApplyRedact.classList.add("hidden");
       el.btnClearSelection.classList.add("hidden");
       el.redactSelectionInfo.textContent =
-        "Click the target on the notebook, or drag across any blocks on the photo.";
+        "Click the target, or drag across the photo.";
     }
     el.redactReportNote.textContent =
-      "Currently unredacted (64/64 blocks intact). Wipe an area to puncture the seed tree in WebAssembly.";
+      "Unredacted · 64/64 blocks intact.";
   }
   renderTileOverlay();
 }
@@ -383,11 +503,6 @@ function executeRedaction(tiles) {
     setRedactImageBytes(redactedBytes);
     syncRedactStudio();
     verifyIntoCard("redact", redactedBytes, true);
-
-    el.redactReportCard.classList.remove("flash-update");
-    void el.redactReportCard.offsetWidth;
-    el.redactReportCard.classList.add("flash-update");
-    setTimeout(() => el.redactReportCard.classList.remove("flash-update"), 700);
   } catch (err) {
     el.redactSelectionInfo.textContent = `Redaction error: ${err}`;
   }
@@ -431,7 +546,6 @@ function renderCustomFileReport() {
 
   el.customFileName.textContent = state.customFileName;
   el.customFileMeta.textContent = `${(state.customFileSize / 1024).toFixed(1)} KB`;
-  el.customTiming.textContent = `${elapsedMs} ms · WASM`;
   el.customRawJson.textContent = JSON.stringify(report, null, 2);
 
   const d = evaluateReportData(report, {
@@ -439,17 +553,25 @@ function renderCustomFileReport() {
     allowTestRoots,
   });
 
-  el.customVerdictBanner.className = `verdict-bar ${d.verdictClass}`;
-  el.customVerdictCode.textContent = d.code;
-  el.customVerdictBadge.textContent = d.badge;
-  el.customVerdictHeadline.textContent = d.headline;
-
-  setCheckRow(el.customItemIntegrity, ...d.integrity);
-  setCheckRow(el.customItemPhysical, ...d.physical);
-  setCheckRow(el.customItemTimestamp, ...d.timestamp);
-  setCheckRow(el.customItemCrypto, ...d.crypto);
-
+  const wasHidden = el.customPanel.classList.contains("hidden");
   el.customPanel.classList.remove("hidden");
+  if (wasHidden) {
+    fadeUp(el.customPanel);
+  }
+
+  paintReport(
+    {
+      root: el.customPanel,
+      timing: el.customTiming,
+      banner: el.customVerdictBanner,
+      code: el.customVerdictCode,
+      badge: el.customVerdictBadge,
+      headline: el.customVerdictHeadline,
+      rows: [el.customItemIntegrity, el.customItemPhysical, el.customItemTimestamp, el.customItemCrypto],
+    },
+    d,
+    elapsedMs
+  );
 }
 
 function triggerPresetCodeRedaction() {
@@ -472,6 +594,13 @@ function bindEvents() {
         const isHidden = panel.classList.toggle("hidden");
         btn.setAttribute("aria-expanded", isHidden ? "false" : "true");
       }
+    });
+  }
+
+  for (const btn of document.querySelectorAll("[data-rerun]")) {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.rerun;
+      verifyIntoCard(key, bytesForCard(key), true);
     });
   }
 
@@ -669,6 +798,7 @@ function bindEvents() {
       return;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
+      (revealTimers.get(el.customPanel) || []).forEach(clearTimeout);
       el.customPanel.classList.remove("hidden");
       el.customFileName.textContent = file.name;
       el.customFileMeta.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
@@ -831,11 +961,8 @@ async function bootstrap() {
     state.redactCurrentBytes = new Uint8Array(origBytes);
     state.redactOriginalGrid = JSON.parse(jpeg_tile_grid_json(origBytes));
 
-    verifyIntoCard("original", origBytes, true);
-    verifyIntoCard("redact", state.redactCurrentBytes, true);
-    verifyIntoCard("altered", altBytes, true);
-    verifyIntoCard("spoof", spoofBytes, true);
     syncRedactStudio();
+    observeReportCards();
   } catch (err) {
     el.wasmStatusText.textContent = "WASM Load Error";
     el.wasmPill.className = "engine-readout error";

@@ -153,6 +153,14 @@ code {
   color: var(--text);
 }
 
+.mobile-jump {
+  display: none;
+}
+
+main section[id] {
+  scroll-margin-top: 64px;
+}
+
 .nav-github {
   display: inline-flex;
   align-items: center;
@@ -541,7 +549,7 @@ code {
   border: 1px solid rgba(52, 211, 153, 0.55);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   z-index: 6;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
 }
@@ -576,8 +584,8 @@ code {
 .sealed-toast-copy span {
   font-family: var(--font-mono);
   font-size: 0.56rem;
+  line-height: 1.35;
   color: #a1a1aa;
-  white-space: nowrap;
 }
 
 .sealed-toast-link {
@@ -588,6 +596,8 @@ code {
   border-radius: 6px;
   background: rgba(52, 211, 153, 0.14);
   white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: 2px;
 }
 
 .cam-zoom-bar {
@@ -1045,7 +1055,7 @@ code {
 .compare-before-wrap {
   position: absolute;
   inset: 0;
-  clip-path: inset(0 50% 0 0);
+  clip-path: inset(0 60% 0 0);
   pointer-events: none;
 }
 
@@ -1053,7 +1063,7 @@ code {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 50%;
+  left: 40%;
   width: 1.5px;
   background: #ffffff;
   box-shadow: 0 0 14px rgba(0, 0, 0, 0.85);
@@ -1064,7 +1074,7 @@ code {
 
 .compare-handle {
   position: absolute;
-  top: 63%;
+  top: 14%;
   left: 50%;
   transform: translate(-50%, -50%);
   width: 34px;
@@ -1104,6 +1114,49 @@ code {
   white-space: nowrap;
 }
 
+/* Edit marker: same box on both layers, so the divider re-colours it as it passes */
+.edit-mark {
+  position: absolute;
+  left: 23%;
+  top: 54.5%;
+  width: 37%;
+  height: 10%;
+  border-radius: 6px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.compare-box.is-marked .edit-mark {
+  opacity: 1;
+}
+
+.edit-mark-after {
+  border: 1.5px solid var(--fail);
+  border-top-right-radius: 0;
+}
+
+.edit-mark-before {
+  border: 1.5px dashed rgba(255, 255, 255, 0.8);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3);
+}
+
+/* Tab fused to the box corner, like a markup note, not a floating chip */
+.edit-mark-tag {
+  position: absolute;
+  bottom: 100%;
+  right: -1.5px;
+  padding: 2px 6px 1px;
+  border-radius: 4px 4px 0 0;
+  background: var(--fail);
+  color: #1a0707;
+  font-family: var(--font-sans);
+  font-size: 0.66rem;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
 /* Calm, Monochrome Verifier Instrument Panel (Zero Colored Borders or Tinted Fills) */
 .exhibit-report {
   display: flex;
@@ -1113,10 +1166,6 @@ code {
   border-radius: var(--radius-lg);
   overflow: hidden;
   transition: border-color 0.25s ease;
-}
-
-.exhibit-report.flash-update {
-  border-color: rgba(255, 255, 255, 0.36);
 }
 
 .report-topbar {
@@ -1876,6 +1925,36 @@ code {
 
   .nav-links a:not(.nav-github) {
     display: none;
+  }
+
+  .mobile-jump {
+    display: flex;
+    gap: 22px;
+    padding: 0 18px 11px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .mobile-jump::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-jump a:active {
+    color: var(--text);
+  }
+
+  main section[id] {
+    scroll-margin-top: 100px;
+  }
+
+  .compare-legend {
+    flex-wrap: wrap;
+    justify-content: center;
+    column-gap: 16px;
+    row-gap: 2px;
   }
 
   .hero-specs,
