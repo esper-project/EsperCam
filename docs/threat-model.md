@@ -28,7 +28,7 @@ EsperCam assumes:
    * Evaluates signed Leaf 0 telemetry (`6x4` tile map and `p_nonplanar_bp`) deterministically for single-shot captures:
      * `3D_VERIFIED`: Rear dual-camera epipolar parallax or Front TrueDepth geometry exceeded planar noise bounds (`p_nonplanar_bp >= 1800`).
      * `PLANAR_CONSISTENT`: No 3D depth step exceeded noise bounds (consistent with a flat display, curved screen ambiguity, or distant >4 m scene).
-     * `INCONCLUSIVE` / `TELEMETRY_ABSENT`: Gate failure, intermediate score, or telemetry-blind mode (such as Video Mode `ext_id = 0`).
+     * `INCONCLUSIVE` / `TELEMETRY_ABSENT`: Gate failure, intermediate score, or telemetry-blind mode (such as Video Mode `ext_id = 0` in `0.1.0`; Video Mode 3D telemetry is planned work).
 
 ---
 
@@ -36,13 +36,17 @@ EsperCam assumes:
 
 1. **The Analog Hole (Physical 3D Spoofing):**
    * EsperCam cannot distinguish a naturally occurring scene from a staged physical scene, a 3D physical model, or a stereoscopic/holographic display that reproduces true metric parallax and depth discontinuities.
-   * Video Mode (`ext_id = 0`) records `TELEMETRY_ABSENT` and provides cryptographic provenance without 3D physical-scene claims (`ADR-012`).
+   * Video Mode (`ext_id = 0`) records `TELEMETRY_ABSENT` in `0.1.0` and provides cryptographic provenance without 3D physical-scene claims (`ADR-012`). 3D physical telemetry for Video Mode (iOS MVP) is planned future work.
 2. **Compromised Kernel / Pre-Capture Sensor Injection:**
    * If an attacker has kernel-level control over a jailbroken device and feeds synthetic frames into `AVFoundation` while running an attested binary, Layer 2 signatures will attest to the injected frames.
 3. **Crash-Truncated Video Tails:**
    * Between hardware checkpoints, individual 1-second video segments are signed only by the ephemeral `Ed25519` key (`ADR-013`). Complete sessions (`FLAG_FINAL`) and still photos are unconditionally signed with `ML-DSA-65`.
 4. **Hardware Validation Scope:**
    * Layer 1 telemetry thresholds (`esper-l1-v1`, [ADR-012](./adr/ADR-012-stage3-holistic-l1-v1.md)) were calibrated and deterministically replayed offline against `84` physical `iPhone 15` (`iPhone15,4`) `EsperLab` sensor bundles, and hardware `SecureEnclave.MLDSA65` Suite `0x0002` signing ([ADR-013](./adr/ADR-013-pqc-hybrid-activation-and-transport.md)) was verified on physical `iPhone 15` (`iOS 26+`). End-to-end live `EsperCam` camera capture on physical iPhone hardware, other hardware revisions, and `iOS 17–18` fallback behavior require separate on-device testing.
+5. **Profile 2 Anonymous Issuance Residual Risks (Planned):**
+   * Low-traffic 30-day epochs yield small anonymity sets until adoption grows (mitigated by shared 30-day epoch keys across all Profile 2 users).
+   * Collusion between the OHTTP Relay operator and the Blind CA could correlate a user's IP with enrollment/fetch timestamps (though not directly with unblinded photos unless the epoch set is tiny or `/v1/tsa` is queried immediately after `/v1/issue` without pre-fetch separation).
+   * Optional Apple App Attest server-to-server receipt fraud checks, if enabled, would let Apple observe a receipt query (not the user's IP or blinded keys).
 
 ---
 
@@ -60,6 +64,6 @@ Auditors and users must account for these unimplemented components in the curren
 | `crates/esper-types/src/wire.rs` & `crates/esper-verify/src/verifier.rs` | `Esper_Manifest.session_id` and `Esper_Manifest.diagnostics` (including `device_model`) are stored outside `Anchor_TBS`. | Cryptographic binding of top-level `session_id` and `diagnostics` / `device_model` (both are unauthenticated container metadata in `0.1.0` and must not be relied on as hardware-attested). |
 | `crates/esper-crypto/src/signature.rs` (software ML-DSA-65 fallback) | Zeroizes the 32-byte input `seed_buf` via `zeroize`, while production iOS 26+ hardware signing uses Secure Enclave / CryptoKit keys. | Expanded temporary `SigningKey<MlDsa65>` stack/heap state inside `ml-dsa 0.1.2` (software fallback only) is dropped without `ZeroizeOnDrop`. |
 | `crates/esper-redact/src/video.rs` & `ios/EsperKit/Sources/EsperEditing` | Editing/redaction is scoped to lossless `.jpg` photos in `0.1.0`; `redact_video_segment` / `EsperEditingManager.redactVideo` fail closed as unsupported-media placeholders. | Video tile re-encoding and audio-slice redaction (`fMP4` redaction UI and codecs deferred post-MVP). |
-| `services/blind-ca` & `crates/esper-net` | Minimal placeholder scaffolds. | RFC 9474 Blind RSA-3072 CA endpoints, signed key directory, OHTTP (`RFC 9458`) transport, and Roughtime client. |
+| `services/blind-ca` & `crates/esper-net` | Minimal placeholder scaffolds. | Attest-Once + assertion-quota RFC 9474 Blind RSA-3072 CA (`RSABSSA-SHA384-PSS-Randomized` with `msg_prefix`, constant-time `rsa >= 0.10` or PKCS#11 HSM `CKM_RSA_X_509`), signed offline-pinned Key Directory, OHTTP (`RFC 9458`) transport via an independent partner relay, OHTTP-proxied `/v1/tsa`, and Roughtime client (`ADR-007`). |
 
 Until App Attest X.509 root-chain validation is completed, `--allow-test-roots` is strictly a development/conformance toggle, and production hardware-root assertions fail closed.

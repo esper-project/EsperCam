@@ -67,7 +67,7 @@ cargo run -q -p esper-cli -- vectors gen --out-dir test-vectors/v1
 | `3D_VERIFIED` | Single-shot Rear epigeometry or Front TrueDepth geometry exceeded planar noise bounds (`p_nonplanar_bp >= 1800`). |
 | `PLANAR_CONSISTENT` | No 3D depth step exceeded noise bounds (`p_nonplanar_bp <= 1000`). Consistent with a flat screen, curved display, or >4 m distant scene. |
 | `INCONCLUSIVE` | Calibration, skew, or observability gate failed, or `1000 < p_nonplanar_bp < 1800`. |
-| `TELEMETRY_ABSENT` | No Layer 1 telemetry recorded (`ext_id = 0`, such as Video Mode). |
+| `TELEMETRY_ABSENT` | No Layer 1 telemetry recorded (`ext_id = 0`, such as Video Mode in `0.1.0`; Video Mode 3D telemetry is planned future work). |
 
 > **Note on `time_bounds`:** Offline RFC 3161 CMS/ESS/X.509/TSTInfo verification validates `t_min` and `t_max` against bundled public TSA root CAs (and any `--tsa-root` certificates), setting `verified_offline = true` when all present tokens verify against production trusted roots and `tsa_pq_protected = true` when verified tokens use pure ML-DSA (RFC 9881/9882). Software mock test roots (`--allow-test-roots`) keep `verified_offline = false`.
 

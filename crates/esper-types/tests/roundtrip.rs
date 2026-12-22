@@ -106,6 +106,7 @@ fn test_wire_types_roundtrip() {
         ca_key_id: vec![1, 2, 3],
         token_pubkey_bundle: vec![4, 5, 6],
         rsa_blind_sig: vec![7; 384],
+        msg_prefix: [0x99; 32],
     };
     let cbor_blind = blind_cert.to_cbor().unwrap();
     let decoded_blind = RFC9474BlindCertificate::from_cbor_strict(&cbor_blind).unwrap();
@@ -611,4 +612,26 @@ proptest! {
         prop_assert_eq!(decoded.decode_flags().unwrap(), flags);
         prop_assert_eq!(decoded.decode_extension().unwrap(), Leaf0Extension::Front(ext));
     }
+}
+
+#[test]
+fn test_blind_cert_rejects_missing_or_wrong_size_msg_prefix() {
+    // Missing key 3 (msg_prefix)
+    let mut missing = Vec::new();
+    let mut enc = Encoder::new(&mut missing);
+    enc.map(3).unwrap();
+    enc.u8(0).unwrap().bytes(&[1, 2, 3]).unwrap();
+    enc.u8(1).unwrap().bytes(&[4, 5, 6]).unwrap();
+    enc.u8(2).unwrap().bytes(&[7u8; 384]).unwrap();
+    assert!(RFC9474BlindCertificate::from_cbor_strict(&missing).is_err());
+
+    // Wrong length (31 bytes instead of 32 bytes)
+    let mut short = Vec::new();
+    let mut enc = Encoder::new(&mut short);
+    enc.map(4).unwrap();
+    enc.u8(0).unwrap().bytes(&[1, 2, 3]).unwrap();
+    enc.u8(1).unwrap().bytes(&[4, 5, 6]).unwrap();
+    enc.u8(2).unwrap().bytes(&[7u8; 384]).unwrap();
+    enc.u8(3).unwrap().bytes(&[0x99u8; 31]).unwrap();
+    assert!(RFC9474BlindCertificate::from_cbor_strict(&short).is_err());
 }

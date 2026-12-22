@@ -5,7 +5,7 @@
 - **Applies to:** `crates/esper-crypto`, `crates/esper-l2`, `ios/EsperKit/Sources/EsperSecurity`
 
 > [!NOTE]
-> **Implementation Status:** Core pure-Rust crates (`sha2`, `hmac`, `ed25519-dalek`, `p256`, `p384`, `rsa`, `ml-dsa`, `der`, `x509-cert`, `zeroize`) and the `HardwareSigner` boundary are implemented (RFC 3161 CMS `SignedData` is parsed directly over `der` without a separate `cms` crate). `blind-rsa-signatures` (Profile 2 Blind CA) and Apple App Attest X.509 chain verification remain planned.
+> **Implementation Status:** Core pure-Rust crates (`sha2`, `hmac`, `ed25519-dalek`, `p256`, `p384`, `rsa`, `ml-dsa`, `der`, `x509-cert`, `zeroize`) and the `HardwareSigner` boundary are implemented (RFC 3161 CMS `SignedData` is parsed directly over `der` without a separate `cms` crate). `blind-rsa-signatures` (Profile 2 Blind CA — requiring constant-time `rsa >= 0.10` or PKCS#11 HSM `CKM_RSA_X_509` on the server per `ADR-007`) and Apple App Attest X.509 chain verification remain planned.
 
 ---
 
@@ -57,7 +57,7 @@ Adopt **Option 3: RustCrypto Suite with Explicit Hardware Boundary Trait**.
 | **ECDSA P-256 / P-384** | `p256`, `p384` | Hardware DSK signature verification, SEC1 point parsing, and classical TSA signatures |
 | **RSA (PKCS#1 v1.5 / PSS)** | `rsa` | Classical RFC 3161 TSA CMS signature and X.509 chain verification |
 | **ML-DSA-44 / 65 / 87** | `ml-dsa` | FIPS 204 post-quantum DSK verification (ML-DSA-65) and RFC 9881/9882 TSA verification (`ML-DSA-44`/`65`/`87`) |
-| **Blind RSA** | `blind-rsa-signatures` *(planned)* | IETF RFC 9474 RSABSSA-SHA384-PSS-Randomized blinding & unblinding |
+| **Blind RSA** | `blind-rsa-signatures` *(planned)* | IETF RFC 9474 `RSABSSA-SHA384-PSS-Randomized` blinding & unblinding (server blind signing must use constant-time `rsa >= 0.10` or PKCS#11 HSM `CKM_RSA_X_509` per `ADR-007`; `deny.toml`'s `RUSTSEC-2023-0071` ignore applies only to client-side `rsa 0.9.x` verification) |
 | **X.509 / DER / CMS** | `der`, `x509-cert` | Implemented for RFC 3161 CMS `SignedData` and TSA X.509 chains (direct `der` parser); Apple App Attest X.509 verification planned |
 | **Secret Zeroization** | `zeroize` | Secure RAM wiping for ephemeral keys upon session close |
 | **Entropy** | `rand_core` (`OsRng`) | OS-backed CSPRNG for seed trees and ephemeral keys |

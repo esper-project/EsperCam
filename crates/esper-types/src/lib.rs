@@ -39,7 +39,8 @@ pub const TAG_CKPT: &str = "ESPER-v1-CKPT";
 pub const TAG_ANCHOR: &str = "ESPER-v1-ANCHOR";
 /// App Attest clientDataHash: `SHA256("ESPER-v1-DSK-BIND" || dsk_p256 || [dsk_mldsa])`
 pub const TAG_DSK_BIND: &str = "ESPER-v1-DSK-BIND";
-/// RFC 9474 blinded message: `"ESPER-v1-BLINDCERT" || pubkey_bundle`
+/// RFC 9474 `RSABSSA-SHA384-PSS-Randomized` prepared input:
+/// `msg_prefix (32B) || "ESPER-v1-BLINDCERT" || pubkey_bundle`
 pub const TAG_BLINDCERT: &str = "ESPER-v1-BLINDCERT";
 
 /// 16-byte UUID identifying Esper JUMBF boxes and top-level MP4 UUID boxes.
