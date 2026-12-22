@@ -582,7 +582,7 @@ dependencies = [
  "rsa",
  "serde",
  "sha2",
- "signature 2.2.0",
+ "signature 3.0.0",
  "spki 0.7.3",
  "thiserror",
  "x509-cert",
