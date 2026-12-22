@@ -7,6 +7,7 @@ use esper_crypto::{derive_all_salts, leaf_hash};
 use esper_jumbf::{extract_jumbf_manifest, wrap_jumbf_manifest};
 use esper_manifest::{deserialize_manifest, serialize_manifest};
 use esper_types::EsperManifest;
+use zeroize::Zeroizing;
 
 /// Redacts selected tiles in a signed JPEG photo end-to-end:
 /// 1. Extracts the JUMBF manifest and verifies unpunctured root seed.
@@ -52,11 +53,12 @@ pub fn redact_jpeg_tiles(
             total: manifest.segment_disclosures.len(),
         })?;
 
-    let seed = disc
-        .salt_disclosure
-        .seed
-        .ok_or(RedactionError::MissingSeed(1))?;
-    let salts = derive_all_salts(&seed);
+    let seed = Zeroizing::new(
+        disc.salt_disclosure
+            .seed
+            .ok_or(RedactionError::MissingSeed(1))?,
+    );
+    let salts = Zeroizing::new(derive_all_salts(&seed));
     let orig_leaf_1 = leaf_hash(&salts[1], &pre_redaction_stripped);
 
     // 3. Lossless MCU wipe in the DCT domain

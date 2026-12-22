@@ -15,6 +15,7 @@ esper-jpeg = { path = "../esper-jpeg" }
 esper-jumbf = { path = "../esper-jumbf" }
 esper-manifest = { path = "../esper-manifest" }
 thiserror.workspace = true
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

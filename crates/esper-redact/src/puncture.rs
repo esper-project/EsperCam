@@ -8,6 +8,7 @@ use esper_crypto::{
 };
 use esper_types::{EsperManifest, RedactedLeafEntry, SaltDisclosure};
 use std::collections::HashSet;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Punctures the 7-level GGM seed tree for a specified segment and rewrites the manifest.
 ///
@@ -36,11 +37,11 @@ pub fn puncture_manifest_segment(
         })?;
 
     let root_seed = match disclosure.salt_disclosure.seed {
-        Some(s) => s,
+        Some(s) => Zeroizing::new(s),
         None => return Err(RedactionError::MissingSeed(segment_index as u32)),
     };
 
-    let salts = derive_all_salts(&root_seed);
+    let salts = Zeroizing::new(derive_all_salts(&root_seed));
 
     // 1. Build list of redacted leaf indices
     let mut redacted_indices = Vec::new();
@@ -134,7 +135,10 @@ pub fn puncture_manifest_segment(
     // 2. Compute minimal covering nodes in the 7-level GGM tree
     let covering_nodes = compute_covering_nodes(&root_seed, &redacted_indices);
 
-    // 3. Update salt disclosure to punctured
+    // 3. Zeroize old root seed in place, then update salt disclosure to punctured
+    if let Some(ref mut old_seed) = disclosure.salt_disclosure.seed {
+        old_seed.zeroize();
+    }
     disclosure.salt_disclosure = SaltDisclosure::punctured(covering_nodes);
 
     // 4. Ensure Branch B is present (computed using pre-redaction DkTable entries)
@@ -165,6 +169,7 @@ pub fn puncture_manifest_segment(
     if let Some(dk_table) = disclosure.dk_table.as_mut() {
         for k in redacted_tile_indices {
             if let Some(slot) = dk_table.tiles.get_mut(k) {
+                slot.zeroize();
                 slot.clear();
             }
         }

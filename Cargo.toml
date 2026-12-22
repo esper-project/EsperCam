@@ -34,7 +34,7 @@ hmac = "0.12"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdsa"] }
-ml-dsa = "0.1"
+ml-dsa = { version = "0.1", features = ["zeroize"] }
 rsa = { version = "0.9", features = ["sha2"] }
 signature = "2.2"
 const-oid = "0.9"
