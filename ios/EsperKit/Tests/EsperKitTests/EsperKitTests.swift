@@ -980,4 +980,27 @@ final class EsperKitTests: XCTestCase {
             XCTAssertEqual(error as? EsperEditingError, .videoRedactionNotImplemented)
         }
     }
+
+    func testEsperHardwareSignerDestroyWipesMldsa65AndFailsClosed() throws {
+        let signer = EsperHardwareSigner(testMode: true, ephemeral: true)
+        let message = Data("esper-zeroize-destroy-check".utf8)
+        let pubkeys = signer.publicKeys()
+        XCTAssertEqual(pubkeys.mldsa65?.count, 1952)
+
+        let sig = try signer.signMldsa65(message: message)
+        XCTAssertEqual(sig.count, 3309)
+
+        try signer.destroy()
+
+        do {
+            _ = try signer.signMldsa65(message: message)
+            XCTFail("signMldsa65 must throw KeyDestroyed after destroy()")
+        } catch let error as SignerError {
+            if case .KeyDestroyed = error {
+                // Expected
+            } else {
+                XCTFail("Expected SignerError.KeyDestroyed, got \(error)")
+            }
+        }
+    }
 }

@@ -1,5 +1,8 @@
 import Foundation
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(DeviceCheck)
 import DeviceCheck
 #endif
@@ -200,6 +203,45 @@ private enum AppAttestKeychainStore {
 }
 #endif
 
+/// Heap-allocated 32-byte secret seed container that wipes in place via `memset_s`
+/// without sharing backing storage through Swift `Data` Copy-on-Write.
+private final class ZeroizingSeedBox {
+    private var storage: UnsafeMutableRawBufferPointer?
+    private var wiped = false
+
+    init?(copying data: Data) {
+        guard data.count == 32 else { return nil }
+        let buf = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 1)
+        _ = data.copyBytes(to: buf.bindMemory(to: UInt8.self))
+        self.storage = buf
+    }
+
+    /// Returns a fresh, unshared 32-byte `Data` copy, or `nil` if already wiped.
+    func copyData() -> Data? {
+        guard !wiped, let buf = storage, let base = buf.baseAddress else { return nil }
+        return Data(bytes: base, count: buf.count)
+    }
+
+    func wipe() {
+        guard !wiped else { return }
+        wiped = true
+        guard let buf = storage else { return }
+        if let base = buf.baseAddress, buf.count > 0 {
+            #if canImport(Darwin)
+            _ = memset_s(base, buf.count, 0, buf.count)
+            #else
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            #endif
+        }
+        buf.deallocate()
+        storage = nil
+    }
+
+    deinit {
+        wipe()
+    }
+}
+
 /// Hardware-backed or simulator fallback cryptographic signer for Esper.
 ///
 /// Activates hybrid **ECDSA P-256 + FIPS 204 ML-DSA-65**:
@@ -213,13 +255,20 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
     #endif
     private var mldsaSeKeyBox: Any?
     private var mldsaCryptoKitKeyBox: Any?
-    private var mldsaRustSeed: Data?
+    private var mldsaRustSeedBox: ZeroizingSeedBox?
 
     public let isTestMode: Bool
     public let cryptoSuiteId: UInt16
     private var isDestroyed: Bool = false
     private let cachedPublicKeys: HardwarePublicKeys
     private var cachedCertificate: SignerCertificate?
+
+    private static func zeroizeData(_ data: inout Data) {
+        let count = data.count
+        if count > 0 {
+            data.resetBytes(in: 0..<count)
+        }
+    }
 
     private static func randomSeed32() -> Data? {
         var seed = Data(count: 32)
@@ -360,10 +409,14 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
                     }
                     return nil
                 }()
-                if let seed = candidateSeed, let pubkey = try? EsperCore.mldsa65Pubkey(fromSeed: seed) {
-                    self.mldsaRustSeed = seed
-                    resolvedMldsaPubkey = pubkey
-                    resolvedSuite = 0x0001
+                if var seed = candidateSeed {
+                    defer { Self.zeroizeData(&seed) }
+                    if let pubkey = try? EsperCore.mldsa65Pubkey(fromSeed: seed),
+                       let box = ZeroizingSeedBox(copying: seed) {
+                        self.mldsaRustSeedBox = box
+                        resolvedMldsaPubkey = pubkey
+                        resolvedSuite = 0x0001
+                    }
                 }
             }
         } else {
@@ -371,11 +424,14 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
                 self.mldsaCryptoKitKeyBox = ckMldsa
                 resolvedMldsaPubkey = ckMldsa.publicKey.rawRepresentation
                 resolvedSuite = 0x0001
-            } else if let seed = Self.randomSeed32(),
-                      let pubkey = try? EsperCore.mldsa65Pubkey(fromSeed: seed) {
-                self.mldsaRustSeed = seed
-                resolvedMldsaPubkey = pubkey
-                resolvedSuite = 0x0001
+            } else if var seed = Self.randomSeed32() {
+                defer { Self.zeroizeData(&seed) }
+                if let pubkey = try? EsperCore.mldsa65Pubkey(fromSeed: seed),
+                   let box = ZeroizingSeedBox(copying: seed) {
+                    self.mldsaRustSeedBox = box
+                    resolvedMldsaPubkey = pubkey
+                    resolvedSuite = 0x0001
+                }
             }
         }
         #else
@@ -383,11 +439,14 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
             self.mldsaCryptoKitKeyBox = ckMldsa
             resolvedMldsaPubkey = ckMldsa.publicKey.rawRepresentation
             resolvedSuite = 0x0001
-        } else if let seed = Self.randomSeed32(),
-                  let pubkey = try? EsperCore.mldsa65Pubkey(fromSeed: seed) {
-            self.mldsaRustSeed = seed
-            resolvedMldsaPubkey = pubkey
-            resolvedSuite = 0x0001
+        } else if var seed = Self.randomSeed32() {
+            defer { Self.zeroizeData(&seed) }
+            if let pubkey = try? EsperCore.mldsa65Pubkey(fromSeed: seed),
+               let box = ZeroizingSeedBox(copying: seed) {
+                self.mldsaRustSeedBox = box
+                resolvedMldsaPubkey = pubkey
+                resolvedSuite = 0x0001
+            }
         }
         #endif
 
@@ -399,10 +458,8 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
     }
 
     deinit {
-        if let count = mldsaRustSeed?.count, count > 0 {
-            mldsaRustSeed?.resetBytes(in: 0..<count)
-        }
-        mldsaRustSeed = nil
+        mldsaRustSeedBox?.wipe()
+        mldsaRustSeedBox = nil
     }
 
     public func publicKeys() -> HardwarePublicKeys {
@@ -551,8 +608,13 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         let destroyed = isDestroyed
         let seBox = mldsaSeKeyBox
         let ckBox = mldsaCryptoKitKeyBox
-        let rustSeed = mldsaRustSeed
+        var rustSeedCopy = mldsaRustSeedBox?.copyData()
         stateLock.unlock()
+        defer {
+            if rustSeedCopy != nil {
+                Self.zeroizeData(&rustSeedCopy!)
+            }
+        }
 
         guard !destroyed else {
             throw SignerError.KeyDestroyed
@@ -578,7 +640,7 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
             }
         }
 
-        if let rustSeed {
+        if let rustSeed = rustSeedCopy {
             do {
                 return try EsperCore.mldsa65Sign(seed: rustSeed, message: message)
             } catch {
@@ -600,10 +662,8 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         #endif
         mldsaSeKeyBox = nil
         mldsaCryptoKitKeyBox = nil
-        if let count = mldsaRustSeed?.count, count > 0 {
-            mldsaRustSeed?.resetBytes(in: 0..<count)
-        }
-        mldsaRustSeed = nil
+        mldsaRustSeedBox?.wipe()
+        mldsaRustSeedBox = nil
         stateLock.unlock()
     }
 }

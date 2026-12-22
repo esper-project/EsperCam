@@ -10,7 +10,7 @@ use ml_dsa::{Generate, Keypair, MlDsa65, SigningKey as MlDsaSigningKey};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
 use rand_core::OsRng;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Abstract interface for a hardware security module (Apple Secure Enclave, Android StrongBox,
 /// TPM 2.0 / ATECC608, or RFC 9474 Blind Certificate hardware key).
@@ -80,12 +80,14 @@ impl MockHardwareSigner {
         p256_seed: [u8; 32],
         mldsa_seed: [u8; 32],
     ) -> Result<Self, SignerError> {
-        let p256_key = P256SigningKey::from_bytes((&p256_seed).into())
+        let p256_seed = Zeroizing::new(p256_seed);
+        let mldsa_seed = Zeroizing::new(mldsa_seed);
+        let p256_key = P256SigningKey::from_bytes((&*p256_seed).into())
             .map_err(|e| SignerError::Other(format!("Invalid deterministic P-256 seed: {e}")))?;
-        let mut seed_buf = ml_dsa::B32::default();
-        seed_buf.as_mut_slice().copy_from_slice(&mldsa_seed);
+        let mut seed_buf = Zeroizing::new(ml_dsa::B32::default());
+        seed_buf.as_mut_slice().copy_from_slice(&*mldsa_seed);
         let mldsa_key = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_buf);
-        seed_buf.as_mut_slice().zeroize();
+        drop(seed_buf);
 
         Ok(Self {
             suite: CRYPTO_SUITE_P256_SW_MLDSA,

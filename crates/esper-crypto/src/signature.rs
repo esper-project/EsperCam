@@ -9,7 +9,7 @@ use ml_dsa::{
 };
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
-use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
 
 /// Verifies a signature against a given public key and message using the specified `sig_format`.
 ///
@@ -98,10 +98,10 @@ fn verify_mldsa65(pubkey: &[u8], message: &[u8], signature: &[u8]) -> Result<(),
 
 /// Derives a 1,952-byte FIPS 204 ML-DSA-65 verifying key from a 32-byte seed.
 pub fn mldsa65_pubkey_from_seed(seed: &[u8; 32]) -> Vec<u8> {
-    let mut seed_buf = MlDsaSeed::default();
+    let mut seed_buf = Zeroizing::new(MlDsaSeed::default());
     seed_buf.as_mut_slice().copy_from_slice(seed);
     let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_buf);
-    seed_buf.as_mut_slice().zeroize();
+    drop(seed_buf);
     sk.verifying_key().encode().to_vec()
 }
 
@@ -109,14 +109,13 @@ pub fn mldsa65_pubkey_from_seed(seed: &[u8; 32]) -> Vec<u8> {
 /// returning the 3,309-byte encoded signature and zeroizing the local seed buffer.
 ///
 /// # Note on Expanded Key Lifetime
-/// `ml-dsa 0.1.2` is configured without its `zeroize` feature, so while `seed_buf` is
-/// explicitly zeroized before returning, the temporary expanded `SigningKey<MlDsa65>`
-/// dropped at function exit does not implement `ZeroizeOnDrop`.
+/// `ml-dsa` is built with `features = ["zeroize"]`, so `SigningKey<MlDsa65>`,
+/// `ExpandedSigningKey<MlDsa65>`, and internal SHAKE sponges implement `ZeroizeOnDrop`.
 pub fn mldsa65_sign_with_seed(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
-    let mut seed_buf = MlDsaSeed::default();
+    let mut seed_buf = Zeroizing::new(MlDsaSeed::default());
     seed_buf.as_mut_slice().copy_from_slice(seed);
     let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_buf);
-    seed_buf.as_mut_slice().zeroize();
+    drop(seed_buf);
     sk.sign(message).encode().to_vec()
 }
 
@@ -218,5 +217,12 @@ mod tests {
 
         assert!(verify_signature(SIG_FORMAT_ML_DSA_65, &pk1, message, &sig).is_ok());
         assert!(verify_signature(SIG_FORMAT_ML_DSA_65, &pk1, b"tampered-msg", &sig).is_err());
+    }
+
+    #[test]
+    fn test_mldsa65_signing_key_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<MlDsaSigningKey<MlDsa65>>();
+        assert_zeroize_on_drop::<ml_dsa::ExpandedSigningKey<MlDsa65>>();
     }
 }
