@@ -230,6 +230,7 @@ mod tests {
             vec![0x30, 0x03, 0x02, 0x01, 0x01],
             eph.pubkey(),
             seg_root,
+            [0x55; 32],
             &hw_signer,
         )
         .expect("anchor");
@@ -273,6 +274,7 @@ mod tests {
             vec![0x30, 0x03, 0x02, 0x01, 0x01],
             eph.pubkey(),
             seg_root,
+            [0x55; 32],
             &hw_signer,
         )
         .expect("anchor");

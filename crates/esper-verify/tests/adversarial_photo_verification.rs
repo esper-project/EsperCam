@@ -54,6 +54,8 @@ fn sign_test_photo(
         .unwrap();
 
     let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let header_root = esper_jpeg::compute_jpeg_header_root(&stripped_jpeg).unwrap();
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x42u8; 16], None).unwrap();
     let anchor = esper_l2::anchor::build_anchor(
         esper_types::PROFILE_STANDARD,
         esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
@@ -61,7 +63,8 @@ fn sign_test_photo(
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_signer.pubkey(),
-        [0u8; 32],
+        header_root,
+        meta_hash,
         signer,
     )
     .unwrap();
@@ -420,6 +423,8 @@ fn test_6c_multi_segment_chain_in_photo_manifest() {
         .unwrap();
 
     let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let header_root = esper_jpeg::compute_jpeg_header_root(&stripped_jpeg).unwrap();
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x42u8; 16], None).unwrap();
     let anchor = esper_l2::anchor::build_anchor(
         esper_types::PROFILE_STANDARD,
         esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
@@ -427,7 +432,8 @@ fn test_6c_multi_segment_chain_in_photo_manifest() {
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_signer.pubkey(),
-        [0u8; 32],
+        header_root,
+        meta_hash,
         &signer,
     )
     .unwrap();

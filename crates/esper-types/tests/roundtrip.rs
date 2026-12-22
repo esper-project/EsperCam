@@ -77,6 +77,7 @@ fn test_wire_types_roundtrip() {
         hardware_pubkeys: vec![0x02; 33 + 1952],
         signer_certificate_type: SIGNER_CERT_APP_ATTEST,
         signer_certificate: vec![0xcc; 100],
+        metadata_hash: [0xdd; 32],
     };
     let cbor_tbs = anchor_tbs.to_cbor().unwrap();
     let decoded_tbs = AnchorTbs::from_cbor_strict(&cbor_tbs).unwrap();
@@ -634,4 +635,54 @@ fn test_blind_cert_rejects_missing_or_wrong_size_msg_prefix() {
     enc.u8(2).unwrap().bytes(&[7u8; 384]).unwrap();
     enc.u8(3).unwrap().bytes(&[0x99u8; 31]).unwrap();
     assert!(RFC9474BlindCertificate::from_cbor_strict(&short).is_err());
+}
+
+#[test]
+fn test_manifest_metadata_tbs_canonical_encoding_and_null_vs_empty_map() {
+    let sid = [0x42; 16];
+
+    // None encodes explicitly as CBOR null (0xF6)
+    let tbs_none = ManifestMetadataTbs {
+        session_id: sid,
+        diagnostics: None,
+    };
+    let cbor_none = tbs_none.to_cbor().unwrap();
+    assert_eq!(cbor_none.last(), Some(&0xF6));
+    assert_eq!(
+        ManifestMetadataTbs::from_cbor_strict(&cbor_none).unwrap(),
+        tbs_none
+    );
+
+    // Some(empty) encodes explicitly as empty CBOR map (0xA0), distinct from None
+    let tbs_empty = ManifestMetadataTbs {
+        session_id: sid,
+        diagnostics: Some(BTreeMap::new()),
+    };
+    let cbor_empty = tbs_empty.to_cbor().unwrap();
+    assert_eq!(cbor_empty.last(), Some(&0xA0));
+    assert_ne!(cbor_none, cbor_empty);
+    assert_eq!(
+        ManifestMetadataTbs::from_cbor_strict(&cbor_empty).unwrap(),
+        tbs_empty
+    );
+
+    // Multi-key diagnostics map uses RFC 8949 length-first canonical order
+    let mut diag = BTreeMap::new();
+    diag.insert("device_model".to_string(), "iPhone15,4".to_string());
+    diag.insert("os".to_string(), "iOS 26.0".to_string());
+    let tbs_diag = ManifestMetadataTbs {
+        session_id: sid,
+        diagnostics: Some(diag),
+    };
+    let cbor_diag = tbs_diag.to_cbor().unwrap();
+    let os_pos = cbor_diag.windows(2).position(|w| w == b"os").unwrap();
+    let dev_pos = cbor_diag
+        .windows(12)
+        .position(|w| w == b"device_model")
+        .unwrap();
+    assert!(os_pos < dev_pos);
+    assert_eq!(
+        ManifestMetadataTbs::from_cbor_strict(&cbor_diag).unwrap(),
+        tbs_diag
+    );
 }

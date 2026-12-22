@@ -16,7 +16,9 @@ pub use fragment::{
     rebuild_fragment_moof_mdat, FragmentAudioReport, FragmentAudioUnit, InitTrackInfo, MoofChild,
     TfhdParsed, TrafChild, TrafParsed, TrunParsed, TrunSample,
 };
-pub use indexer::{Fmp4Index, FragmentIndexer, MediaSegment};
+pub use indexer::{
+    compute_fmp4_init_root, validate_init_segment, Fmp4Index, FragmentIndexer, MediaSegment,
+};
 pub use parser::{
     parse_hierarchical, parse_sequential, BmffBox, BoxHeader, HierarchicalBox, MAX_BMFF_DEPTH,
 };

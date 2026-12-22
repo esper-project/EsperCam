@@ -47,6 +47,7 @@ mod tests {
             t_min_time_token,
             ephem_pub,
             seg_0_root,
+            [0x33; 32],
             &mock_signer,
         )
         .expect("Anchor build failed");
@@ -165,6 +166,7 @@ mod tests {
             t_min_time_token,
             ephem_pub,
             seg_0_root,
+            [0x33; 32],
             &mock_signer,
         )
         .expect("Anchor build failed");
@@ -266,6 +268,7 @@ mod tests {
             vec![],
             ephem.pubkey(),
             [0u8; 32],
+            [0x33; 32],
             &mock_signer,
         )
         .unwrap();
@@ -298,6 +301,7 @@ mod tests {
             vec![],
             ephem.pubkey(),
             [0u8; 32],
+            [0x33; 32],
             &mock_signer,
         )
         .unwrap();
@@ -339,6 +343,7 @@ mod tests {
             vec![],
             ephem1.pubkey(),
             [0u8; 32],
+            [0x33; 32],
             &mock_signer,
         )
         .unwrap();
@@ -361,6 +366,7 @@ mod tests {
                 vec![],
                 ephem.pubkey(),
                 [0u8; 32],
+                [0x33; 32],
                 &mock_signer,
             );
             assert!(matches!(err, Err(L2Error::InvalidCryptoSuite(s)) if s == invalid_suite));

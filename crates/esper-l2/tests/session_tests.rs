@@ -90,6 +90,7 @@ fn test_suite_2_full_session_with_multiple_checkpoints() {
         b"mock-roughtime".to_vec(),
         ephem_pub,
         [0x33; 32],
+        [0x77; 32],
         &mock_signer,
     )
     .unwrap();
@@ -150,6 +151,7 @@ fn test_reordered_segment_fails_verification() {
         vec![],
         ephem.pubkey(),
         [0u8; 32],
+        [0x77; 32],
         &mock_signer,
     )
     .unwrap();
@@ -182,6 +184,7 @@ fn test_anchor_validation_errors() {
         vec![],
         ephem.pubkey(),
         [0u8; 32],
+        [0x77; 32],
         &mock_signer,
     );
     assert!(matches!(res, Err(L2Error::InvalidProfile(3))));
@@ -196,6 +199,7 @@ fn test_anchor_validation_errors() {
             vec![],
             ephem.pubkey(),
             [0u8; 32],
+            [0x77; 32],
             &mock_signer,
         );
         assert!(matches!(res_invalid, Err(L2Error::InvalidCryptoSuite(s)) if s == invalid_suite));

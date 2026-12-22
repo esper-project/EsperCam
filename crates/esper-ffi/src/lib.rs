@@ -601,8 +601,21 @@ impl AudioContinuityAccumulator {
     }
 }
 
+struct PendingAnchorConfig {
+    profile_id: u32,
+    crypto_suite_id: u32,
+    capture_start_unix_ms: u64,
+    t_min_token_type: u32,
+    t_min_time_token: Vec<u8>,
+    ephemeral_signer: esper_crypto::EphemeralSigner,
+    session_id: [u8; 16],
+    device_model: Option<String>,
+    metadata_hash: [u8; 32],
+}
+
 struct SessionInner {
-    engine: esper_l2::chain::L2SessionEngine,
+    engine: Option<esper_l2::chain::L2SessionEngine>,
+    pending_anchor: Option<PendingAnchorConfig>,
     journal: esper_manifest::SidecarJournal<File>,
     video_accumulator: Option<Box<esper_l1::VideoTileAccumulator>>,
     acc_dimensions: (u32, u32),
@@ -699,47 +712,46 @@ impl CaptureSession {
         t_min: TimeToken,
         journal_path: String,
     ) -> Result<Arc<Self>, EsperError> {
-        let adapter = ForeignHardwareSignerAdapter::new(signer.clone());
-        let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
-        let ephemeral_pubkey = ephemeral_signer.pubkey();
+        let profile_id = config.profile_id as u32;
+        if profile_id != esper_types::PROFILE_STANDARD
+            && profile_id != esper_types::PROFILE_ANONYMOUS
+        {
+            return Err(EsperError::CaptureError {
+                reason: format!("Invalid profile_id: {profile_id}"),
+            });
+        }
+        let crypto_suite_id = config.crypto_suite_id as u32;
+        if crypto_suite_id != esper_types::CRYPTO_SUITE_P256_SW_MLDSA
+            && crypto_suite_id != esper_types::CRYPTO_SUITE_P256_SE_MLDSA
+        {
+            return Err(EsperError::CaptureError {
+                reason: format!("Unsupported crypto_suite_id: {crypto_suite_id}"),
+            });
+        }
 
         let capture_start_unix_ms = resolve_capture_start_ms(&t_min)?;
+        let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
 
-        let anchor = esper_l2::anchor::build_anchor(
-            config.profile_id as u32,
-            config.crypto_suite_id as u32,
-            capture_start_unix_ms,
-            t_min.token_type as u32,
-            t_min.bytes,
-            ephemeral_pubkey,
-            [0u8; 32],
-            &adapter,
-        )
-        .map_err(|e| EsperError::CaptureError {
-            reason: e.to_string(),
-        })?;
-
-        let engine = esper_l2::chain::L2SessionEngine::new(anchor.clone(), ephemeral_signer)
-            .map_err(|e| EsperError::CaptureError {
-                reason: e.to_string(),
-            })?;
+        let trimmed_model = config.device_model.trim();
+        let (device_model, diagnostics) = if trimmed_model.is_empty() {
+            (None, None)
+        } else {
+            let mut map = BTreeMap::new();
+            map.insert("device_model".to_string(), trimmed_model.to_string());
+            (Some(trimmed_model.to_string()), Some(map))
+        };
+        let mut session_id = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut session_id);
+        let metadata_hash =
+            esper_crypto::compute_manifest_metadata_hash(&session_id, diagnostics.as_ref())
+                .map_err(|e| EsperError::CryptoError {
+                    reason: e.to_string(),
+                })?;
 
         let file = File::create(&journal_path).map_err(|e| EsperError::IoError {
             reason: e.to_string(),
         })?;
-        let mut journal = esper_manifest::SidecarJournal::new(file);
-        let model_opt = if config.device_model.is_empty() {
-            None
-        } else {
-            Some(config.device_model.as_str())
-        };
-        let mut session_id = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut session_id);
-        journal
-            .append_anchor_with_metadata(&anchor, model_opt, Some(session_id))
-            .map_err(|e| EsperError::CaptureError {
-                reason: e.to_string(),
-            })?;
+        let journal = esper_manifest::SidecarJournal::new(file);
 
         let video_accumulator = if config.frame_width > 0 && config.frame_height > 0 {
             Some(Box::new(
@@ -753,7 +765,18 @@ impl CaptureSession {
         };
 
         let inner = SessionInner {
-            engine,
+            engine: None,
+            pending_anchor: Some(PendingAnchorConfig {
+                profile_id,
+                crypto_suite_id,
+                capture_start_unix_ms,
+                t_min_token_type: t_min.token_type as u32,
+                t_min_time_token: t_min.bytes,
+                ephemeral_signer,
+                session_id,
+                device_model,
+                metadata_hash,
+            }),
             journal,
             video_accumulator,
             acc_dimensions: (config.frame_width, config.frame_height),
@@ -807,9 +830,67 @@ impl CaptureSession {
     }
 
     pub fn on_init_segment(&self, bytes: Vec<u8>) -> Result<(), EsperError> {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.init_bytes = Some(bytes);
+        let mut inner = self.inner.lock().map_err(|_| EsperError::CaptureError {
+            reason: "Mutex poisoned".into(),
+        })?;
+        if inner.stopped {
+            return Err(EsperError::CaptureError {
+                reason: "Session already stopped".into(),
+            });
         }
+        if inner.engine.is_some() {
+            return Err(EsperError::CaptureError {
+                reason: "Init segment already received for this session".into(),
+            });
+        }
+
+        esper_bmff::validate_init_segment(&bytes).map_err(|e| EsperError::CaptureError {
+            reason: format!("Invalid fMP4 init segment: {e}"),
+        })?;
+        let segment_0_root = esper_bmff::compute_fmp4_init_root(&bytes);
+
+        let pending = inner
+            .pending_anchor
+            .take()
+            .ok_or_else(|| EsperError::CaptureError {
+                reason: "Session missing pending anchor configuration".into(),
+            })?;
+
+        let adapter = ForeignHardwareSignerAdapter::new(self.signer.clone());
+        let anchor = esper_l2::anchor::build_anchor(
+            pending.profile_id,
+            pending.crypto_suite_id,
+            pending.capture_start_unix_ms,
+            pending.t_min_token_type,
+            pending.t_min_time_token,
+            pending.ephemeral_signer.pubkey(),
+            segment_0_root,
+            pending.metadata_hash,
+            &adapter,
+        )
+        .map_err(|e| EsperError::CaptureError {
+            reason: e.to_string(),
+        })?;
+
+        let engine =
+            esper_l2::chain::L2SessionEngine::new(anchor.clone(), pending.ephemeral_signer)
+                .map_err(|e| EsperError::CaptureError {
+                    reason: e.to_string(),
+                })?;
+
+        inner
+            .journal
+            .append_anchor_with_metadata(
+                &anchor,
+                pending.device_model.as_deref(),
+                Some(pending.session_id),
+            )
+            .map_err(|e| EsperError::CaptureError {
+                reason: e.to_string(),
+            })?;
+
+        inner.engine = Some(engine);
+        inner.init_bytes = Some(bytes);
         Ok(())
     }
 
@@ -825,6 +906,12 @@ impl CaptureSession {
         if inner.stopped {
             return Err(EsperError::CaptureError {
                 reason: "Session already stopped".into(),
+            });
+        }
+        if inner.engine.is_none() {
+            return Err(EsperError::CaptureError {
+                reason: "Init segment must be delivered via on_init_segment before media segments"
+                    .into(),
             });
         }
 
@@ -925,17 +1012,27 @@ impl CaptureSession {
             })?;
 
         let adapter = ForeignHardwareSignerAdapter::new(self.signer.clone());
-        let chain_record = inner
-            .engine
-            .step_segment(
-                &commitment.segment_root(),
-                report.duration_ms,
-                false,
-                Some(&adapter),
-            )
-            .map_err(|e| EsperError::CaptureError {
-                reason: e.to_string(),
-            })?;
+        let (chain_record, chain_hash) = {
+            let engine = inner
+                .engine
+                .as_mut()
+                .ok_or_else(|| EsperError::CaptureError {
+                    reason:
+                        "Init segment must be delivered via on_init_segment before media segments"
+                            .into(),
+                })?;
+            let rec = engine
+                .step_segment(
+                    &commitment.segment_root(),
+                    report.duration_ms,
+                    false,
+                    Some(&adapter),
+                )
+                .map_err(|e| EsperError::CaptureError {
+                    reason: e.to_string(),
+                })?;
+            (rec, engine.current_chain().to_vec())
+        };
 
         use std::io::Seek;
         let offset =
@@ -960,7 +1057,6 @@ impl CaptureSession {
             commitment.disclosure().clone(),
         ));
 
-        let chain_hash = inner.engine.current_chain().to_vec();
         let is_checkpoint = (chain_record.flags & esper_types::FLAG_CHECKPOINT) != 0;
 
         Ok(SegmentStatus {
@@ -977,11 +1073,36 @@ impl CaptureSession {
 
         if !inner.stopped {
             let mut adapter = ForeignHardwareSignerAdapter::new(self.signer.clone());
+
+            if inner.engine.is_none() {
+                let profile_id = inner.pending_anchor.take().map(|p| p.profile_id);
+                inner.stopped = true;
+                if profile_id == Some(esper_types::PROFILE_ANONYMOUS) {
+                    use esper_l2::signer::HardwareSigner as _;
+                    if let Err(e) = adapter.destroy() {
+                        return Err(EsperError::CaptureError {
+                            reason: format!("Session key destruction failed: {e}"),
+                        });
+                    }
+                }
+                return Ok(SessionSummary {
+                    total_segments: 0,
+                    final_chain_hash: Vec::new(),
+                    complete: false,
+                });
+            }
+
             let mut final_error: Option<EsperError> = None;
 
             if let Some((offset, mut record, disclosure)) = inner.last_segment.take() {
                 let flags = esper_types::FLAG_FINAL | esper_types::FLAG_CHECKPOINT;
-                let current_chain = inner.engine.current_chain();
+                let current_chain = inner
+                    .engine
+                    .as_ref()
+                    .ok_or_else(|| EsperError::CaptureError {
+                        reason: "Session engine missing".into(),
+                    })?
+                    .current_chain();
                 let ckpt_msg = esper_l2::compute_checkpoint_message(
                     current_chain,
                     record.segment_index as u32,
@@ -1050,11 +1171,13 @@ impl CaptureSession {
                 }
             }
 
-            if let Err(e) = inner.engine.stop_session(Some(&mut adapter)) {
-                if final_error.is_none() {
-                    final_error = Some(EsperError::CaptureError {
-                        reason: format!("Session key destruction failed: {e}"),
-                    });
+            if let Some(engine) = inner.engine.as_mut() {
+                if let Err(e) = engine.stop_session(Some(&mut adapter)) {
+                    if final_error.is_none() {
+                        final_error = Some(EsperError::CaptureError {
+                            reason: format!("Session key destruction failed: {e}"),
+                        });
+                    }
                 }
             }
             inner.stopped = true;
@@ -1064,13 +1187,18 @@ impl CaptureSession {
             }
         }
 
-        let total_segments = inner.engine.last_segment_index() as u32;
-        let final_chain_hash = inner.engine.current_chain().to_vec();
+        let (total_segments, final_chain_hash) = match inner.engine.as_ref() {
+            Some(engine) => (
+                engine.last_segment_index() as u32,
+                engine.current_chain().to_vec(),
+            ),
+            None => (0, Vec::new()),
+        };
 
         Ok(SessionSummary {
             total_segments,
             final_chain_hash,
-            complete: true,
+            complete: inner.engine.is_some(),
         })
     }
 }
@@ -1201,6 +1329,28 @@ pub fn capture_photo(
 
     let capture_start_unix_ms = resolve_capture_start_ms(&t_min)?;
 
+    let mut session_id = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut session_id);
+    let trimmed_model = input.device_model.trim();
+    let diagnostics = if trimmed_model.is_empty() {
+        None
+    } else {
+        let mut map = BTreeMap::new();
+        map.insert("device_model".to_string(), trimmed_model.to_string());
+        Some(map)
+    };
+    let header_root = esper_jpeg::compute_jpeg_header_root(&stripped_jpeg).map_err(|e| {
+        EsperError::CaptureError {
+            reason: format!("Failed to hash immutable JPEG container headers: {e}"),
+        }
+    })?;
+    let metadata_hash =
+        esper_crypto::compute_manifest_metadata_hash(&session_id, diagnostics.as_ref()).map_err(
+            |e| EsperError::CryptoError {
+                reason: e.to_string(),
+            },
+        )?;
+
     let anchor = esper_l2::anchor::build_anchor(
         esper_types::PROFILE_STANDARD,
         resolved_suite,
@@ -1208,7 +1358,8 @@ pub fn capture_photo(
         t_min.token_type as u32,
         t_min.bytes,
         ephemeral_pubkey,
-        [0u8; 32],
+        header_root,
+        metadata_hash,
         &adapter,
     )
     .map_err(|e| EsperError::CaptureError {
@@ -1225,17 +1376,6 @@ pub fn capture_photo(
         .map_err(|e| EsperError::CaptureError {
             reason: format!("Failed to step L2 photo segment: {e}"),
         })?;
-
-    let mut session_id = [0u8; 16];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut session_id);
-
-    let diagnostics = if input.device_model.is_empty() {
-        None
-    } else {
-        let mut map = BTreeMap::new();
-        map.insert("device_model".to_string(), input.device_model);
-        Some(map)
-    };
 
     let manifest = esper_types::EsperManifest {
         spec_version: esper_types::SPEC_VERSION_U8,
@@ -2181,6 +2321,13 @@ mod tests {
             })
             .unwrap();
 
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session.on_init_segment(init_seg.clone()).unwrap();
+
         let moof = make_test_box(b"moof", b"moof_sample_content_1");
         let mdat = make_test_box(b"mdat", b"mdat_sample_payload_1");
         let mut fragment = Vec::new();
@@ -2204,9 +2351,7 @@ mod tests {
         let summary = session.stop().unwrap();
         assert!(summary.complete);
 
-        let mut mp4 = Vec::new();
-        mp4.extend_from_slice(&make_test_box(b"ftyp", b"isom\0\0\0\0"));
-        mp4.extend_from_slice(&make_test_box(b"moov", b"moov_content"));
+        let mut mp4 = init_seg;
         mp4.extend_from_slice(&fragment);
         std::fs::write(&media_path, &mp4).unwrap();
 
@@ -2256,6 +2401,13 @@ mod tests {
         let t_min = test_t_min_token();
         let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
 
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session.on_init_segment(init_seg.clone()).unwrap();
+
         let moof = make_test_box(b"moof", b"moof_sample_content_1");
         let mdat = make_test_box(b"mdat", b"mdat_sample_payload_1");
         let mut fragment = Vec::new();
@@ -2277,9 +2429,7 @@ mod tests {
 
         drop(session);
 
-        let mut mp4 = Vec::new();
-        mp4.extend_from_slice(&make_test_box(b"ftyp", b"isom\0\0\0\0"));
-        mp4.extend_from_slice(&make_test_box(b"moov", b"moov_content"));
+        let mut mp4 = init_seg;
         mp4.extend_from_slice(&fragment);
         std::fs::write(&media_path, &mp4).unwrap();
 
@@ -2339,6 +2489,13 @@ mod tests {
         let signer = Arc::new(TestSigner::new());
         let t_min = test_t_min_token();
         let session = CaptureSession::start(config, signer, t_min, journal_path.clone()).unwrap();
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&[0u8; 4]);
+        mp4.extend_from_slice(&8u32.to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        session.on_init_segment(mp4.clone()).unwrap();
         let _ = session.on_media_segment(
             vec![0xaa],
             SegmentReport {
@@ -2351,12 +2508,6 @@ mod tests {
         );
         let _ = session.stop().unwrap();
 
-        let mut mp4 = Vec::new();
-        mp4.extend_from_slice(&16u32.to_be_bytes());
-        mp4.extend_from_slice(b"ftypisom");
-        mp4.extend_from_slice(&[0u8; 4]);
-        mp4.extend_from_slice(&8u32.to_be_bytes());
-        mp4.extend_from_slice(b"moov");
         std::fs::write(&media_path, &mp4).unwrap();
 
         let _ = recover_session(journal_path.clone(), media_path.clone()).unwrap();
@@ -2758,6 +2909,12 @@ mod tests {
             journal_path.clone(),
         )
         .expect("start");
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session.on_init_segment(init_seg.clone()).expect("init");
         let mut frag = make_test_box(b"moof", b"moof_sample_content_sid");
         frag.extend_from_slice(&make_test_box(b"mdat", b"mdat_sample_payload_sid"));
         let _ = session
@@ -2774,8 +2931,7 @@ mod tests {
             .expect("on_media_segment");
         let summary = session.stop().expect("stop");
 
-        let mut mp4 = make_test_box(b"ftyp", b"isom\0\0\0\0");
-        mp4.extend_from_slice(&make_test_box(b"moov", b"moov_content"));
+        let mut mp4 = init_seg;
         mp4.extend_from_slice(&frag);
         std::fs::write(&media_path, &mp4).unwrap();
         let rec = recover_session(journal_path.clone(), media_path.clone()).unwrap();
@@ -2848,6 +3004,12 @@ mod tests {
         )
         .expect("start");
 
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session.on_init_segment(init_seg).expect("init");
         let mut frag = make_test_box(b"moof", b"moof_sample_stop_fail");
         frag.extend_from_slice(&make_test_box(b"mdat", b"mdat_sample_stop_fail"));
         let _ = session
@@ -2909,6 +3071,12 @@ mod tests {
         )
         .expect("start");
 
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session.on_init_segment(init_seg.clone()).expect("init");
         let mut fragment = make_test_box(b"moof", b"moof_sample_refinalize");
         fragment.extend_from_slice(&make_test_box(b"mdat", b"mdat_sample_refinalize"));
         let _ = session
@@ -2926,8 +3094,7 @@ mod tests {
         let summary = session.stop().expect("stop");
         assert!(summary.complete);
 
-        let mut mp4 = make_test_box(b"ftyp", b"isom\0\0\0\0");
-        mp4.extend_from_slice(&make_test_box(b"moov", b"moov_content"));
+        let mut mp4 = init_seg;
         mp4.extend_from_slice(&fragment);
         std::fs::write(&media_path, &mp4).unwrap();
 
@@ -2983,6 +3150,7 @@ mod tests {
             hardware_pubkeys: vec![0x02; 33],
             signer_certificate_type: 0,
             signer_certificate: b"ESPER-MOCK-CERT:test".to_vec(),
+            metadata_hash: [0x55; 32],
             anchor_hardware_sigs: vec![esper_types::Signature {
                 sig_format: 1,
                 signature_bytes: vec![0x33; 64],
@@ -3040,6 +3208,13 @@ mod tests {
         )
         .expect("start");
 
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session.on_init_segment(init_seg).expect("init");
+
         {
             let mut inner = session.inner.lock().unwrap();
             inner.audio_accumulator.runs.push(AudioFormatRun {
@@ -3065,5 +3240,81 @@ mod tests {
         assert!(matches!(res, Err(EsperError::CaptureError { .. })));
 
         let _ = std::fs::remove_file(tmp_journal);
+    }
+
+    #[test]
+    fn test_deferred_anchor_init_segment_guards_and_stop_before_init() {
+        let tmp_journal = std::env::temp_dir()
+            .join(format!("deferred_init_{}.esper", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::remove_file(&tmp_journal);
+
+        let config = SessionConfig {
+            profile_id: 0x01,
+            crypto_suite_id: 0x0001,
+            frame_width: 0,
+            frame_height: 0,
+            fps: 30,
+            device_model: "  iPhone16,2  ".to_string(),
+        };
+        let session = CaptureSession::start(
+            config,
+            Arc::new(TestSigner::new()),
+            test_t_min_token(),
+            tmp_journal.clone(),
+        )
+        .expect("start");
+
+        // 1. on_media_segment before on_init_segment must fail closed
+        let frag = [
+            make_test_box(b"moof", b"moof_early"),
+            make_test_box(b"mdat", b"mdat_early"),
+        ]
+        .concat();
+        assert!(session
+            .on_media_segment(
+                frag,
+                SegmentReport {
+                    segment_index: 1,
+                    duration_ms: 1000,
+                    is_idr: true,
+                    start_pts_ns: 0,
+                    end_pts_ns: 0,
+                },
+            )
+            .is_err());
+
+        // 2. stop() before on_init_segment succeeds cleanly as incomplete with 0 segments
+        let summary = session.stop().expect("stop before init");
+        assert!(!summary.complete);
+        assert_eq!(summary.total_segments, 0);
+        assert!(summary.final_chain_hash.is_empty());
+
+        // 3. Duplicate on_init_segment fails closed on active session
+        let session2 = CaptureSession::start(
+            SessionConfig {
+                profile_id: 0x01,
+                crypto_suite_id: 0x0001,
+                frame_width: 0,
+                frame_height: 0,
+                fps: 30,
+                device_model: "iPhone16,2".to_string(),
+            },
+            Arc::new(TestSigner::new()),
+            test_t_min_token(),
+            tmp_journal.clone(),
+        )
+        .expect("start 2");
+        let init_seg = [
+            make_test_box(b"ftyp", b"isom\0\0\0\0"),
+            make_test_box(b"moov", b"moov_content"),
+        ]
+        .concat();
+        session2
+            .on_init_segment(init_seg.clone())
+            .expect("first init");
+        assert!(session2.on_init_segment(init_seg).is_err());
+        let _ = std::fs::remove_file(&tmp_journal);
     }
 }

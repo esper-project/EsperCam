@@ -73,6 +73,12 @@ fn build_mp4_with_times(
     }
 
     let t_min_tok = build_test_tsa_token_mldsa65(&[0xaa; 32], t_min_ms);
+    let init_bytes = esper_bmff::Fmp4Index::parse(&raw_mp4)
+        .unwrap()
+        .init_segment_bytes(&raw_mp4)
+        .unwrap();
+    let init_root = esper_bmff::compute_fmp4_init_root(init_bytes);
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x44; 16], None).unwrap();
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -80,7 +86,8 @@ fn build_mp4_with_times(
         T_MIN_TOKEN_RFC3161,
         t_min_tok,
         eph.pubkey(),
-        roots[0],
+        init_root,
+        meta_hash,
         &signer,
     )
     .unwrap();
@@ -126,6 +133,8 @@ fn build_photo_with_tmax(t_min_ms: u64, t_max_ms: u64) -> Vec<u8> {
         .unwrap();
 
     let t_min_tok = build_test_tsa_token_mldsa65(&[0xbb; 32], t_min_ms);
+    let header_root = esper_jpeg::compute_jpeg_header_root(&stripped).unwrap();
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x99; 16], None).unwrap();
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -133,7 +142,8 @@ fn build_photo_with_tmax(t_min_ms: u64, t_max_ms: u64) -> Vec<u8> {
         T_MIN_TOKEN_RFC3161,
         t_min_tok,
         eph.pubkey(),
-        [0u8; 32],
+        header_root,
+        meta_hash,
         &signer,
     )
     .unwrap();

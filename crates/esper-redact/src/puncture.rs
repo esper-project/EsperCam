@@ -203,6 +203,7 @@ mod tests {
             hardware_pubkeys: vec![0x02; 33 + 1952],
             signer_certificate_type: 0,
             signer_certificate: b"test".to_vec(),
+            metadata_hash: [0x66; 32],
             anchor_hardware_sigs: Vec::new(),
         };
 

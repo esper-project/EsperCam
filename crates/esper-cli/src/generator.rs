@@ -114,6 +114,17 @@ pub fn generate_golden_session(
         disclosures.push(commitment.disclosure.clone());
     }
 
+    let mut diagnostics = BTreeMap::new();
+    diagnostics.insert("device_model".to_string(), "iPhone16,2".to_string());
+    let init_bytes = esper_bmff::Fmp4Index::parse(&raw_mp4)
+        .map_err(std::io::Error::other)?
+        .init_segment_bytes(&raw_mp4)
+        .ok_or_else(|| std::io::Error::other("missing init segment"))?;
+    let init_root = esper_bmff::compute_fmp4_init_root(init_bytes);
+    let metadata_hash =
+        esper_crypto::compute_manifest_metadata_hash(&session_id, Some(&diagnostics))
+            .map_err(std::io::Error::other)?;
+
     // Build Anchor
     let anchor = build_anchor(
         PROFILE_STANDARD,
@@ -122,7 +133,8 @@ pub fn generate_golden_session(
         1, // RFC 3161
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_pubkey,
-        segment_roots[0],
+        init_root,
+        metadata_hash,
         &signer,
     )
     .map_err(std::io::Error::other)?;
@@ -151,8 +163,6 @@ pub fn generate_golden_session(
         esper_types::T_MAX_RECEIPT_RFC3161,
         t_max_token,
     ));
-    let mut diagnostics = BTreeMap::new();
-    diagnostics.insert("device_model".to_string(), "iPhone16,2".to_string());
     manifest_builder.set_diagnostics(diagnostics);
     for (r, d) in chain_records.into_iter().zip(disclosures) {
         manifest_builder.add_segment(r, d);
@@ -336,6 +346,38 @@ pub fn generate_conformance_vectors(out_dir: &Path) -> std::io::Result<usize> {
     let mut v22 = raw_mp4.clone();
     append_esper_uuid(&mut v22, &jumbf);
     write_variant("tamper_22_non_canonical_cbor", &v22)?;
+
+    // 23. tamper_23_tampered_moov_box: flip 1 byte inside moov box (offset 36)
+    let mut v23 = golden_mp4.clone();
+    v23[36] ^= 0xff;
+    write_variant("tamper_23_tampered_moov_box", &v23)?;
+
+    // 24. tamper_24_tampered_session_id: alter top-level manifest session_id
+    let mut m24 = golden_manifest.clone();
+    m24.session_id[0] ^= 0xff;
+    let v24 = embed_manifest_in_fmp4(&raw_mp4, &m24).map_err(std::io::Error::other)?;
+    write_variant("tamper_24_tampered_session_id", &v24)?;
+
+    // 25. tamper_25_tampered_diagnostics_device_model: spoof diagnostics device_model
+    let mut m25 = golden_manifest.clone();
+    if let Some(diag) = m25.diagnostics.as_mut() {
+        diag.insert("device_model".to_string(), "iPhone99,9".to_string());
+    }
+    let v25 = embed_manifest_in_fmp4(&raw_mp4, &m25).map_err(std::io::Error::other)?;
+    write_variant("tamper_25_tampered_diagnostics_device_model", &v25)?;
+
+    // 26. tamper_26_stray_top_level_box: inject unauthenticated top-level 'free' box after moov
+    let mut free_box = Vec::new();
+    free_box.extend_from_slice(&12u32.to_be_bytes());
+    free_box.extend_from_slice(b"free");
+    free_box.extend_from_slice(b"junk");
+    let mut raw_with_free = Vec::with_capacity(raw_mp4.len() + free_box.len());
+    raw_with_free.extend_from_slice(&raw_mp4[..40]);
+    raw_with_free.extend_from_slice(&free_box);
+    raw_with_free.extend_from_slice(&raw_mp4[40..]);
+    let v26 =
+        embed_manifest_in_fmp4(&raw_with_free, &golden_manifest).map_err(std::io::Error::other)?;
+    write_variant("tamper_26_stray_top_level_box", &v26)?;
 
     generate_scorecard_conformance_json(out_dir)?;
 

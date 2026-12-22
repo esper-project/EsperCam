@@ -54,6 +54,10 @@ fn sign_jpeg_with_scorecard(raw_jpeg: &[u8], scorecard_cbor: Vec<u8>, seed: [u8;
     let ephemeral = EphemeralSigner::generate();
     let t_min_tok = build_test_tsa_token_mldsa65(&[0xaa; 32], t_min_ms);
 
+    let header_root =
+        esper_jpeg::compute_jpeg_header_root(&stripped).expect("compute JPEG header root");
+    let meta_hash =
+        esper_crypto::compute_manifest_metadata_hash(&seed, None).expect("compute metadata hash");
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -61,7 +65,8 @@ fn sign_jpeg_with_scorecard(raw_jpeg: &[u8], scorecard_cbor: Vec<u8>, seed: [u8;
         T_MIN_TOKEN_RFC3161,
         t_min_tok,
         ephemeral.pubkey(),
-        [0u8; 32],
+        header_root,
+        meta_hash,
         &signer,
     )
     .expect("build signed anchor");

@@ -34,10 +34,12 @@ pub struct AnchorBuilder {
     pub t_min_time_token: Vec<u8>,
     pub ephemeral_pubkey: [u8; 32],
     pub segment_0_root: [u8; 32],
+    pub metadata_hash: [u8; 32],
 }
 
 impl AnchorBuilder {
     /// Creates a new `AnchorBuilder` with all required parameters.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         profile_id: u32,
         crypto_suite_id: u32,
@@ -46,6 +48,7 @@ impl AnchorBuilder {
         t_min_time_token: Vec<u8>,
         ephemeral_pubkey: [u8; 32],
         segment_0_root: [u8; 32],
+        metadata_hash: [u8; 32],
     ) -> Self {
         Self {
             profile_id,
@@ -55,6 +58,7 @@ impl AnchorBuilder {
             t_min_time_token,
             ephemeral_pubkey,
             segment_0_root,
+            metadata_hash,
         }
     }
 
@@ -97,6 +101,7 @@ impl AnchorBuilder {
             hardware_pubkeys,
             signer_certificate_type,
             signer_certificate,
+            metadata_hash: self.metadata_hash,
         };
 
         // Compute tbs_hash and anchor_msg
@@ -157,6 +162,7 @@ pub fn build_anchor(
     t_min_time_token: Vec<u8>,
     ephemeral_pubkey: [u8; 32],
     segment_0_root: [u8; 32],
+    metadata_hash: [u8; 32],
     signer: &dyn HardwareSigner,
 ) -> Result<L2SessionAnchor, L2Error> {
     AnchorBuilder::new(
@@ -167,6 +173,7 @@ pub fn build_anchor(
         t_min_time_token,
         ephemeral_pubkey,
         segment_0_root,
+        metadata_hash,
     )
     .build(signer)
 }

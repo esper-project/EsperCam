@@ -177,6 +177,8 @@ mod tests {
 
         let signer = MockHardwareSigner::new_hybrid();
         let ephemeral = EphemeralSigner::generate();
+        let header_root = esper_jpeg::compute_jpeg_header_root(&stripped).unwrap();
+        let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x11; 16], None).unwrap();
         let anchor = build_anchor(
             PROFILE_STANDARD,
             CRYPTO_SUITE_P256_SW_MLDSA,
@@ -184,7 +186,8 @@ mod tests {
             1,
             build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
             ephemeral.pubkey(),
-            [0u8; 32],
+            header_root,
+            meta_hash,
             &signer,
         )
         .unwrap();

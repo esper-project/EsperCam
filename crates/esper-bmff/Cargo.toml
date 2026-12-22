@@ -10,6 +10,7 @@ description = "ISO BMFF / fMP4 parser, fragment indexer, uuid box, fragment repl
 
 [dependencies]
 esper-types = { path = "../esper-types" }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

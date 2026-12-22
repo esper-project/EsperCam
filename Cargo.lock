@@ -593,6 +593,7 @@ name = "esper-bmff"
 version = "0.1.0"
 dependencies = [
  "esper-types",
+ "sha2",
  "thiserror",
 ]
 
@@ -662,6 +663,7 @@ dependencies = [
 name = "esper-jpeg"
 version = "0.1.0"
 dependencies = [
+ "esper-types",
  "sha2",
  "thiserror",
 ]
