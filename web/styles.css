@@ -882,7 +882,7 @@ main section[id] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 28px;
-  align-items: stretch;
+  align-items: center;
 }
 
 .exhibit-body > *,
@@ -894,33 +894,24 @@ main section[id] {
 }
 
 .exhibit-stage {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 24px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  gap: 14px;
+  gap: 12px;
 }
 
 .media-box {
   position: relative;
   width: 100%;
-  max-width: 300px;
+  max-width: 460px;
   aspect-ratio: 3 / 4;
   background: #040406;
-  border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   overflow: hidden;
   user-select: none;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
-}
-
-.media-box.spoof-landscape {
-  max-width: 450px;
-  aspect-ratio: 4 / 3;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
 }
 
 .media-box img {
@@ -930,18 +921,9 @@ main section[id] {
   object-fit: contain;
 }
 
-.media-box.spoof-landscape #spoof-img {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 75%;
-  height: 133.3333%;
-  object-fit: cover;
-  transform: translate(-50%, -50%) rotate(-90deg);
-}
-
 .stage-subbar {
   width: 100%;
+  max-width: 460px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -962,13 +944,13 @@ main section[id] {
   user-select: none;
 }
 
-/* Monochrome Frosted Optical Reticle Over ESP-007 (Zero Neon Green) */
+/* Monochrome Frosted Optical Reticle Over Connections Answers (Zero Neon Green) */
 .onphoto-target {
   position: absolute;
-  left: 20%;
-  top: 54%;
-  width: 42%;
-  height: 19%;
+  left: 42%;
+  top: 29%;
+  width: 29%;
+  height: 13%;
   border: 1.5px dashed rgba(255, 255, 255, 0.85);
   border-radius: 7px;
   background: rgba(9, 9, 12, 0.22);
@@ -1055,7 +1037,7 @@ main section[id] {
 .compare-before-wrap {
   position: absolute;
   inset: 0;
-  clip-path: inset(0 60% 0 0);
+  clip-path: inset(0 45% 0 0);
   pointer-events: none;
 }
 
@@ -1063,7 +1045,7 @@ main section[id] {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 40%;
+  left: 55%;
   width: 1.5px;
   background: #ffffff;
   box-shadow: 0 0 14px rgba(0, 0, 0, 0.85);
@@ -1103,24 +1085,24 @@ main section[id] {
 
 .compare-legend {
   width: 100%;
-  max-width: 300px;
+  max-width: 460px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px 12px;
   font-family: var(--font-mono);
   font-size: 0.72rem;
   color: var(--text-tertiary);
-  white-space: nowrap;
 }
 
 /* Edit marker: same box on both layers, so the divider re-colours it as it passes */
 .edit-mark {
   position: absolute;
-  left: 23%;
-  top: 54.5%;
-  width: 37%;
-  height: 10%;
+  left: 43%;
+  top: 29.5%;
+  width: 27%;
+  height: 12%;
   border-radius: 6px;
   pointer-events: none;
   opacity: 0;
@@ -1299,6 +1281,10 @@ main section[id] {
   gap: 16px;
   padding: 13px 22px;
   border-bottom: 1px solid var(--border);
+}
+
+.exhibit-report > .checks-list:last-child .check-row:last-child {
+  border-bottom: none;
 }
 
 .check-name {
@@ -1904,6 +1890,10 @@ main section[id] {
     grid-template-columns: 1fr;
   }
 
+  .exhibit-stage {
+    align-items: center;
+  }
+
   .hero-grid {
     gap: 42px;
   }
@@ -1968,10 +1958,6 @@ main section[id] {
 
   .exhibit-band {
     padding: 40px 0 44px;
-  }
-
-  .exhibit-stage {
-    padding: 18px 14px;
   }
 
   .report-topbar,

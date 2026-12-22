@@ -9,7 +9,7 @@
     name="description"
     content="Open-source iOS camera app that seals hardware signatures, 3D scene depth, and offline timestamps inside standard JPEG and MP4 files—even after selective redaction."
   />
-  <link rel="stylesheet" href="./styles.css?v=5" />
+  <link rel="stylesheet" href="./styles.css?v=6" />
 </head>
 <body>
   <header class="topbar">
@@ -95,7 +95,7 @@
               </div>
 
               <div id="phone-viewfinder" class="cam-feed">
-                <img src="./samples/original.jpg" alt="EsperCam viewfinder framing desk, laptop, and handwritten notebook" draggable="false" />
+                <img src="./samples/original.jpg" alt="EsperCam viewfinder framing desk, laptop, and book" draggable="false" />
                 <div id="phone-flash" class="cam-flash" aria-hidden="true"></div>
 
                 <div id="phone-scene-wrap" class="cam-scene-wrap">
@@ -267,13 +267,13 @@
                 <p class="exhibit-kicker">02 &middot; Redaction &middot; Try It</p>
                 <h3>Wipe private details. Keep the original seal.</h3>
                 <p>
-                  Click <code>ESP-007</code> on the notebook, or drag over any area. Those blocks get zeroed. The seal still covers everything else.
+                  Click the Connections answers on the laptop, or drag over any area. Those blocks get zeroed. The seal still covers everything else.
                 </p>
               </div>
 
               <div class="exhibit-actions">
                 <button type="button" id="btn-preset-redact" class="btn btn-primary btn-sm">
-                  Wipe &ldquo;ESP-007&rdquo; Secret
+                  Wipe Connections Answers
                 </button>
                 <button type="button" id="btn-preset-screen" class="btn btn-secondary btn-sm">
                   Wipe Laptop Screen
@@ -301,14 +301,14 @@
                   <div id="tile-grid-overlay" class="tile-grid-overlay" aria-hidden="true"></div>
                   <div id="drag-selection" class="drag-selection hidden" aria-hidden="true"></div>
 
-                  <!-- Clean Optical Reticle Callout Over ESP-007 -->
+                  <!-- Clean Optical Reticle Callout Over Connections Answers -->
                   <button
                     type="button"
                     id="onphoto-redact-target"
                     class="onphoto-target"
-                    aria-label="Click to wipe the handwritten ESP-007 secret code on the notebook"
+                    aria-label="Click to wipe the Connections answers on the laptop screen"
                   >
-                    <span class="target-action">Click to wipe &ldquo;ESP-007&rdquo;</span>
+                    <span class="target-action">Click to wipe answers</span>
                   </button>
                 </div>
 
@@ -381,7 +381,7 @@
                 <p class="exhibit-kicker">03 &middot; External Edit</p>
                 <h3>Edited outside the app. Caught immediately.</h3>
                 <p>
-                  <code>ESP-007</code> became <code>ESP-914</code> in a photo editor. Then the original seal was pasted back in. Drag to compare.
+                  The Connections answers on the laptop were swapped in an external editor. Then the original seal was pasted back in. Drag to compare.
                 </p>
               </div>
               <div class="exhibit-actions">
@@ -395,12 +395,12 @@
             <div class="exhibit-body">
               <div class="exhibit-stage">
                 <div id="compare-stage" class="media-box portrait compare-box">
-                  <img id="compare-after-img" src="./samples/altered.jpg" alt="Edited photo showing ESP-914" draggable="false" />
+                  <img id="compare-after-img" src="./samples/altered.jpg" alt="Edited photo with swapped Connections answers on the laptop screen" draggable="false" />
                   <div id="edit-mark" class="edit-mark edit-mark-after" aria-hidden="true">
                     <span class="edit-mark-tag">edited</span>
                   </div>
                   <div id="compare-before-wrap" class="compare-before-wrap">
-                    <img id="compare-before-img" src="./samples/original.jpg" alt="Original photo showing ESP-007" draggable="false" />
+                    <img id="compare-before-img" src="./samples/original.jpg" alt="Original photo showing authentic Connections answers on the laptop screen" draggable="false" />
                     <div class="edit-mark edit-mark-before" aria-hidden="true"></div>
                   </div>
                   <div id="compare-divider" class="compare-divider" aria-hidden="true">
@@ -412,13 +412,13 @@
                     type="range"
                     min="0"
                     max="100"
-                    value="40"
-                    aria-label="Drag slider to compare original ESP-007 and edited ESP-914"
+                    value="55"
+                    aria-label="Drag slider to compare original capture and edited laptop screen"
                   />
                 </div>
                 <div class="compare-legend">
-                  <span>Left: Original &middot; ESP-007</span>
-                  <span>Right: Edited &middot; ESP-914</span>
+                  <span>Left: Original &middot; Real Capture</span>
+                  <span>Right: Edited &middot; Swapped Screen</span>
                 </div>
               </div>
 
@@ -466,9 +466,6 @@
                     </span>
                   </div>
                 </div>
-                <p class="report-note">
-                  Diagnostic: <code>Leaf 1 &amp; tile digest mismatch</code>
-                </p>
               </div>
             </div>
           </article>
@@ -480,7 +477,7 @@
                 <p class="exhibit-kicker">04 &middot; Screen Replay</p>
                 <h3>Aimed at a monitor. Caught by 3D depth.</h3>
                 <p>
-                  Shot in the real app, pointed at a paused video. The signature is valid. The depth reading says the scene is flat.
+                  Shot in the real app, pointed at a photo on a monitor. The signature is valid. The depth reading says the scene is flat.
                 </p>
               </div>
               <div class="exhibit-actions">
@@ -493,7 +490,7 @@
 
             <div class="exhibit-body">
               <div class="exhibit-stage">
-                <div class="media-box spoof-landscape">
+                <div class="media-box portrait">
                   <img id="spoof-img" src="./samples/screen_spoof.jpg" alt="Monitor screen photograph caught as a flat 2D plane by EsperCam 3D depth" draggable="false" />
                 </div>
                 <div class="stage-subbar">
@@ -812,6 +809,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js?v=5"></script>
+  <script type="module" src="./app.js?v=6"></script>
 </body>
 </html>
