@@ -32,7 +32,23 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
 | RFC 3161 TSA verification (`esper-attest`) | Implemented | Pure-Rust offline CMS `SignedData`, RFC 5816 `ESSCertIDv2`, X.509 chain verification against bundled public TSA roots (`--tsa-root` for custom anchors), `Final_Chain_Hash` `MessageImprint` binding, and RFC 9881/9882 `ML-DSA-44`/`65`/`87` support (`verified_offline`, `tsa_pq_protected`); Profile 2 Roughtime remains unimplemented |
 | Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |
-| Android & embedded Linux capture clients | Planned | Not implemented |
+| Android capture client | Planned | See Planned Work below; embedded Linux clients are deferred beyond `v1.0` |
+
+---
+
+## Planned Work
+
+| Area | Scope |
+|---|---|
+| Apple App Attest completion (`esper-attest`, `EsperCam`) | Apple App Attestation Root CA X.509 chain verification, `clientDataHash` nonce binding, and in-app enrollment UI (see [ios/README.md](./ios/README.md) for current `Debug` mock / `Release` fail-closed behavior). |
+| Video & audio selective redaction (`esper-redact`, `EsperEditing`) | fMP4 spatial video tile redaction and 50 ms audio-slice muting (replacing current fail-closed placeholders). |
+| 3D physical telemetry for Video Mode (iOS MVP) | To be added for video capture on iOS (currently photo-only in `0.1.0`). |
+| Container & manifest hardening (`SECURITY.md` gaps) | Authenticate fMP4 `ftyp`/`moov` metadata (`segment_0_root`), redacted-JPEG headers (`DQT`/`SOF0`/`APP1`/`COM`), and top-level `session_id`/`diagnostics`; add parser `cargo-fuzz` targets and automated `c2pa-rs` interop tests. |
+| Profile 2 anonymous issuance (`services/blind-ca`, `crates/esper-net`) | OHTTP Gateway + RFC 9474 Blind RSA-3072 (`Attest-Once` + assertion quotas, constant-time RSA or PKCS#11 HSM), independent OHTTP Relay docs, OHTTP-proxied `T_max` timestamps, signed Key Directory, and Roughtime (`t_min_token_type = 0x02`). |
+| Android capture & redaction app | Native Android client over the shared Rust `esper-ffi` core, plus Android Hardware `KeyAttestation` verification (`cert_type = 2`). |
+| Multi-device validation & security audit | Live capture validation across diverse iOS (`iOS 17–26+`) and Android hardware, plus an independent third-party cryptographic and code audit. |
+
+**Out of scope / deferred beyond `v1.0`:** Embedded Linux capture clients (`ADR-001`), `.wav` container embedding (`ADR-003`), desktop CLI FFmpeg video redaction/verification (`ADR-005`), Sigstore Rekor `T_max` receipts (`receipt_type = 2`), TPM/ATECC608 hardware attestation (`cert_type = 3`), and the reserved `VERIFIED_SOCIAL_REENCODE` verification flow.
 
 ---
 

@@ -21,7 +21,7 @@ This architectural reset keeps the entire protocol on a **clean-slate v1** wire 
 
 1. **Scrap Legacy Pipeline & Telemetry-Blind Video Mode:**
    - Remove `stage1_align.rs`, `stage2_stereo.rs`, `stage3_bezel.rs`, `stage4_display.rs`, `fixed_math.rs`, `tables.rs`, `CalibrationLogger.swift`, Stage 4 short-shutter ISO/exposure locking, and per-video-segment telemetry capture.
-   - Video Mode uses `EXT_ID_NONE = 0` (`Leaf0Extension::None`, `TELEMETRY_ABSENT`), skips MultiCam and TrueDepth stream attachment, and preserves Layer 0 / Layer 2 cryptographic signing and redaction unaffected.
+   - Video Mode uses `EXT_ID_NONE = 0` (`Leaf0Extension::None`, `TELEMETRY_ABSENT`), skips MultiCam and TrueDepth stream attachment, and preserves Layer 0 / Layer 2 cryptographic signing and redaction unaffected. *(3D physical telemetry for Video Mode on iOS is listed as future planned work in `README.md`.)*
 2. **Stage 3 Deterministic Single-Shot Photo Pipeline (`crates/esper-telemetry`):**
    - Port `tools/lab/stage3_deterministic.py` 1-to-1 using strictly deterministic IEEE-754 `f64` (`libm`), zero dynamic SIFT/RNG libraries:
      - **Rear (`EXT_ID_REAR_V1 = 1`):** Multi-scale deterministic Shi-Tomasi (`960x540` work resolution), pyramid epipolar ZNCC matching (`L1` half-res + `L0` bidirectional sub-pixel), calibrated essential-matrix epipolar orthogonality gate (`epi_ok_pct >= 70%`, `tau_epi = max(2.25 * sigma_perp, 300 urad)`), 300-iteration deterministic SplitMix64 RANSAC homography + 5-iteration Huber IRLS, and a `6x4` spatial tile classification grid.

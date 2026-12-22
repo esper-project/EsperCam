@@ -1,7 +1,7 @@
 # ADR-013: Post-Quantum Hybrid ML-DSA-65 Activation and HTTPS PQ-TLS Transport
 
 - **Status:** Accepted
-- **Date:** 2026-12-04
+- **Date:** 2026-12-04 (Updated 2026-12-22)
 - **Applies to:** `crates/esper-crypto`, `crates/esper-ffi`, `ios/EsperKit/Sources/EsperSecurity`, `ios/EsperKit/Sources/EsperCore`, `ios/EsperKit/Sources/EsperCapture`, `ios/EsperCam/Sources`
 
 ---
@@ -38,7 +38,7 @@ Although Esper's Rust crates already verified FIPS 204 ML-DSA-65 and ADR-002 ori
 3. **Explicitly Deferred / Non-Prioritized Primitives:**
    - **`AES-256-GCM` & `SHA-256` / `HMAC-SHA256`:** Retained (already $\ge 128$-bit post-quantum secure against Grover under NIST IR 8547).
    - **Per-segment ephemeral `Ed25519` (Video Mode):** Retained for 1-second rolling chain performance; still photos and complete videos (`FLAG_FINAL`) are unconditionally sealed by `ML-DSA-65` + `SHA-256` chain, leaving only un-checkpointed 1–4 s crash-truncated video tails classical-only.
-   - **Profile 2 Blind Certificates (`RFC 9474` RSA-3072) & OHTTP:** Keep `signer_certificate_type` agile (`0x10` transitional RSA with short CA epochs + $T_{\max}$; reserve future code points for standardized lattice/hash blind certificates — do not deploy custom unstandardized lattice blind signatures). Mandate HPKE `X-Wing` (`XWingMLKEM768X25519`) when Profile 2 OHTTP transport is implemented.
+   - **Profile 2 Blind Certificates (`RFC 9474` RSA-3072) & OHTTP:** Keep `signer_certificate_type` agile (`0x10` transitional RSA with short 30-day CA epochs + $T_{\max}$; reserve future code points for standardized lattice/hash blind certificates — do not deploy custom unstandardized lattice blind signatures). For initial Profile 2 OHTTP transport, use standard RFC 9458 / RFC 9180 HPKE (`X25519` via pure-Rust `ohttp`/`hpke`) paired with OS-level `X25519MLKEM768` outer TLS 1.3; upgrade inner OHTTP HPKE to `X-Wing` (`XWingMLKEM768X25519`) once standardized Rust crate support is available rather than writing custom HPKE.
 
 ---
 

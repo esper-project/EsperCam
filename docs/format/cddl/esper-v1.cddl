@@ -21,7 +21,7 @@ Esper_Package = Esper_Manifest / Sidecar_Journal_Entry / L2_Session_Anchor / L2_
 ; TAG_CKPT      = "ESPER-v1-CKPT"    (Hardware signature over "ESPER-v1-CKPT" || Chain_i || i || flags)
 ; TAG_ANCHOR    = "ESPER-v1-ANCHOR"  (Hardware signature over "ESPER-v1-ANCHOR" || SHA256(Anchor_TBS))
 ; TAG_DSK_BIND  = "ESPER-v1-DSK-BIND"(App Attest clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256 || [dsk_mldsa]))
-; TAG_BLINDCERT = "ESPER-v1-BLINDCERT"(RFC 9474 blinded message = "ESPER-v1-BLINDCERT" || pubkey_bundle)
+; TAG_BLINDCERT = "ESPER-v1-BLINDCERT"(RFC 9474 RSABSSA-SHA384-PSS-Randomized prepared input: msg_prefix (32B) || "ESPER-v1-BLINDCERT" || pubkey_bundle)
 
 ; ==============================================================================
 ; 2. LAYER 2 WIRE STRUCTURES (ARRAYS IN FIELD ORDER)
@@ -94,7 +94,8 @@ L2_Segment_Chain_Record = [
 RFC9474_Blind_Certificate = {
   0 => bstr,                              ; ca_key_id: Identifier of the Blind CA RSA-3072 epoch key
   1 => bstr,                              ; token_pubkey_bundle: P-256 [+ ML-DSA-65] public key bundle
-  2 => bstr                               ; rsa_blind_sig: Unblinded RSABSSA-SHA384-PSS-Randomized signature (384 bytes)
+  2 => bstr,                              ; rsa_blind_sig: Unblinded RSABSSA-SHA384-PSS-Randomized signature (384 bytes)
+  3 => bstr .size 32                      ; msg_prefix: 32-byte RFC 9474 PrepareRandomize random prefix
 }
 
 ; ==============================================================================

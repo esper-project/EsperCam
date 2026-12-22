@@ -46,7 +46,7 @@ Adopt **Option 3: Rust Shared Core with Native Swift Shell Bridged via Mozilla U
 
 ### Implementation Architecture
 
-- **Rust Workspace:** The core comprises focused, single-responsibility crates (`esper-types`, `esper-crypto`, `esper-l1`, `esper-l2`, `esper-bmff`, `esper-jpeg`, `esper-jumbf`, `esper-manifest`, `esper-attest`, `esper-redact`, `esper-verify`, `esper-net`).
+- **Rust Workspace:** The core comprises focused, single-responsibility crates (`esper-types`, `esper-crypto`, `esper-l1`, `esper-telemetry`, `esper-l2`, `esper-bmff`, `esper-jpeg`, `esper-jumbf`, `esper-manifest`, `esper-attest`, `esper-redact`, `esper-verify`, `esper-net`), plus endpoint/service targets (`esper-ffi`, `esper-cli`, `esper-wasm`, `services/blind-ca`).
 - **Dependency Rule:** Enforced strictly in CI:
   `esper-types` → `esper-crypto` → (`esper-l1`, `esper-telemetry`, `esper-l2`, `esper-bmff`, `esper-jpeg`, `esper-jumbf`) → (`esper-manifest`, `esper-attest`) → (`esper-redact`, `esper-verify`, `esper-net`) → (`esper-ffi`, `esper-cli`).
   `esper-l2` is blind to media representations and MUST NOT depend on any media crate.
