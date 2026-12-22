@@ -2741,4 +2741,315 @@ final class CaptureAndTelemetryTests: XCTestCase {
             .unavailableHardware
         )
     }
+
+    func testAnalysisCoalescerDropsOldestZeroizesOverwrittenPayloadAndRunsNewest() {
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            var executed: [Int] = []
+            var evicted: [Int] = []
+            var job1Done: (@Sendable () -> Void)?
+        }
+
+        let coalescer = EsperAnalysisCoalescer()
+        let state = State()
+        let job1Started = expectation(description: "job 1 started")
+        let job2Evicted = expectation(description: "job 2 evicted immediately")
+        let job3Finished = expectation(description: "job 3 finished")
+
+        coalescer.submit(
+            position: .back,
+            endUs: 1_000_000,
+            onEvict: {
+                state.lock.lock()
+                state.evicted.append(1)
+                state.lock.unlock()
+            },
+            execute: { done in
+                state.lock.lock()
+                state.executed.append(1)
+                state.job1Done = done
+                state.lock.unlock()
+                job1Started.fulfill()
+            }
+        )
+        wait(for: [job1Started], timeout: 1.0)
+
+        var overwrittenPlane = EsperCapturedYPlane(
+            data: Data(repeating: 0xAB, count: 64),
+            width: 8,
+            height: 8,
+            stride: 8,
+            hostUs: 2_000_000,
+            intrinsics: .zero
+        )
+        final class PlaneBox: @unchecked Sendable {
+            var plane: EsperCapturedYPlane
+            init(_ plane: EsperCapturedYPlane) { self.plane = plane }
+        }
+        let job2Box = PlaneBox(overwrittenPlane)
+        overwrittenPlane = EsperCapturedYPlane(
+            data: Data(),
+            width: 0,
+            height: 0,
+            stride: 0,
+            hostUs: 0,
+            intrinsics: .zero
+        )
+
+        coalescer.submit(
+            position: .back,
+            endUs: 2_000_000,
+            onEvict: {
+                job2Box.plane.zeroize()
+                state.lock.lock()
+                state.evicted.append(2)
+                state.lock.unlock()
+                job2Evicted.fulfill()
+            },
+            execute: { done in
+                state.lock.lock()
+                state.executed.append(2)
+                state.lock.unlock()
+                done()
+            }
+        )
+
+        coalescer.submit(
+            position: .back,
+            endUs: 3_000_000,
+            onEvict: {
+                state.lock.lock()
+                state.evicted.append(3)
+                state.lock.unlock()
+            },
+            execute: { done in
+                state.lock.lock()
+                state.executed.append(3)
+                state.lock.unlock()
+                done()
+                job3Finished.fulfill()
+            }
+        )
+
+        // Job 2 must be evicted and zeroized immediately when job 3 arrives.
+        wait(for: [job2Evicted], timeout: 1.0)
+        XCTAssertTrue(job2Box.plane.data.isEmpty)
+
+        state.lock.lock()
+        let finishJob1 = state.job1Done
+        state.job1Done = nil
+        state.lock.unlock()
+        finishJob1?()
+
+        wait(for: [job3Finished], timeout: 1.0)
+        state.lock.lock()
+        let executed = state.executed
+        let evicted = state.evicted
+        state.lock.unlock()
+        XCTAssertEqual(executed, [1, 3])
+        XCTAssertEqual(evicted, [2])
+    }
+
+    func testAwaitPreShutterAnalysisBarrierFastPathWaitsPreShutterAndIgnoresPostShutter() async {
+        let controller = EsperCaptureController()
+        let engine = controller.engine
+        engine.activeCameraPosition = .back
+
+        let shutterUs: UInt64 = 5_000_000
+        let preShutterLeaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: 4_500_000)
+
+        // 1. Fast path: fresh pre-shutter entry already exists -> returns immediately.
+        engine.pushFinalizedLeaf0(preShutterLeaf0, hostEndUs: 4_500_000)
+        let fastStartNs = EsperCaptureController.currentHostTimeNs()
+        await controller.awaitPreShutterAnalysisIfNeeded(shutterUs: shutterUs, expectedFacing: .back, maxWaitSeconds: 0.40)
+        let fastElapsedMs = Double(EsperCaptureController.currentHostTimeNs() &- fastStartNs) / 1_000_000.0
+        XCTAssertLessThan(fastElapsedMs, 80.0)
+
+        // 2. Empty ring buffer + in-flight pre-shutter job (endUs <= shutterUs) -> waits and binds.
+        engine.clearLeaf0RingBuffer()
+        controller.analysisCoalescer.submit(
+            position: .back,
+            endUs: 4_800_000,
+            onEvict: {},
+            execute: { done in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.06) {
+                    engine.pushFinalizedLeaf0(preShutterLeaf0, hostEndUs: 4_800_000)
+                    done()
+                }
+            }
+        )
+        await controller.awaitPreShutterAnalysisIfNeeded(shutterUs: shutterUs, expectedFacing: .back, maxWaitSeconds: 0.40)
+        let bound = engine.latestLeaf0Entry(beforeHostUs: shutterUs, expectedFacing: .back)
+        XCTAssertEqual(bound?.hostEndUs, 4_800_000)
+
+        // 3. Empty ring buffer + only post-shutter job (endUs > shutterUs) -> returns immediately without waiting/binding.
+        engine.clearLeaf0RingBuffer()
+        let postFinished = expectation(description: "post-shutter job finishes")
+        controller.analysisCoalescer.submit(
+            position: .back,
+            endUs: 5_200_000,
+            onEvict: {},
+            execute: { done in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.20) {
+                    engine.pushFinalizedLeaf0(preShutterLeaf0, hostEndUs: 5_200_000)
+                    done()
+                    postFinished.fulfill()
+                }
+            }
+        )
+        let postStartNs = EsperCaptureController.currentHostTimeNs()
+        await controller.awaitPreShutterAnalysisIfNeeded(shutterUs: shutterUs, expectedFacing: .back, maxWaitSeconds: 0.40)
+        let postElapsedMs = Double(EsperCaptureController.currentHostTimeNs() &- postStartNs) / 1_000_000.0
+        XCTAssertLessThan(postElapsedMs, 100.0)
+        XCTAssertNil(engine.latestLeaf0Entry(beforeHostUs: shutterUs, expectedFacing: .back))
+        await fulfillment(of: [postFinished], timeout: 1.0)
+    }
+
+    func testLiveTelemetrySnapshotFreshnessAndControllerExpiry() {
+        let controller = EsperCaptureController()
+        let nowUs = EsperCaptureController.currentHostTimeUs()
+
+        let exactBoundarySnap = makeTelemetrySnapshot(
+            position: .back,
+            verdict: "3D_VERIFIED",
+            reason: "NONPLANAR_GEOMETRY",
+            captureStatus: .valid
+        )
+        let freshAtExact = EsperLiveTelemetrySnapshot(
+            decodedLeaf0: exactBoundarySnap.decodedLeaf0,
+            deviceModel: exactBoundarySnap.deviceModel,
+            position: .back,
+            lensPair: .wUw,
+            zoomFactor: 1.0,
+            hardwareCost: 0.5,
+            thermalStateLabel: "NOMINAL",
+            schedulerPhase: "WINDOW_FINALIZE",
+            imuSampleCount: 100,
+            imuRotMeanUrps: 1_000,
+            imuExcessSkewUs: 100,
+            isMultiCamActive: true,
+            is4k60UnsupportedMode: false,
+            pairSkewUs: 1_000,
+            hostEndUs: 10_000_000
+        )
+        XCTAssertTrue(EsperCaptureController.isSnapshotFresh(freshAtExact, atHostUs: 12_500_000))
+        XCTAssertFalse(EsperCaptureController.isSnapshotFresh(freshAtExact, atHostUs: 12_500_001))
+        XCTAssertFalse(EsperCaptureController.isSnapshotFresh(freshAtExact, atHostUs: 9_999_999))
+
+        let liveFresh = EsperLiveTelemetrySnapshot(
+            decodedLeaf0: exactBoundarySnap.decodedLeaf0,
+            deviceModel: exactBoundarySnap.deviceModel,
+            position: .back,
+            lensPair: .wUw,
+            zoomFactor: 1.0,
+            hardwareCost: 0.5,
+            thermalStateLabel: "NOMINAL",
+            schedulerPhase: "WINDOW_FINALIZE",
+            imuSampleCount: 100,
+            imuRotMeanUrps: 1_000,
+            imuExcessSkewUs: 100,
+            isMultiCamActive: true,
+            is4k60UnsupportedMode: false,
+            pairSkewUs: 1_000,
+            hostEndUs: nowUs
+        )
+        controller.setLatestLiveSnapshotForTesting(liveFresh)
+        XCTAssertEqual(controller.evaluateCurrentLiveTelemetry().decodedLeaf0.eval.verdict, "3D_VERIFIED")
+
+        let liveStale = EsperLiveTelemetrySnapshot(
+            decodedLeaf0: exactBoundarySnap.decodedLeaf0,
+            deviceModel: exactBoundarySnap.deviceModel,
+            position: .back,
+            lensPair: .wUw,
+            zoomFactor: 1.0,
+            hardwareCost: 0.5,
+            thermalStateLabel: "NOMINAL",
+            schedulerPhase: "WINDOW_FINALIZE",
+            imuSampleCount: 100,
+            imuRotMeanUrps: 1_000,
+            imuExcessSkewUs: 100,
+            isMultiCamActive: true,
+            is4k60UnsupportedMode: false,
+            pairSkewUs: 1_000,
+            hostEndUs: nowUs > 3_000_000 ? (nowUs - 3_000_000) : 0
+        )
+        controller.setLatestLiveSnapshotForTesting(liveStale)
+        let expiredSnap = controller.evaluateCurrentLiveTelemetry()
+        XCTAssertNotEqual(expiredSnap.decodedLeaf0.eval.verdict, "3D_VERIFIED")
+        XCTAssertTrue(expiredSnap.diagnosticMessage?.contains("stale") == true)
+    }
+
+    func testPhotoFallbackTelemetryContextHonestStatuses() async throws {
+        let engine = EsperCaptureEngine()
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FallbackContextTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        func captureAndVerify(name: String) async throws -> DecodedLeaf0Report {
+            let url = tempBase.appendingPathComponent(name)
+            _ = try engine.capturePhoto(
+                signer: signer,
+                tMin: tMin,
+                outputURL: url,
+                rawJpegBytes: rawJpeg
+            )
+            let report = await EsperCore.verify(at: url, allowTestRoots: true)
+            return try XCTUnwrap(report.latestLeaf0)
+        }
+
+        // 1. Default absent hardware -> UNAVAILABLE_HARDWARE (1).
+        engine.activeCameraPosition = .back
+        engine.updatePhotoFallbackContext(.unavailable)
+        let noHwRear = try await captureAndVerify(name: "no_hw_rear.jpg")
+        XCTAssertEqual(noHwRear.captureStatusCode, EsperCaptureStatus.unavailableHardware.rawValue)
+
+        // 2. Active Rear MultiCam with empty/stale ring buffer -> SENSOR_BLOCKED_OR_DROPPED (3).
+        engine.updatePhotoFallbackContext(
+            EsperCaptureEngine.PhotoFallbackTelemetryContext(
+                hardwareMultiCamAvailable: true,
+                multiCamSupportedMode: true,
+                lensPair: .wUw,
+                zoomD10: 10,
+                trueDepthAvailable: false
+            )
+        )
+        let activeRearMiss = try await captureAndVerify(name: "active_rear_miss.jpg")
+        XCTAssertEqual(activeRearMiss.captureStatusCode, EsperCaptureStatus.sensorBlockedOrDropped.rawValue)
+        XCTAssertEqual(activeRearMiss.eval.verdict, "INCONCLUSIVE")
+
+        // 3. Rear 4K60 unsupported mode -> UNSUPPORTED_CAPTURE_MODE (2).
+        engine.updatePhotoFallbackContext(
+            EsperCaptureEngine.PhotoFallbackTelemetryContext(
+                hardwareMultiCamAvailable: true,
+                multiCamSupportedMode: false,
+                lensPair: .wUw,
+                zoomD10: 10,
+                trueDepthAvailable: false
+            )
+        )
+        let rear4k60 = try await captureAndVerify(name: "rear_4k60.jpg")
+        XCTAssertEqual(rear4k60.captureStatusCode, EsperCaptureStatus.unsupportedCaptureMode.rawValue)
+        XCTAssertEqual(rear4k60.eval.verdict, "INCONCLUSIVE")
+
+        // 4. Active Front TrueDepth with empty/stale ring buffer -> SENSOR_BLOCKED_OR_DROPPED (3).
+        engine.activeCameraPosition = .front
+        engine.updatePhotoFallbackContext(
+            EsperCaptureEngine.PhotoFallbackTelemetryContext(
+                hardwareMultiCamAvailable: false,
+                multiCamSupportedMode: true,
+                lensPair: .none,
+                zoomD10: 10,
+                trueDepthAvailable: true
+            )
+        )
+        let activeFrontMiss = try await captureAndVerify(name: "active_front_miss.jpg")
+        XCTAssertEqual(activeFrontMiss.captureStatusCode, EsperCaptureStatus.sensorBlockedOrDropped.rawValue)
+        XCTAssertEqual(activeFrontMiss.eval.verdict, "INCONCLUSIVE")
+    }
 }

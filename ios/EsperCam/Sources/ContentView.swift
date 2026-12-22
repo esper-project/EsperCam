@@ -842,6 +842,11 @@ public final class CaptureViewModel: ObservableObject {
                 self.syncThermalStateBanner(isCritical: isCritical)
                 self.healthMonitor.setTransitioning(self.captureController.isFlippingCamera)
 
+                if let snap = self.finalizedLiveTelemetry,
+                   !EsperCaptureController.isSnapshotFresh(snap, atHostUs: EsperCaptureController.currentHostTimeUs()) {
+                    self.finalizedLiveTelemetry = nil
+                }
+
                 if isAppActive,
                    !self.showViewer,
                    !self.showGallery,

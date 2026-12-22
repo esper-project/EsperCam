@@ -43,7 +43,7 @@ Signature = [
 
 ; L2_Session_Anchor (Encoded as deterministic CBOR array in exact field order)
 ; Binding ephemeral Ed25519 key, Segment 0 root, hardware public keys,
-; T_min time token, and attestation certificates.
+; T_min time token, attestation certificates, and manifest metadata hash.
 L2_Session_Anchor = [
   spec_version: 1,                        ; 0x01 (Esper v1)
   profile_id: 1 / 2,                      ; 1 = Profile 1 (Standard), 2 = Profile 2 (Whistleblower Anonymous)

@@ -18,6 +18,7 @@ EsperCam assumes:
 
 1. **Media Integrity & Segment Ordering:**
    * Every byte of an unredacted MP4 fragment (`Leaf 1`) or JPEG image (`Leaf 1`) matches the signed Merkle root and rolling SHA-256 chain (`Chain_i`), rejecting dropped, reordered, duplicated, or modified segments.
+   * `L2_Session_Anchor` also commits to fMP4 `ftyp..=moov` initialization metadata (with strict 100% top-level ISO BMFF box coverage), immutable pre-`SOS` JPEG headers (`SOF0`, `DQT`, `APP0`, `APP1`/EXIF, `APP2`/ICC, `APP14`/Adobe, `COM`) on both unredacted and redacted photos via `segment_0_root`, and top-level `session_id` and `diagnostics` (including `device_model`) via `metadata_hash`.
 2. **Information-Theoretic Selective Redaction (JPEG Photos in `0.1.0`):**
    * Redacted JPEG MCU regions have DCT coefficients zeroed; video/audio redaction is deferred past the `0.1.0` photo-editing MVP (`esper-redact/src/video.rs` and `EsperEditing.redactVideo` fail closed as placeholders).
    * GGM seed-tree puncturing omits the root seed and releases only covering nodes for unredacted leaves, preventing derivation of redacted leaf salts while allowing independent verification of all unredacted tiles.

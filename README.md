@@ -26,7 +26,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Selective redaction (`esper-redact`, `EsperEditing`) | Photo MVP / Video Deferred | GGM seed-tree puncturing and lossless JPEG DCT/MCU wipe implemented for photos; fMP4 video/audio redaction left as a fail-closed future placeholder |
 | Container packaging (`esper-bmff`, `esper-jpeg`, `esper-jumbf`) | Implemented | Top-level MP4 `uuid` boxes and chunked JPEG `APP11` markers (`ISO/IEC 19566-5`) |
 | Layer 1 physical telemetry (`esper-l1-v1`) | Implemented | Deterministic `f64` Rear MultiCam epigeometry & Front TrueDepth 3D RANSAC; replayed offline on 84 `iPhone 15` `EsperLab` bundles ([ADR-012](./docs/adr/ADR-012-stage3-holistic-l1-v1.md)) |
-| Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 22 negative tamper vectors (`test-vectors/v1/`) |
+| Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 26 negative tamper vectors (`test-vectors/v1/`) |
 | Browser showcase & WASM verifier (`esper-wasm`, `web/`) | Implemented | Static GitHub Pages showcase & client-side WebAssembly verifier/redactor ([live demo](https://esper-project.github.io/EsperCam/)) |
 | iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
 | Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
@@ -43,7 +43,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Apple App Attest completion (`esper-attest`, `EsperCam`) | Apple App Attestation Root CA X.509 chain verification, `clientDataHash` nonce binding, and in-app enrollment UI (see [ios/README.md](./ios/README.md) for current `Debug` mock / `Release` fail-closed behavior). |
 | Video & audio selective redaction (`esper-redact`, `EsperEditing`) | fMP4 spatial video tile redaction and 50 ms audio-slice muting (replacing current fail-closed placeholders). |
 | 3D physical telemetry for Video Mode (iOS MVP) | To be added for video capture on iOS (currently photo-only in `0.1.0`). |
-| Container & manifest hardening (`SECURITY.md` gaps) | Authenticate fMP4 `ftyp`/`moov` metadata (`segment_0_root`), redacted-JPEG headers (`DQT`/`SOF0`/`APP1`/`COM`), and top-level `session_id`/`diagnostics`; add parser `cargo-fuzz` targets and automated `c2pa-rs` interop tests. |
+| Container & manifest hardening (`SECURITY.md` gaps) | Add parser `cargo-fuzz` targets, automated `c2pa-rs` interop tests, and optional selective `APP1`/EXIF redaction if needed. |
 | Profile 2 anonymous issuance (`services/blind-ca`, `crates/esper-net`) | OHTTP Gateway + RFC 9474 Blind RSA-3072 (`Attest-Once` + assertion quotas, constant-time RSA or PKCS#11 HSM), independent OHTTP Relay docs, OHTTP-proxied `T_max` timestamps, signed Key Directory, and Roughtime (`t_min_token_type = 0x02`). |
 | Android capture & redaction app | Native Android client over the shared Rust `esper-ffi` core, plus Android Hardware `KeyAttestation` verification (`cert_type = 2`). |
 | Multi-device validation & security audit | Live capture validation across diverse iOS (`iOS 17–26+`) and Android hardware, plus an independent third-party cryptographic and code audit. |
@@ -129,7 +129,7 @@ EsperCam/
 ├── docs/                       # Architecture, threat model, CLI guide, schemas, and ADRs
 ├── ios/                        # Xcode workspace (Esper.xcworkspace), EsperKit, EsperCam, EsperLab
 ├── services/blind-ca/          # Blind Certificate Authority scaffold (placeholder)
-├── test-vectors/               # Golden session, 22 negative tamper vectors, scorecard vectors
+├── test-vectors/               # Golden session, 26 negative tamper vectors, scorecard vectors
 ├── tools/lab/                  # Python telemetry replay harness
 ├── tests/e2e/                  # Opaque-box E2E and repository hygiene test suite
 ├── web/                        # Interactive GitHub Pages showcase and offline WASM verifier

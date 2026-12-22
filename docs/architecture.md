@@ -82,6 +82,7 @@ flowchart TD
     L2_TEL --> L0_TYP
     L2_L2 --> L1_CRY
     L2_BMFF --> L0_TYP
+    L2_JPG --> L0_TYP
     L2_JUM --> L0_TYP
     L1_CRY --> L0_TYP
 ```

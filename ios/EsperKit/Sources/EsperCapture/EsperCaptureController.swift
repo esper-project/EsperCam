@@ -95,6 +95,8 @@ public struct EsperLiveTelemetrySnapshot: Sendable {
     public let shadowFrameCount: Int
     public let primaryMeanLuma: UInt8?
     public let diagnosticMessage: String?
+    /// Unified host monotonic end timestamp (`CMClockGetHostTimeClock()` microseconds) of the backing Layer 1 window.
+    public let hostEndUs: UInt64
 
     public init(
         decodedLeaf0: DecodedLeaf0Report,
@@ -118,7 +120,8 @@ public struct EsperLiveTelemetrySnapshot: Sendable {
         primaryFrameCount: Int = 0,
         shadowFrameCount: Int = 0,
         primaryMeanLuma: UInt8? = nil,
-        diagnosticMessage: String? = nil
+        diagnosticMessage: String? = nil,
+        hostEndUs: UInt64? = nil
     ) {
         self.decodedLeaf0 = decodedLeaf0
         self.deviceModel = deviceModel
@@ -142,6 +145,183 @@ public struct EsperLiveTelemetrySnapshot: Sendable {
         self.shadowFrameCount = shadowFrameCount
         self.primaryMeanLuma = primaryMeanLuma
         self.diagnosticMessage = diagnosticMessage
+        self.hostEndUs = hostEndUs ?? decodedLeaf0.captureUs
+    }
+}
+
+/// Latest-slot coalescing coordinator for Layer 1 window analysis (1 running + 1 latest pending slot).
+/// When analysis runs slower than the 1 Hz capture cadence, older unstarted windows are evicted and
+/// immediately zeroized so the newest window is always processed next without stalling or growing memory.
+internal final class EsperAnalysisCoalescer: @unchecked Sendable {
+    private struct PendingSlot {
+        let position: CameraPosition
+        let endUs: UInt64
+        let onEvict: @Sendable () -> Void
+        let execute: @Sendable (@escaping @Sendable () -> Void) -> Void
+    }
+
+    private struct Waiter {
+        let continuation: CheckedContinuation<Void, Never>
+        let timeoutWorkItem: DispatchWorkItem
+    }
+
+    private let lock = NSLock()
+    private let timeoutQueue = DispatchQueue(label: "org.esper.capture.analysisWaiterTimeout", qos: .userInitiated)
+    private var isRunning: Bool = false
+    private var activeJob: (position: CameraPosition, endUs: UInt64)?
+    private var pendingJob: PendingSlot?
+    private var waiters: [UUID: Waiter] = [:]
+
+    deinit {
+        cancelPendingAndWakeWaiters()
+    }
+
+    func submit(
+        position: CameraPosition,
+        endUs: UInt64,
+        onEvict: @escaping @Sendable () -> Void,
+        execute: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void
+    ) {
+        let slot = PendingSlot(position: position, endUs: endUs, onEvict: onEvict, execute: execute)
+        var evicted: PendingSlot?
+        var shouldStartNow = false
+
+        lock.lock()
+        if !isRunning {
+            isRunning = true
+            activeJob = (position, endUs)
+            shouldStartNow = true
+        } else {
+            evicted = pendingJob
+            pendingJob = slot
+        }
+        lock.unlock()
+
+        evicted?.onEvict()
+        if shouldStartNow {
+            slot.execute { [weak self] in
+                self?.finishCurrentAndDrain()
+            }
+        }
+    }
+
+    private func finishCurrentAndDrain() {
+        let toWake: [Waiter]
+        let nextSlot: PendingSlot?
+
+        lock.lock()
+        toWake = Array(waiters.values)
+        waiters.removeAll()
+        if let next = pendingJob {
+            pendingJob = nil
+            activeJob = (next.position, next.endUs)
+            nextSlot = next
+        } else {
+            isRunning = false
+            activeJob = nil
+            nextSlot = nil
+        }
+        lock.unlock()
+
+        for waiter in toWake {
+            waiter.timeoutWorkItem.cancel()
+            waiter.continuation.resume()
+        }
+        if let nextSlot {
+            nextSlot.execute { [weak self] in
+                self?.finishCurrentAndDrain()
+            }
+        }
+    }
+
+    func cancelPendingAndWakeWaiters() {
+        let evicted: PendingSlot?
+        let toWake: [Waiter]
+
+        lock.lock()
+        evicted = pendingJob
+        pendingJob = nil
+        toWake = Array(waiters.values)
+        waiters.removeAll()
+        lock.unlock()
+
+        evicted?.onEvict()
+        for waiter in toWake {
+            waiter.timeoutWorkItem.cancel()
+            waiter.continuation.resume()
+        }
+    }
+
+    private static func matchesPreShutter(
+        job: (position: CameraPosition, endUs: UInt64)?,
+        position: CameraPosition,
+        shutterUs: UInt64,
+        maxAgeUs: UInt64
+    ) -> Bool {
+        guard let job, job.position == position, job.endUs <= shutterUs else {
+            return false
+        }
+        return (shutterUs - job.endUs) <= maxAgeUs
+    }
+
+    private func hasMatchingPreShutterJobLocked(
+        position: CameraPosition,
+        shutterUs: UInt64,
+        maxAgeUs: UInt64
+    ) -> Bool {
+        Self.matchesPreShutter(job: activeJob, position: position, shutterUs: shutterUs, maxAgeUs: maxAgeUs)
+            || Self.matchesPreShutter(
+                job: pendingJob.map { ($0.position, $0.endUs) },
+                position: position,
+                shutterUs: shutterUs,
+                maxAgeUs: maxAgeUs
+            )
+    }
+
+    func hasMatchingPreShutterJob(
+        position: CameraPosition,
+        shutterUs: UInt64,
+        maxAgeUs: UInt64
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hasMatchingPreShutterJobLocked(position: position, shutterUs: shutterUs, maxAgeUs: maxAgeUs)
+    }
+
+    /// Waits until the next analysis job finishes or `timeoutSeconds` elapses, returning immediately
+    /// if no matching pre-shutter job is active or queued under the lock.
+    func waitForNextPreShutterCompletion(
+        position: CameraPosition,
+        shutterUs: UInt64,
+        maxAgeUs: UInt64,
+        timeoutSeconds: TimeInterval
+    ) async {
+        guard timeoutSeconds > 0 else { return }
+        let token = UUID()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.resumeWaiter(id: token)
+            }
+            lock.lock()
+            guard hasMatchingPreShutterJobLocked(position: position, shutterUs: shutterUs, maxAgeUs: maxAgeUs) else {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters[token] = Waiter(continuation: continuation, timeoutWorkItem: workItem)
+            lock.unlock()
+            timeoutQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: workItem)
+        }
+    }
+
+    private func resumeWaiter(id: UUID) {
+        lock.lock()
+        let removed = waiters.removeValue(forKey: id)
+        lock.unlock()
+        if let removed {
+            removed.timeoutWorkItem.cancel()
+            removed.continuation.resume()
+        }
     }
 }
 
@@ -468,11 +648,10 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     // Latest live telemetry metadata for Developer HUD.
     private var latestLiveSnapshot: EsperLiveTelemetrySnapshot?
     private var latestImuMetrics: EsperImuWindowMetrics = .unavailable
-    private var pendingAnalysisJobCount: Int = 0
-    private static let maxPendingAnalysisJobs: Int = 2
+    internal let analysisCoalescer = EsperAnalysisCoalescer()
 
     // On-demand single-frame JPEG continuation used on shutter press when PhotoOutput is absent (Rear MultiCam).
-    private var pendingStillJpegContinuation: CheckedContinuation<Data?, Never>?
+    private var pendingStillJpegContinuation: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?
     private var pendingStillJpegToken: UUID?
 
     private var activeAudioChannelCount: Int = 1
@@ -558,7 +737,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         super.init()
         self.engine.onDemandStillJpegProvider = { [weak self] in
             guard let self else { return nil }
-            return await self.captureNextPrimaryStillJpeg()
+            return await self.captureNextPrimaryStillJpeg()?.data
         }
         #if os(iOS) && !targetEnvironment(simulator)
         if Thread.isMainThread {
@@ -578,6 +757,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     }
 
     deinit {
+        analysisCoalescer.cancelPendingAndWakeWaiters()
         #if os(iOS)
         if let obs = subjectAreaObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = audioRouteObserver { NotificationCenter.default.removeObserver(obs) }
@@ -1247,6 +1427,17 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             configureSession(position: .back, startRunning: true)
             return
         }
+        if pos == .back && mode == .photo && !isRec {
+            engine.updatePhotoFallbackContext(
+                EsperCaptureEngine.PhotoFallbackTelemetryContext(
+                    hardwareMultiCamAvailable: AVCaptureMultiCamSession.isMultiCamSupported && hasUW && hasW,
+                    multiCamSupportedMode: !is4k60,
+                    lensPair: nextPair != .none ? nextPair : (is4k60 && hasUW && hasW ? .wUw : .none),
+                    zoomD10: RearTelemetryScheduler.zoomD10(for: clampedDisplay),
+                    trueDepthAvailable: false
+                )
+            )
+        }
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
@@ -1430,14 +1621,69 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         #endif
     }
 
-    /// Returns the latest live Layer 1 HUD snapshot (or constructs an explicit status snapshot when unavailable).
+    /// Returns `true` when `snapshot` shares the same freshness window (`leaf0MaxStaleUs = 2.5 s`)
+    /// enforced by `EsperCaptureEngine.latestLeaf0Entry` during shutter capture.
+    public static func isSnapshotFresh(
+        _ snapshot: EsperLiveTelemetrySnapshot,
+        atHostUs nowUs: UInt64,
+        maxAgeUs: UInt64 = EsperCaptureEngine.leaf0MaxStaleUs
+    ) -> Bool {
+        snapshot.hostEndUs <= nowUs && (nowUs - snapshot.hostEndUs) <= maxAgeUs
+    }
+
+    internal func setLatestLiveSnapshotForTesting(_ snapshot: EsperLiveTelemetrySnapshot?) {
+        stateLock.lock()
+        latestLiveSnapshot = snapshot
+        stateLock.unlock()
+    }
+
+    /// Waits up to `maxWaitSeconds` for an already-captured pre-shutter analysis window (`endUs <= shutterUs`)
+    /// if `leaf0RingBuffer` has no fresh entry yet. Returns in `0 ms` in steady state or when only post-shutter work runs.
+    internal func awaitPreShutterAnalysisIfNeeded(
+        shutterUs: UInt64,
+        expectedFacing: CameraPosition? = nil,
+        maxWaitSeconds: TimeInterval = 0.40
+    ) async {
+        guard maxWaitSeconds > 0 else { return }
+        let pos = expectedFacing ?? engine.activeCameraPosition
+        let deadlineNs = Self.currentHostTimeNs() &+ UInt64(maxWaitSeconds * 1_000_000_000.0)
+        while true {
+            if engine.latestLeaf0Entry(beforeHostUs: shutterUs, expectedFacing: pos) != nil {
+                return
+            }
+            guard analysisCoalescer.hasMatchingPreShutterJob(
+                position: pos,
+                shutterUs: shutterUs,
+                maxAgeUs: EsperCaptureEngine.leaf0MaxStaleUs
+            ) else {
+                return
+            }
+            let nowNs = Self.currentHostTimeNs()
+            guard nowNs < deadlineNs else { return }
+            let remainingSec = Double(deadlineNs - nowNs) / 1_000_000_000.0
+            await analysisCoalescer.waitForNextPreShutterCompletion(
+                position: pos,
+                shutterUs: shutterUs,
+                maxAgeUs: EsperCaptureEngine.leaf0MaxStaleUs,
+                timeoutSeconds: remainingSec
+            )
+        }
+    }
+
+    /// Returns the latest live Layer 1 HUD snapshot (or constructs an explicit status snapshot when unavailable or stale).
     public func evaluateCurrentLiveTelemetry() -> EsperLiveTelemetrySnapshot {
+        let nowUs = Self.currentHostTimeUs()
         stateLock.lock()
         let mode = internalCaptureMode
         let isRec = internalIsRecording
+        var hadStaleSnapshot = false
         if mode == .photo && !isRec, let cached = latestLiveSnapshot {
-            stateLock.unlock()
-            return cached
+            if Self.isSnapshotFresh(cached, atHostUs: nowUs) {
+                stateLock.unlock()
+                return cached
+            }
+            hadStaleSnapshot = true
+            latestLiveSnapshot = nil
         }
         let pos = internalPosition
         let pair = internalLensPair
@@ -1465,18 +1711,20 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             pFrames = frontDepthCollector.videoFrameCount
             sFrames = frontDepthCollector.depthFrameCount
             schedulerPhaseStr = activeFrontFormatSummary
-            defaultWarmupMsg = "Warming 1st 1.0s TrueDepth window…"
+            defaultWarmupMsg = hadStaleSnapshot
+                ? "Telemetry window stale (>2.5s) — awaiting fresh window…"
+                : "Warming 1st 1.0s TrueDepth window…"
         } else {
             pFrames = windowPrimaryFrameCount
             sFrames = windowShadowFrameCount
             schedulerPhaseStr = rearScheduler.phaseSnapshot.rawValue
-            defaultWarmupMsg = isMulti ? "Warming 1st 1.0s MultiCam window…" : nil
+            defaultWarmupMsg = hadStaleSnapshot
+                ? "Telemetry window stale (>2.5s) — awaiting fresh window…"
+                : (isMulti ? "Warming 1st 1.0s MultiCam window…" : nil)
         }
         let diag = lastSessionDiagnostic
         let model = deviceModelId
         stateLock.unlock()
-
-        let nowUs = Self.currentHostTimeUs()
         if mode == .video || isRec {
             let blindCbor = EsperL1Bridge.telemetryBlindLeaf0(captureUs: nowUs)
             let decoded = (try? EsperCore.decodeLeaf0(blindCbor))
@@ -1794,7 +2042,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     // MARK: - On-Demand Still JPEG Request (Rear MultiCam)
 
-    private func captureNextPrimaryStillJpeg() async -> Data? {
+    private func captureNextPrimaryStillJpeg() async -> (data: Data, ptsNs: UInt64)? {
         await withCheckedContinuation { continuation in
             let requestToken = UUID()
             stateLock.lock()
@@ -1807,7 +2055,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             telemetryQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 guard let self else { return }
                 self.stateLock.lock()
-                let timedOut: CheckedContinuation<Data?, Never>?
+                let timedOut: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?
                 if self.pendingStillJpegToken == requestToken {
                     timedOut = self.pendingStillJpegContinuation
                     self.pendingStillJpegContinuation = nil
@@ -1912,15 +2160,19 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             }
         }
 
+        let captured: (data: Data, shutterPtsNs: UInt64)
         switch route {
         case .captured(let data, let shutterPtsNs):
-            return (data, shutterPtsNs)
+            captured = (data, shutterPtsNs)
         case .useMultiCamPrimary:
-            guard let jpeg = await captureNextPrimaryStillJpeg() else {
+            guard let still = await captureNextPrimaryStillJpeg() else {
                 throw EsperError.CaptureError(reason: "Timed out awaiting MultiCam primary frame")
             }
-            return (jpeg, Self.currentHostTimeNs())
+            captured = (still.data, still.ptsNs)
         }
+        let effectiveShutterNs = engine.currentPreFlashShutterTimestampNs() ?? captured.shutterPtsNs
+        await awaitPreShutterAnalysisIfNeeded(shutterUs: effectiveShutterNs / 1_000)
+        return captured
         #endif
     }
     #endif
@@ -2044,10 +2296,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.stateLock.lock()
             self.internalIsInterrupted = false
             self.lastSessionDiagnostic = nil
+            self.latestLiveSnapshot = nil
             self.lastPrimaryFrameHostUs = Self.currentHostTimeUs()
+            let liveCb = self.onLiveTelemetryUpdated
             let interruptionCb = self.onInterruptionStateChanged
             let faultCb = self.onPipelineFault
             self.stateLock.unlock()
+            liveCb?(nil)
             DispatchQueue.main.async {
                 self.isSessionInterrupted = false
                 self.isSessionRunning = session.isRunning
@@ -2248,6 +2503,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         cancelledStillCont?.resume(returning: nil)
         activeMultiCamPreviewPort = nil
         engine.setPhotoOutput(nil)
+        engine.updatePhotoFallbackContext(.unavailable)
 
         sessionLock.lock()
         let oldSession = activeSession
@@ -2521,6 +2777,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             currentDisplayZoom = max(planMinZoom, min(planMaxZoom, currentDisplayZoom))
         }
         let committedZoom = currentDisplayZoom
+        let planIs4k60 = internalIs4k60Mode
         let followUpAfterCommit = transitionState.completeTransition(committedPosition: plan.position)
         internalIsTransitioning = isTransitionActiveLocked()
         stateLock.unlock()
@@ -2528,6 +2785,18 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         activeMultiCamPreviewPort = plan.isMultiCam ? plan.primaryInputPort : nil
         engine.activeCameraPosition = plan.position
         engine.setPhotoOutput(plan.photoOutput)
+        let fallbackPair: EsperLensPairId = plan.activePair != .none
+            ? plan.activePair
+            : (planIs4k60 && plan.hardwareMultiCamAvailable ? .wUw : .none)
+        engine.updatePhotoFallbackContext(
+            EsperCaptureEngine.PhotoFallbackTelemetryContext(
+                hardwareMultiCamAvailable: plan.hardwareMultiCamAvailable,
+                multiCamSupportedMode: !planIs4k60,
+                lensPair: fallbackPair,
+                zoomD10: RearTelemetryScheduler.zoomD10(for: committedZoom),
+                trueDepthAvailable: plan.trueDepthAvailable
+            )
+        )
 
         rearScheduler.resetWindow(startUs: nil)
 
@@ -3751,13 +4020,18 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     }
 
     private func enqueueStillJpegEncoding(
-        _ continuation: CheckedContinuation<Data?, Never>?,
-        sampleBuffer: CMSampleBuffer
+        _ continuation: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?,
+        sampleBuffer: CMSampleBuffer,
+        ptsNs: UInt64
     ) {
         guard let continuation else { return }
         if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
             stillEncodingQueue.async {
-                continuation.resume(returning: Self.encodeJpegFromPixelBuffer(pb))
+                if let jpeg = Self.encodeJpegFromPixelBuffer(pb) {
+                    continuation.resume(returning: (data: jpeg, ptsNs: ptsNs))
+                } else {
+                    continuation.resume(returning: nil)
+                }
             }
         } else {
             continuation.resume(returning: nil)
@@ -3812,6 +4086,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     }
 
     private func clearTransientWindowBuffers() {
+        analysisCoalescer.cancelPendingAndWakeWaiters()
         stateLock.lock()
         rearPairMatcher.resetAndZeroize()
         windowPrimaryFrameCount = 0
@@ -3863,11 +4138,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         windowPrimaryFrameCount = 0
         windowShadowFrameCount = 0
 
-        let canScheduleAnalysis = !isVideoOrRec && (pendingAnalysisJobCount < Self.maxPendingAnalysisJobs)
-        if canScheduleAnalysis {
-            pendingAnalysisJobCount += 1
-        }
-
         let pairSkew = matchedPair?.pairSkewUs ?? 0
         let dropped = droppedThermal || (sFrames == 0)
         let ext = activePairExtrinsics
@@ -3891,101 +4161,111 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             primaryPlane: matchedPair?.primary,
             shadowPlane: matchedPair?.shadow
         )
-        guard canScheduleAnalysis else {
+        guard !isVideoOrRec else {
             payload.zeroize()
             return
         }
 
-        resolveSettledImuMetrics(startUs: startUs, endUs: endUs) { [weak self] imuMetrics in
-            defer {
+        analysisCoalescer.submit(
+            position: .back,
+            endUs: endUs,
+            onEvict: {
                 payload.zeroize()
             }
-            guard let self else { return }
-            defer {
-                self.stateLock.lock()
-                self.pendingAnalysisJobCount = max(0, self.pendingAnalysisJobCount - 1)
-                self.stateLock.unlock()
-            }
-
-            self.stateLock.lock()
-            guard self.sessionGeneration == captureGeneration else {
-                self.stateLock.unlock()
+        ) { [weak self] done in
+            guard let self else {
+                payload.zeroize()
+                done()
                 return
             }
-            self.latestImuMetrics = imuMetrics
-            self.stateLock.unlock()
+            self.resolveSettledImuMetrics(startUs: startUs, endUs: endUs) { [weak self] imuMetrics in
+                defer {
+                    payload.zeroize()
+                    done()
+                }
+                guard let self else { return }
 
-            let dropDiag: String?
-            if droppedThermal {
-                dropDiag = "Shadow paused: thermal CRITICAL"
-            } else if sFrames == 0 {
-                dropDiag = "Shadow delivered 0 frames (P:\(pFrames) S:0)"
-            } else if payload.primaryPlane == nil || payload.shadowPlane == nil {
-                dropDiag = "No pair in 250–960ms (P:\(pFrames) S:\(sFrames))"
-            } else {
-                dropDiag = nil
-            }
-            let effectiveDiag = diag ?? dropDiag
-            let meanLuma = payload.primaryPlane?.estimateMeanLuma()
+                self.stateLock.lock()
+                guard self.sessionGeneration == captureGeneration else {
+                    self.stateLock.unlock()
+                    return
+                }
+                self.latestImuMetrics = imuMetrics
+                self.stateLock.unlock()
 
-            // Synchronous C-ABI invocation over tightly packed copied luma Data slices (zeroized in defer).
-            if let cbor = EsperL1Bridge.processRearPhoto(
-                captureUs: endUs,
-                lensPairId: pairId,
-                zoomD10: zoomD10,
-                hardwareMultiCamAvailable: hwMulti,
-                multiCamSupportedMode: !is4k60,
-                shadowSensorDropped: dropped,
-                primaryGdcEnabled: pGdcEnabled,
-                shadowGdcEnabled: sGdcEnabled,
-                imuMetrics: imuMetrics,
-                pairSkewUs: pairSkew,
-                primaryY: payload.primaryPlane?.data,
-                primaryWidth: payload.primaryPlane?.width ?? 0,
-                primaryHeight: payload.primaryPlane?.height ?? 0,
-                primaryStride: payload.primaryPlane?.stride ?? 0,
-                shadowY: payload.shadowPlane?.data,
-                shadowWidth: payload.shadowPlane?.width ?? 0,
-                shadowHeight: payload.shadowPlane?.height ?? 0,
-                shadowStride: payload.shadowPlane?.stride ?? 0,
-                kPrimary: payload.primaryPlane?.intrinsics ?? .zero,
-                kShadow: payload.shadowPlane?.intrinsics ?? .zero,
-                extrinsics: ext,
-                wideInverseLut: wideLut
-            ),
-            let decoded = self.engine.pushFinalizedLeaf0(cbor, hostEndUs: endUs) {
-                let snap = EsperLiveTelemetrySnapshot(
-                    decodedLeaf0: decoded,
-                    deviceModel: model,
-                    position: .back,
-                    captureMode: .photo,
-                    lensPair: pairId,
-                    zoomFactor: zoomFactor,
-                    hardwareCost: cost,
-                    thermalStateLabel: thermalLabel,
-                    schedulerPhase: schedulerPhaseLabel,
-                    imuSampleCount: imuMetrics.sampleCount,
-                    imuRotMeanUrps: imuMetrics.meanRotUrps,
-                    imuExcessSkewUs: imuMetrics.maxExcessSkewUs,
-                    isMultiCamActive: isMulti,
-                    is4k60UnsupportedMode: is4k60,
+                let dropDiag: String?
+                if droppedThermal {
+                    dropDiag = "Shadow paused: thermal CRITICAL"
+                } else if sFrames == 0 {
+                    dropDiag = "Shadow delivered 0 frames (P:\(pFrames) S:0)"
+                } else if payload.primaryPlane == nil || payload.shadowPlane == nil {
+                    dropDiag = "No pair in 250–960ms (P:\(pFrames) S:\(sFrames))"
+                } else {
+                    dropDiag = nil
+                }
+                let effectiveDiag = diag ?? dropDiag
+                let meanLuma = payload.primaryPlane?.estimateMeanLuma()
+
+                // Synchronous C-ABI invocation over tightly packed copied luma Data slices (zeroized in defer).
+                if let cbor = EsperL1Bridge.processRearPhoto(
+                    captureUs: endUs,
+                    lensPairId: pairId,
+                    zoomD10: zoomD10,
+                    hardwareMultiCamAvailable: hwMulti,
+                    multiCamSupportedMode: !is4k60,
+                    shadowSensorDropped: dropped,
                     primaryGdcEnabled: pGdcEnabled,
                     shadowGdcEnabled: sGdcEnabled,
-                    wideLutCached: wideLut != nil,
-                    pairSkewUs: pairSkew,
-                    primaryFrameCount: pFrames,
-                    shadowFrameCount: sFrames,
-                    primaryMeanLuma: meanLuma,
-                    diagnosticMessage: effectiveDiag
-                )
-
-                self.recordLatestSnapshotAndEmitHealth(
-                    snap,
-                    captureGeneration: captureGeneration,
-                    decoded: decoded,
                     imuMetrics: imuMetrics,
-                    isThermalCritical: droppedThermal || (ProcessInfo.processInfo.thermalState == .critical)
-                )
+                    pairSkewUs: pairSkew,
+                    primaryY: payload.primaryPlane?.data,
+                    primaryWidth: payload.primaryPlane?.width ?? 0,
+                    primaryHeight: payload.primaryPlane?.height ?? 0,
+                    primaryStride: payload.primaryPlane?.stride ?? 0,
+                    shadowY: payload.shadowPlane?.data,
+                    shadowWidth: payload.shadowPlane?.width ?? 0,
+                    shadowHeight: payload.shadowPlane?.height ?? 0,
+                    shadowStride: payload.shadowPlane?.stride ?? 0,
+                    kPrimary: payload.primaryPlane?.intrinsics ?? .zero,
+                    kShadow: payload.shadowPlane?.intrinsics ?? .zero,
+                    extrinsics: ext,
+                    wideInverseLut: wideLut
+                ),
+                let decoded = self.engine.pushFinalizedLeaf0(cbor, hostEndUs: endUs) {
+                    let snap = EsperLiveTelemetrySnapshot(
+                        decodedLeaf0: decoded,
+                        deviceModel: model,
+                        position: .back,
+                        captureMode: .photo,
+                        lensPair: pairId,
+                        zoomFactor: zoomFactor,
+                        hardwareCost: cost,
+                        thermalStateLabel: thermalLabel,
+                        schedulerPhase: schedulerPhaseLabel,
+                        imuSampleCount: imuMetrics.sampleCount,
+                        imuRotMeanUrps: imuMetrics.meanRotUrps,
+                        imuExcessSkewUs: imuMetrics.maxExcessSkewUs,
+                        isMultiCamActive: isMulti,
+                        is4k60UnsupportedMode: is4k60,
+                        primaryGdcEnabled: pGdcEnabled,
+                        shadowGdcEnabled: sGdcEnabled,
+                        wideLutCached: wideLut != nil,
+                        pairSkewUs: pairSkew,
+                        primaryFrameCount: pFrames,
+                        shadowFrameCount: sFrames,
+                        primaryMeanLuma: meanLuma,
+                        diagnosticMessage: effectiveDiag,
+                        hostEndUs: endUs
+                    )
+
+                    self.recordLatestSnapshotAndEmitHealth(
+                        snap,
+                        captureGeneration: captureGeneration,
+                        decoded: decoded,
+                        imuMetrics: imuMetrics,
+                        isThermalCritical: droppedThermal || (ProcessInfo.processInfo.thermalState == .critical)
+                    )
+                }
             }
         }
     }
@@ -4088,7 +4368,11 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         if let writer {
             writer.appendVideoSampleBuffer(sampleBuffer)
         }
-        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer)
+        let framePtsNs = Self.extractHardwareTimestampNs(
+            from: sampleBuffer,
+            sourceClock: previewSession.synchronizationClock
+        ) ?? Self.currentHostTimeNs()
+        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer, ptsNs: framePtsNs)
 
         // Video Mode is telemetry-blind: skip Layer 1 window evaluation.
         guard !isVideoOrRec else {
@@ -4096,10 +4380,7 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         }
 
         // Single-lens fallback in Photo Mode: emit periodic Leaf 0 once per 1.0 s window.
-        let hostUs = Self.extractHardwareTimestampUs(
-            from: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
-            sourceClock: previewSession.synchronizationClock
-        ) ?? Self.currentHostTimeUs()
+        let hostUs = framePtsNs / 1_000
 
         let step = rearScheduler.step(
             hostUs: hostUs,
@@ -4177,7 +4458,8 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
                             pairSkewUs: 0,
                             primaryFrameCount: pFrames,
                             shadowFrameCount: 0,
-                            diagnosticMessage: diag ?? (tdAvail ? nil : "TrueDepth camera unavailable on device")
+                            diagnosticMessage: diag ?? (tdAvail ? nil : "TrueDepth camera unavailable on device"),
+                            hostEndUs: hostUs
                         )
                         self.recordLatestSnapshotAndEmitHealth(
                             snap,
@@ -4236,7 +4518,8 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
                         pairSkewUs: 0,
                         primaryFrameCount: pFrames,
                         shadowFrameCount: 0,
-                        diagnosticMessage: diag
+                        diagnosticMessage: diag,
+                        hostEndUs: hostUs
                     )
                     self.recordLatestSnapshotAndEmitHealth(
                         snap,
@@ -4254,10 +4537,11 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         clearFlipOverlayIfNeeded()
         let frameArrivalHostUs = Self.currentHostTimeUs()
         let clock = previewSession.synchronizationClock
-        let pPtsUs = Self.extractHardwareTimestampUs(
+        let pPtsNs = Self.extractHardwareTimestampNs(
             from: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
             sourceClock: clock
-        ) ?? Self.currentHostTimeUs()
+        ) ?? Self.currentHostTimeNs()
+        let pPtsUs = pPtsNs / 1_000
 
         stateLock.lock()
         lastPrimaryFrameHostUs = frameArrivalHostUs
@@ -4273,7 +4557,7 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.unlock()
 
         writer?.appendVideoSampleBuffer(sampleBuffer)
-        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer)
+        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer, ptsNs: pPtsNs)
 
         guard !isVideoOrRec else {
             return
@@ -4438,11 +4722,12 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
 
         var vUs: UInt64?
         if let vSync, !vSync.sampleBufferWasDropped {
-            vUs = Self.extractHardwareTimestampUs(from: vSync.timestamp, sourceClock: clock)
-                ?? Self.extractHardwareTimestampUs(
+            let vNs = Self.extractHardwareTimestampNs(from: vSync.timestamp, sourceClock: clock)
+                ?? Self.extractHardwareTimestampNs(
                     from: CMSampleBufferGetPresentationTimeStamp(vSync.sampleBuffer),
                     sourceClock: clock
                 )
+            vUs = vNs.map { $0 / 1_000 }
             clearFlipOverlayIfNeeded()
             let frameArrivalHostUs = Self.currentHostTimeUs()
             stateLock.lock()
@@ -4453,7 +4738,7 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             pendingStillJpegToken = nil
             stateLock.unlock()
             writer?.appendVideoSampleBuffer(vSync.sampleBuffer)
-            enqueueStillJpegEncoding(stillCont, sampleBuffer: vSync.sampleBuffer)
+            enqueueStillJpegEncoding(stillCont, sampleBuffer: vSync.sampleBuffer, ptsNs: vNs ?? Self.currentHostTimeNs())
         }
 
         let dUs: UInt64?
@@ -4597,10 +4882,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         let vFrames = consumed.videoFrameCount
         let dFrames = consumed.depthFrameCount
         let droppedDepth = consumed.droppedDepthCount
-        let canScheduleAnalysis = pendingAnalysisJobCount < Self.maxPendingAnalysisJobs
-        if canScheduleAnalysis {
-            pendingAnalysisJobCount += 1
-        }
         let tdAvail = internalTrueDepthAvailable
         let cost = internalHardwareCost
         let fmtSummary = activeFrontFormatSummary
@@ -4609,106 +4890,112 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
 
         let thermalLbl = RearThermalPolicy.from(thermalState: ProcessInfo.processInfo.thermalState).label
         let payload = ZeroizableFrontPayload(frame: consumed.frame)
-        guard canScheduleAnalysis else {
-            payload.zeroize()
-            return
-        }
 
-        resolveSettledImuMetrics(startUs: startUs, endUs: eventUs) { [weak self] imuMetrics in
-            defer {
+        analysisCoalescer.submit(
+            position: .front,
+            endUs: eventUs,
+            onEvict: {
                 payload.zeroize()
             }
-            guard let self else { return }
-            defer {
-                self.stateLock.lock()
-                self.pendingAnalysisJobCount = max(0, self.pendingAnalysisJobCount - 1)
-                self.stateLock.unlock()
-            }
-
-            self.stateLock.lock()
-            guard self.sessionGeneration == captureGeneration else {
-                self.stateLock.unlock()
+        ) { [weak self] done in
+            guard let self else {
+                payload.zeroize()
+                done()
                 return
             }
-            self.latestImuMetrics = imuMetrics
-            self.stateLock.unlock()
+            self.resolveSettledImuMetrics(startUs: startUs, endUs: eventUs) { [weak self] imuMetrics in
+                defer {
+                    payload.zeroize()
+                    done()
+                }
+                guard let self else { return }
 
-            let bestFrame = payload.frame
-            let finalFiltered = observedFiltering || (bestFrame?.isFiltered ?? false)
-            let tdDropped = (bestFrame == nil) && !finalFiltered
-            let distCenter: (x: Double, y: Double)? = bestFrame.flatMap {
-                $0.inverseLensDistortionLut != nil ? (x: $0.distortionCenterX, y: $0.distortionCenterY) : nil
-            }
-            let depthSkew: UInt32
-            if let bf = bestFrame {
-                depthSkew = bf.hasPairedVideoFrame
-                    ? bf.skewUs
-                    : max(bf.skewUs, FrontDepthWindowCollector.maxPairSkewUs + 1)
-            } else {
-                depthSkew = 0
-            }
-            let phaseStr = (bestFrame?.inverseLensDistortionLut != nil) ? "\(fmtSummary)+LDC" : fmtSummary
+                self.stateLock.lock()
+                guard self.sessionGeneration == captureGeneration else {
+                    self.stateLock.unlock()
+                    return
+                }
+                self.latestImuMetrics = imuMetrics
+                self.stateLock.unlock()
 
-            let diagMsg: String?
-            if let diag {
-                diagMsg = diag
-            } else if finalFiltered {
-                diagMsg = "TrueDepth filtering violation (isDepthDataFiltered=true)"
-            } else if bestFrame == nil {
-                diagMsg = "TrueDepth 0 valid depth frames (\(dFrames)d/\(droppedDepth)drop in \(vFrames)v)"
-            } else if (bestFrame?.intrinsics.fx ?? 0) <= 0 {
-                diagMsg = "TrueDepth missing cameraCalibrationData intrinsics"
-            } else {
-                diagMsg = nil
-            }
+                let bestFrame = payload.frame
+                let finalFiltered = observedFiltering || (bestFrame?.isFiltered ?? false)
+                let tdDropped = (bestFrame == nil) && !finalFiltered
+                let distCenter: (x: Double, y: Double)? = bestFrame.flatMap {
+                    $0.inverseLensDistortionLut != nil ? (x: $0.distortionCenterX, y: $0.distortionCenterY) : nil
+                }
+                let depthSkew: UInt32
+                if let bf = bestFrame {
+                    depthSkew = bf.hasPairedVideoFrame
+                        ? bf.skewUs
+                        : max(bf.skewUs, FrontDepthWindowCollector.maxPairSkewUs + 1)
+                } else {
+                    depthSkew = 0
+                }
+                let phaseStr = (bestFrame?.inverseLensDistortionLut != nil) ? "\(fmtSummary)+LDC" : fmtSummary
 
-            if let cbor = EsperL1Bridge.processFrontPhotoData(
-                captureUs: eventUs,
-                trueDepthAvailable: tdAvail,
-                trueDepthSupportedMode: true,
-                trueDepthDropped: tdDropped,
-                imuMetrics: imuMetrics,
-                tdIsFiltered: finalFiltered,
-                tdAccuracyAbs: bestFrame?.isAbsoluteAccuracy ?? false,
-                tdQualityHigh: bestFrame?.isHighQuality ?? false,
-                depthSkewUs: depthSkew,
-                depthF16Data: bestFrame?.data,
-                depthWidth: bestFrame?.width ?? 0,
-                depthHeight: bestFrame?.height ?? 0,
-                depthStrideElems: bestFrame?.width ?? 0,
-                kDepth: bestFrame?.intrinsics ?? .zero,
-                inverseLensDistortionLut: bestFrame?.inverseLensDistortionLut,
-                distortionCenter: distCenter
-            ),
-            let decoded = self.engine.pushFinalizedLeaf0(cbor, hostEndUs: eventUs) {
-                let snap = EsperLiveTelemetrySnapshot(
-                    decodedLeaf0: decoded,
-                    deviceModel: model,
-                    position: .front,
-                    captureMode: .photo,
-                    lensPair: .none,
-                    zoomFactor: 1.0,
-                    hardwareCost: cost,
-                    thermalStateLabel: thermalLbl,
-                    schedulerPhase: phaseStr,
-                    imuSampleCount: imuMetrics.sampleCount,
-                    imuRotMeanUrps: imuMetrics.meanRotUrps,
-                    imuExcessSkewUs: imuMetrics.maxExcessSkewUs,
-                    isMultiCamActive: false,
-                    is4k60UnsupportedMode: false,
-                    wideLutCached: self.activeWideInverseLut != nil,
-                    pairSkewUs: depthSkew,
-                    primaryFrameCount: vFrames,
-                    shadowFrameCount: dFrames,
-                    diagnosticMessage: diagMsg
-                )
-                self.recordLatestSnapshotAndEmitHealth(
-                    snap,
-                    captureGeneration: captureGeneration,
-                    decoded: decoded,
+                let diagMsg: String?
+                if let diag {
+                    diagMsg = diag
+                } else if finalFiltered {
+                    diagMsg = "TrueDepth filtering violation (isDepthDataFiltered=true)"
+                } else if bestFrame == nil {
+                    diagMsg = "TrueDepth 0 valid depth frames (\(dFrames)d/\(droppedDepth)drop in \(vFrames)v)"
+                } else if (bestFrame?.intrinsics.fx ?? 0) <= 0 {
+                    diagMsg = "TrueDepth missing cameraCalibrationData intrinsics"
+                } else {
+                    diagMsg = nil
+                }
+
+                if let cbor = EsperL1Bridge.processFrontPhotoData(
+                    captureUs: eventUs,
+                    trueDepthAvailable: tdAvail,
+                    trueDepthSupportedMode: true,
+                    trueDepthDropped: tdDropped,
                     imuMetrics: imuMetrics,
-                    isThermalCritical: ProcessInfo.processInfo.thermalState == .critical
-                )
+                    tdIsFiltered: finalFiltered,
+                    tdAccuracyAbs: bestFrame?.isAbsoluteAccuracy ?? false,
+                    tdQualityHigh: bestFrame?.isHighQuality ?? false,
+                    depthSkewUs: depthSkew,
+                    depthF16Data: bestFrame?.data,
+                    depthWidth: bestFrame?.width ?? 0,
+                    depthHeight: bestFrame?.height ?? 0,
+                    depthStrideElems: bestFrame?.width ?? 0,
+                    kDepth: bestFrame?.intrinsics ?? .zero,
+                    inverseLensDistortionLut: bestFrame?.inverseLensDistortionLut,
+                    distortionCenter: distCenter
+                ),
+                let decoded = self.engine.pushFinalizedLeaf0(cbor, hostEndUs: eventUs) {
+                    let snap = EsperLiveTelemetrySnapshot(
+                        decodedLeaf0: decoded,
+                        deviceModel: model,
+                        position: .front,
+                        captureMode: .photo,
+                        lensPair: .none,
+                        zoomFactor: 1.0,
+                        hardwareCost: cost,
+                        thermalStateLabel: thermalLbl,
+                        schedulerPhase: phaseStr,
+                        imuSampleCount: imuMetrics.sampleCount,
+                        imuRotMeanUrps: imuMetrics.meanRotUrps,
+                        imuExcessSkewUs: imuMetrics.maxExcessSkewUs,
+                        isMultiCamActive: false,
+                        is4k60UnsupportedMode: false,
+                        wideLutCached: self.activeWideInverseLut != nil,
+                        pairSkewUs: depthSkew,
+                        primaryFrameCount: vFrames,
+                        shadowFrameCount: dFrames,
+                        diagnosticMessage: diagMsg,
+                        hostEndUs: eventUs
+                    )
+                    self.recordLatestSnapshotAndEmitHealth(
+                        snap,
+                        captureGeneration: captureGeneration,
+                        decoded: decoded,
+                        imuMetrics: imuMetrics,
+                        isThermalCritical: ProcessInfo.processInfo.thermalState == .critical
+                    )
+                }
             }
         }
     }
