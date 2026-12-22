@@ -39,7 +39,7 @@ rsa = { version = "0.9", features = ["sha2"] }
 signature = "2.2"
 const-oid = "0.9"
 der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
-spki = "0.7"
+spki = "0.8"
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 minicbor = { version = "2.3", features = ["derive", "std"] }
 zeroize = { version = "1.8", features = ["derive"] }
