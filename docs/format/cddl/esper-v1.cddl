@@ -22,6 +22,9 @@ Esper_Package = Esper_Manifest / Sidecar_Journal_Entry / L2_Session_Anchor / L2_
 ; TAG_ANCHOR    = "ESPER-v1-ANCHOR"  (Hardware signature over "ESPER-v1-ANCHOR" || SHA256(Anchor_TBS))
 ; TAG_DSK_BIND  = "ESPER-v1-DSK-BIND"(App Attest clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256 || [dsk_mldsa]))
 ; TAG_BLINDCERT = "ESPER-v1-BLINDCERT"(RFC 9474 RSABSSA-SHA384-PSS-Randomized prepared input: msg_prefix (32B) || "ESPER-v1-BLINDCERT" || pubkey_bundle)
+; TAG_INIT      = "ESPER-v1-INIT"    (fMP4 segment_0_root = SHA256("ESPER-v1-INIT" || init_segment_bytes))
+; TAG_JPEG_HDR  = "ESPER-v1-JPEG-HDR"(JPEG segment_0_root = SHA256("ESPER-v1-JPEG-HDR" || canonical_immutable_headers))
+; TAG_META      = "ESPER-v1-META"    (metadata_hash = SHA256("ESPER-v1-META" || canonical_cbor(Manifest_Metadata_TBS)))
 
 ; ==============================================================================
 ; 2. LAYER 2 WIRE STRUCTURES (ARRAYS IN FIELD ORDER)
@@ -40,7 +43,7 @@ Signature = [
 
 ; L2_Session_Anchor (Encoded as deterministic CBOR array in exact field order)
 ; Binding ephemeral Ed25519 key, Segment 0 root, hardware public keys,
-; T_min time token, and attestation certificates.
+; T_min time token, attestation certificates, and manifest metadata hash.
 L2_Session_Anchor = [
   spec_version: 1,                        ; 0x01 (Esper v1)
   profile_id: 1 / 2,                      ; 1 = Profile 1 (Standard), 2 = Profile 2 (Whistleblower Anonymous)
@@ -49,10 +52,11 @@ L2_Session_Anchor = [
   t_min_token_type: 0 / 1 / 2,            ; 0 = Test offline (dev/test roots only), 1 = RFC 3161 TimeStampToken, 2 = Roughtime response
   t_min_time_token: bstr,                 ; DER-encoded token or Roughtime packet
   ephemeral_pubkey: bstr .size 32,        ; Ed25519 public key (32 bytes)
-  segment_0_root: bstr .size 32,          ; Opaque 32-byte root from Layer 1 Segment 0
+  segment_0_root: bstr .size 32,          ; fMP4: SHA256(TAG_INIT || init_segment_bytes); JPEG: SHA256(TAG_JPEG_HDR || immutable_headers)
   hardware_pubkeys: bstr,                 ; P-256 SEC1 compressed (33 bytes) + ML-DSA-65 pubkey (1,952 bytes) = 1,985 bytes
   signer_certificate_type: 0 / 1 / 2 / 3 / 16 / 255, ; 0 / 255 = Mock test root (--allow-test-roots only), 1 = App Attest DSK, 2 = Android KeyAttest, 3 = TPM/ATECC, 16 = RFC 9474 Blind
   signer_certificate: bstr,               ; Certificate chain or Blind Certificate container
+  metadata_hash: bstr .size 32,           ; SHA256(TAG_META || canonical_cbor(Manifest_Metadata_TBS))
   anchor_hardware_sigs: [* Signature]     ; P-256 + ML-DSA-65 over "ESPER-v1-ANCHOR" || SHA256(Anchor_TBS)
 ]
 
@@ -69,7 +73,15 @@ Anchor_TBS = [
   segment_0_root: bstr .size 32,
   hardware_pubkeys: bstr,
   signer_certificate_type: 0 / 1 / 2 / 3 / 16 / 255,
-  signer_certificate: bstr
+  signer_certificate: bstr,
+  metadata_hash: bstr .size 32
+]
+
+; Manifest_Metadata_TBS: Deterministic CBOR array committed by Anchor_TBS.metadata_hash.
+; diagnostics is encoded as null when absent, or a canonical length-first sorted map when present.
+Manifest_Metadata_TBS = [
+  session_id: bstr .size 16,
+  diagnostics: { * tstr => tstr } / null
 ]
 
 ; L2_Segment_Chain_Record (One per segment i >= 1)

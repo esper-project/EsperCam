@@ -115,6 +115,12 @@ fn build_redacted_test_session() -> (Vec<u8>, EsperManifest, [[u8; 24]; 64], [u8
         }
     }
 
+    let init_bytes = esper_bmff::Fmp4Index::parse(&raw_mp4)
+        .unwrap()
+        .init_segment_bytes(&raw_mp4)
+        .unwrap();
+    let init_root = esper_bmff::compute_fmp4_init_root(init_bytes);
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&session_id, None).unwrap();
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -122,7 +128,8 @@ fn build_redacted_test_session() -> (Vec<u8>, EsperManifest, [[u8; 24]; 64], [u8
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_pubkey,
-        segment_roots[0],
+        init_root,
+        meta_hash,
         &signer,
     )
     .unwrap();
@@ -744,6 +751,12 @@ fn test_adversarial_leaf1_only_zero_media_redaction_and_mixed_frame_dimensions_f
         }
     }
 
+    let init_bytes = esper_bmff::Fmp4Index::parse(&raw_mp4)
+        .unwrap()
+        .init_segment_bytes(&raw_mp4)
+        .unwrap();
+    let init_root = esper_bmff::compute_fmp4_init_root(init_bytes);
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x77; 16], None).unwrap();
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -751,7 +764,8 @@ fn test_adversarial_leaf1_only_zero_media_redaction_and_mixed_frame_dimensions_f
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_pubkey,
-        segment_roots[0],
+        init_root,
+        meta_hash,
         &signer,
     )
     .unwrap();

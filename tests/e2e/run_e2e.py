@@ -412,7 +412,7 @@ class Tier1SmokeTests(unittest.TestCase):
 
 
 class Tier2ConformanceTests(unittest.TestCase):
-    """Tier 2: Golden & 22 Tamper Vectors + Draft-07 JSON Schema Validation."""
+    """Tier 2: Golden & 26 Tamper Vectors + Draft-07 JSON Schema Validation."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -455,12 +455,12 @@ class Tier2ConformanceTests(unittest.TestCase):
         self.assertIn("Esper Verification Report", human_proc.stdout)
         self.assertIn("VerifiedExact", human_proc.stdout)
 
-    def test_03_all_22_tamper_vectors_rejected_and_schema_valid(self) -> None:
+    def test_03_all_26_tamper_vectors_rejected_and_schema_valid(self) -> None:
         tamper_files = sorted(self.vectors_dir.glob("tamper_*.mp4"))
         self.assertEqual(
             len(tamper_files),
-            22,
-            f"Expected 22 tamper vectors in {self.vectors_dir}, found {len(tamper_files)}",
+            26,
+            f"Expected 26 tamper vectors in {self.vectors_dir}, found {len(tamper_files)}",
         )
 
         for tamper_path in tamper_files:
@@ -529,7 +529,7 @@ class Tier3RoundtripAndCliTests(unittest.TestCase):
             )
 
             gen_tampers = sorted(out_dir.glob("tamper_*.mp4"))
-            self.assertEqual(len(gen_tampers), 22, f"Expected 22 generated tamper vectors, got {len(gen_tampers)}")
+            self.assertEqual(len(gen_tampers), 26, f"Expected 26 generated tamper vectors, got {len(gen_tampers)}")
 
             verify_golden = run_cmd(
                 [str(self.esper_bin), "verify", "--json", "--allow-test-roots", str(gen_golden)]

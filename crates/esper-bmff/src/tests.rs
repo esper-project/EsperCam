@@ -1,6 +1,6 @@
 use crate::error::BmffError;
 use crate::fourcc::FourCc;
-use crate::indexer::{Fmp4Index, FragmentIndexer};
+use crate::indexer::{compute_fmp4_init_root, validate_init_segment, Fmp4Index, FragmentIndexer};
 use crate::parser::{parse_hierarchical, parse_sequential, MAX_BMFF_DEPTH};
 use crate::uuid::{
     append_esper_uuid, build_esper_uuid_box, build_uuid_box, extract_esper_uuid,
@@ -624,4 +624,89 @@ fn test_bmff_rejects_aliasing_oom_duplicate_traf_tfhd_moof_mdat_and_zero_byte_au
     let report =
         extract_fragment_audio_units_with_report(&init, &[zb_moof, zb_mdat].concat()).unwrap();
     assert!(report.has_zero_byte_timed_sample);
+}
+
+#[test]
+fn test_init_segment_validation_hashing_and_strict_top_level_coverage() {
+    let ftyp = make_box(b"ftyp", b"isom\0\0\0\x00isommp42");
+    let moov = make_box(b"moov", &make_box(b"mvhd", &[0u8; 16]));
+    let init = [ftyp.clone(), moov.clone()].concat();
+
+    validate_init_segment(&init).expect("valid init segment");
+    let root1 = compute_fmp4_init_root(&init);
+    let root2 = compute_fmp4_init_root(&init);
+    assert_eq!(root1, root2);
+
+    // Flipping 1 byte inside moov changes init root
+    let mut moov_mod = moov.clone();
+    let last = moov_mod.len() - 1;
+    moov_mod[last] ^= 0x01;
+    assert_ne!(
+        root1,
+        compute_fmp4_init_root(&[ftyp.clone(), moov_mod].concat())
+    );
+
+    // Reject moof/mdat inside init segment
+    let moof = make_box(b"moof", &make_box(b"mfhd", &[0u8; 8]));
+    let mdat = make_box(b"mdat", &[1u8; 16]);
+    assert!(validate_init_segment(&[init.clone(), moof.clone()].concat()).is_err());
+    assert!(validate_init_segment(&[init.clone(), mdat.clone()].concat()).is_err());
+
+    // Valid complete fMP4 passes strict top-level coverage
+    let uuid = build_esper_uuid_box(b"manifest");
+    let full = [init.clone(), moof.clone(), mdat.clone(), uuid.clone()].concat();
+    let idx = Fmp4Index::parse(&full).unwrap();
+    idx.validate_strict_top_level_coverage(&full)
+        .expect("valid fMP4 passes strict coverage");
+
+    // Stray 'free' box before ftyp fails strict coverage
+    let free = make_box(b"free", b"junk");
+    let with_leading_free = [free.clone(), full.clone()].concat();
+    assert!(Fmp4Index::parse(&with_leading_free)
+        .unwrap()
+        .validate_strict_top_level_coverage(&with_leading_free)
+        .is_err());
+
+    // Stray 'mfra' box between moov and moof fails strict coverage
+    let mfra = make_box(b"mfra", b"evil");
+    let with_mid_mfra = [init.clone(), mfra, moof.clone(), mdat.clone(), uuid.clone()].concat();
+    assert!(Fmp4Index::parse(&with_mid_mfra)
+        .unwrap()
+        .validate_strict_top_level_coverage(&with_mid_mfra)
+        .is_err());
+
+    // Stray 'mdat' box after uuid fails strict coverage
+    let with_trailing_mdat = [full.clone(), mdat].concat();
+    assert!(Fmp4Index::parse(&with_trailing_mdat)
+        .unwrap()
+        .validate_strict_top_level_coverage(&with_trailing_mdat)
+        .is_err());
+
+    // Stray 'udta' box between segments fails strict coverage
+    let udta = make_box(b"udta", b"meta");
+    let with_udta = [
+        init,
+        moof.clone(),
+        make_box(b"mdat", &[1u8; 8]),
+        udta,
+        moof,
+        make_box(b"mdat", &[2u8; 8]),
+        uuid,
+    ]
+    .concat();
+    assert!(Fmp4Index::parse(&with_udta)
+        .unwrap()
+        .validate_strict_top_level_coverage(&with_udta)
+        .is_err());
+
+    // Duplicate ftyp inside init fails validation
+    assert!(validate_init_segment(&[ftyp.clone(), ftyp, moov].concat()).is_err());
+    // Trailing box after moov inside init fails validation
+    assert!(validate_init_segment(&[ftyp_moov_with_extra(&free)].concat()).is_err());
+}
+
+fn ftyp_moov_with_extra(extra: &[u8]) -> Vec<u8> {
+    let ftyp = make_box(b"ftyp", b"isom\0\0\0\x00isommp42");
+    let moov = make_box(b"moov", &make_box(b"mvhd", &[0u8; 16]));
+    [ftyp, moov, extra.to_vec()].concat()
 }

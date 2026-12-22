@@ -88,6 +88,21 @@ final class EsperCoreTests: XCTestCase {
         )
 
         let report = SegmentReport(segmentIndex: 1, durationMs: 1000, isIdr: true)
+        XCTAssertThrowsError(
+            try session.onMediaSegment(bytes: Data([0xde, 0xad, 0xbe, 0xef]), report: report),
+            "onMediaSegment before onInitSegment must fail closed"
+        )
+
+        var initSegment = Data()
+        var ftypLen = UInt32(16).bigEndian
+        initSegment.append(Data(bytes: &ftypLen, count: 4))
+        initSegment.append(Data("ftypisom".utf8))
+        initSegment.append(Data(repeating: 0, count: 4))
+        var moovLen = UInt32(8).bigEndian
+        initSegment.append(Data(bytes: &moovLen, count: 4))
+        initSegment.append(Data("moov".utf8))
+        try session.onInitSegment(bytes: initSegment)
+
         let status = try session.onMediaSegment(bytes: Data([0xde, 0xad, 0xbe, 0xef]), report: report)
         XCTAssertEqual(status.segmentIndex, 1)
 

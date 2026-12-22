@@ -7,7 +7,7 @@ import init, {
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const CLICK_DRAG_THRESHOLD_PX = 6;
-const LAPTOP_SCREEN_BOX = { x0: 0.12, y0: 0.05, x1: 0.70, y1: 0.35 };
+const LAPTOP_SCREEN_BOX = { x0: 0.25, y0: 0.18, x1: 0.86, y1: 0.48 };
 
 // Reveal timing for verifier results. The WASM run itself finishes before the
 // first frame; this stagger only paces how the real result is shown.

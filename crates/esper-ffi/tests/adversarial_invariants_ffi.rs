@@ -145,6 +145,13 @@ fn test_invariant_video_session_emits_telemetry_blind_leaf0() {
     )
     .unwrap();
 
+    let init_seg = [
+        make_box(b"ftyp", b"isom\0\0\0\0"),
+        make_box(b"moov", b"mvhd"),
+    ]
+    .concat();
+    session.on_init_segment(init_seg.clone()).unwrap();
+
     let frag = [make_box(b"moof", b"abc"), make_box(b"mdat", b"def")].concat();
     let _ = session
         .on_media_segment(
@@ -160,12 +167,7 @@ fn test_invariant_video_session_emits_telemetry_blind_leaf0() {
         .unwrap();
     let _ = session.stop().unwrap();
 
-    let mp4 = [
-        make_box(b"ftyp", b"isom\0\0\0\0"),
-        make_box(b"moov", b"mvhd"),
-        frag,
-    ]
-    .concat();
+    let mp4 = [init_seg, frag].concat();
     std::fs::write(&media_path, &mp4).unwrap();
     let _ = recover_session(journal_path.clone(), media_path.clone()).unwrap();
     let rep = verify_file(
@@ -399,6 +401,13 @@ fn test_invariant_stop_session_propagates_signer_destroy_error() {
         journal_path.clone(),
     )
     .unwrap();
+
+    let init_seg = [
+        make_box(b"ftyp", b"isom\0\0\0\0"),
+        make_box(b"moov", b"mvhd"),
+    ]
+    .concat();
+    session.on_init_segment(init_seg).unwrap();
 
     let frag = [make_box(b"moof", b"abc"), make_box(b"mdat", b"def")].concat();
     let _ = session

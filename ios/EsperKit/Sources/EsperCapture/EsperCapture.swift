@@ -1048,6 +1048,32 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Active camera hardware/mode context used strictly when no fresh Leaf 0 window is available at shutter time.
+    /// Defaults to hardware-unavailable so standalone engines remain fail-closed with `UNAVAILABLE_HARDWARE`.
+    public struct PhotoFallbackTelemetryContext: Equatable, Sendable {
+        public let hardwareMultiCamAvailable: Bool
+        public let multiCamSupportedMode: Bool
+        public let lensPair: EsperLensPairId
+        public let zoomD10: UInt8
+        public let trueDepthAvailable: Bool
+
+        public static let unavailable = PhotoFallbackTelemetryContext()
+
+        public init(
+            hardwareMultiCamAvailable: Bool = false,
+            multiCamSupportedMode: Bool = true,
+            lensPair: EsperLensPairId = .none,
+            zoomD10: UInt8 = 10,
+            trueDepthAvailable: Bool = false
+        ) {
+            self.hardwareMultiCamAvailable = hardwareMultiCamAvailable
+            self.multiCamSupportedMode = multiCamSupportedMode
+            self.lensPair = lensPair
+            self.zoomD10 = zoomD10
+            self.trueDepthAvailable = trueDepthAvailable
+        }
+    }
+
     #if canImport(CoreImage)
     private static let sharedCiContext = CIContext(options: [.cacheIntermediates: false])
     #endif
@@ -1065,6 +1091,7 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
 
     private let ringBufferLock = NSLock()
     private var activeCameraPositionStorage: CameraPosition = .back
+    private var photoFallbackContextStorage: PhotoFallbackTelemetryContext = .unavailable
     private var leaf0RingBuffer: [RollingLeaf0Entry] = []
     private var audioBlockRingBuffer: [PcmBlock] = []
 
@@ -1638,6 +1665,28 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         return facingFiltered.last
     }
 
+    /// Updates the camera hardware/mode context used when a still photo captures without a fresh Leaf 0 window.
+    public func updatePhotoFallbackContext(_ context: PhotoFallbackTelemetryContext) {
+        ringBufferLock.lock()
+        photoFallbackContextStorage = context
+        ringBufferLock.unlock()
+    }
+
+    /// Returns the current fallback telemetry context snapshot.
+    public func currentPhotoFallbackContext() -> PhotoFallbackTelemetryContext {
+        ringBufferLock.lock()
+        defer { ringBufferLock.unlock() }
+        return photoFallbackContextStorage
+    }
+
+    /// Returns `true` when a finalized Leaf 0 entry matching `expectedFacing` is fresh at `hostUs`.
+    public func hasFreshLeaf0Entry(
+        atHostUs hostUs: UInt64,
+        expectedFacing: CameraPosition? = nil
+    ) -> Bool {
+        latestLeaf0Entry(beforeHostUs: hostUs, expectedFacing: expectedFacing) != nil
+    }
+
     /// Stores a test/simulator fallback `CVPixelBuffer` for JPEG encoding when no hardware camera is active.
     public func pushHighResPreviewPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
         ringBufferLock.lock()
@@ -1774,9 +1823,81 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
             resolvedLeaf0 = rolling.cbor
         } else {
             let nowUs = shutterUs ?? (EsperCaptureController.currentHostTimeNs() / 1_000)
-            resolvedLeaf0 = pos == .front
-                ? EsperL1Bridge.unavailableFrontPhotoLeaf0(captureUs: nowUs)
-                : EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: nowUs)
+            let ctx = currentPhotoFallbackContext()
+            if pos == .front {
+                if ctx.trueDepthAvailable {
+                    resolvedLeaf0 = EsperL1Bridge.processFrontPhoto(
+                        captureUs: nowUs,
+                        trueDepthAvailable: true,
+                        trueDepthSupportedMode: true,
+                        trueDepthDropped: true,
+                        imuMetrics: .unavailable,
+                        tdIsFiltered: false,
+                        tdAccuracyAbs: false,
+                        tdQualityHigh: false,
+                        depthSkewUs: 0,
+                        depthF16: nil,
+                        depthWidth: 0,
+                        depthHeight: 0,
+                        depthStrideElems: 0,
+                        kDepth: .zero
+                    ) ?? EsperL1Bridge.unavailableFrontPhotoLeaf0(captureUs: nowUs)
+                } else {
+                    resolvedLeaf0 = EsperL1Bridge.unavailableFrontPhotoLeaf0(captureUs: nowUs)
+                }
+            } else {
+                if !ctx.hardwareMultiCamAvailable || ctx.lensPair == .none {
+                    resolvedLeaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: nowUs)
+                } else if !ctx.multiCamSupportedMode {
+                    resolvedLeaf0 = EsperL1Bridge.processRearPhoto(
+                        captureUs: nowUs,
+                        lensPairId: ctx.lensPair,
+                        zoomD10: ctx.zoomD10,
+                        hardwareMultiCamAvailable: true,
+                        multiCamSupportedMode: false,
+                        shadowSensorDropped: false,
+                        primaryGdcEnabled: false,
+                        shadowGdcEnabled: false,
+                        imuMetrics: .unavailable,
+                        pairSkewUs: 0,
+                        primaryY: nil,
+                        primaryWidth: 0,
+                        primaryHeight: 0,
+                        primaryStride: 0,
+                        shadowY: nil,
+                        shadowWidth: 0,
+                        shadowHeight: 0,
+                        shadowStride: 0,
+                        kPrimary: .zero,
+                        kShadow: .zero,
+                        extrinsics: .identity
+                    ) ?? EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: nowUs)
+                } else {
+                    resolvedLeaf0 = EsperL1Bridge.processRearPhoto(
+                        captureUs: nowUs,
+                        lensPairId: ctx.lensPair,
+                        zoomD10: ctx.zoomD10,
+                        hardwareMultiCamAvailable: true,
+                        multiCamSupportedMode: true,
+                        shadowSensorDropped: true,
+                        primaryGdcEnabled: false,
+                        shadowGdcEnabled: false,
+                        imuMetrics: .unavailable,
+                        pairSkewUs: 0,
+                        primaryY: nil,
+                        primaryWidth: 0,
+                        primaryHeight: 0,
+                        primaryStride: 0,
+                        shadowY: nil,
+                        shadowWidth: 0,
+                        shadowHeight: 0,
+                        shadowStride: 0,
+                        kPrimary: .zero,
+                        kShadow: .zero,
+                        extrinsics: .identity
+                    ) ?? EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: nowUs)
+                }
+            }
         }
 
         let input = PhotoInput(

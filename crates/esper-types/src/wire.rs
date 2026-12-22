@@ -95,6 +95,49 @@ pub mod canonical_opt_str_map {
     }
 }
 
+/// Canonical CBOR payload hashed into `Anchor_TBS.metadata_hash`:
+/// `[ session_id: bstr .size 16, diagnostics: { * tstr => tstr } / null ]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestMetadataTbs {
+    pub session_id: [u8; 16],
+    pub diagnostics: Option<BTreeMap<String, String>>,
+}
+
+impl<C> Encode<C> for ManifestMetadataTbs {
+    fn encode<W: Write>(
+        &self,
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(2)?;
+        e.bytes(&self.session_id)?;
+        canonical_opt_str_map::encode(&self.diagnostics, e, ctx)?;
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for ManifestMetadataTbs {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d
+            .array()?
+            .ok_or_else(|| minicbor::decode::Error::message("indefinite array not allowed"))?;
+        if len != 2 {
+            return Err(minicbor::decode::Error::message(
+                "ManifestMetadataTbs must have exactly 2 elements",
+            ));
+        }
+        let sid_bytes = d.bytes()?;
+        let session_id: [u8; 16] = sid_bytes.try_into().map_err(|_| {
+            minicbor::decode::Error::message("ManifestMetadataTbs session_id must be 16 bytes")
+        })?;
+        let diagnostics = canonical_opt_str_map::decode(d, ctx)?;
+        Ok(Self {
+            session_id,
+            diagnostics,
+        })
+    }
+}
+
 /// Signature container: `[ sig_format: uint, signature_bytes: bstr ]`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(array)]
@@ -114,7 +157,7 @@ impl Signature {
     }
 }
 
-/// Anchor TBS (To-Be-Signed) structure: exact first 11 fields of `L2_Session_Anchor`.
+/// Anchor TBS (To-Be-Signed) structure: exact first 12 fields of `L2_Session_Anchor`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(array)]
 pub struct AnchorTbs {
@@ -140,6 +183,8 @@ pub struct AnchorTbs {
     pub signer_certificate_type: u32,
     #[cbor(n(10), with = "minicbor::bytes")]
     pub signer_certificate: Vec<u8>,
+    #[cbor(n(11), with = "minicbor::bytes")]
+    pub metadata_hash: [u8; 32],
 }
 
 impl AnchorTbs {
@@ -156,13 +201,14 @@ impl AnchorTbs {
             hardware_pubkeys: self.hardware_pubkeys,
             signer_certificate_type: self.signer_certificate_type,
             signer_certificate: self.signer_certificate,
+            metadata_hash: self.metadata_hash,
             anchor_hardware_sigs,
         }
     }
 }
 
 /// L2_Session_Anchor: bindings of ephemeral key, segment 0 root, hardware public keys,
-/// time token, and attestation certificates with hardware signatures.
+/// time token, attestation certificates, and manifest metadata hash with hardware signatures.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(array)]
 pub struct L2SessionAnchor {
@@ -188,7 +234,9 @@ pub struct L2SessionAnchor {
     pub signer_certificate_type: u32,
     #[cbor(n(10), with = "minicbor::bytes")]
     pub signer_certificate: Vec<u8>,
-    #[n(11)]
+    #[cbor(n(11), with = "minicbor::bytes")]
+    pub metadata_hash: [u8; 32],
+    #[n(12)]
     pub anchor_hardware_sigs: Vec<Signature>,
 }
 
@@ -206,6 +254,7 @@ impl L2SessionAnchor {
             hardware_pubkeys: self.hardware_pubkeys.clone(),
             signer_certificate_type: self.signer_certificate_type,
             signer_certificate: self.signer_certificate.clone(),
+            metadata_hash: self.metadata_hash,
         }
     }
 }

@@ -1,5 +1,7 @@
 //! ITU-T T.81 / ISO/IEC 10918-1 JPEG marker parser and frame layout analysis.
 
+use esper_types::TAG_JPEG_HDR;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
@@ -22,6 +24,14 @@ pub enum JpegMarkerError {
         h_samp: u8,
         v_samp: u8,
     },
+    #[error("Stray non-marker bytes before SOS at offset {offset}")]
+    StrayBytesBeforeSos { offset: usize },
+    #[error("Duplicate SOF frame header marker before SOS")]
+    DuplicateFrameHeader,
+    #[error("Missing SOS (Start of Scan) marker segment")]
+    MissingSos,
+    #[error("Progressive JPEG is not supported for header commitment; baseline SOF0 required")]
+    UnsupportedProgressive,
 }
 
 pub const MARKER_SOI: u8 = 0xD8; // Start of Image
@@ -159,6 +169,137 @@ pub fn parse_marker_stream<'a>(data: &'a [u8]) -> Result<Vec<MarkerSegment<'a>>,
     }
 
     Ok(segments)
+}
+
+/// Strictly parses all marker segments preceding `SOS`, failing closed on stray non-`0xFF`
+/// bytes, premature `EOI`/`RSTn` markers, duplicate frame headers, or missing `SOS`.
+pub fn parse_marker_stream_strict<'a>(
+    data: &'a [u8],
+) -> Result<Vec<MarkerSegment<'a>>, JpegMarkerError> {
+    if data.len() < 2 || data[0] != 0xFF || data[1] != MARKER_SOI {
+        return Err(JpegMarkerError::MissingSoi);
+    }
+
+    let mut segments = Vec::new();
+    segments.push(MarkerSegment {
+        marker: MARKER_SOI,
+        offset: 0,
+        length: 2,
+        payload: &[],
+    });
+
+    let mut cursor = 2;
+    let mut saw_sof = false;
+    let mut saw_sos = false;
+
+    while cursor < data.len() {
+        if data[cursor] != 0xFF {
+            return Err(JpegMarkerError::StrayBytesBeforeSos { offset: cursor });
+        }
+
+        // Skip fill bytes 0xFF
+        while cursor < data.len() && data[cursor] == 0xFF {
+            cursor += 1;
+        }
+        if cursor >= data.len() {
+            return Err(JpegMarkerError::TruncatedSegment { offset: cursor - 1 });
+        }
+
+        let marker = data[cursor];
+        let marker_offset = cursor - 1;
+        cursor += 1;
+
+        if marker == 0x00
+            || marker == 0x01
+            || marker == MARKER_SOI
+            || marker == MARKER_EOI
+            || (0xD0..=0xD7).contains(&marker)
+        {
+            return Err(JpegMarkerError::UnsupportedMarker { marker });
+        }
+
+        if marker == MARKER_SOF0 || marker == MARKER_SOF2 {
+            if saw_sof {
+                return Err(JpegMarkerError::DuplicateFrameHeader);
+            }
+            saw_sof = true;
+        }
+
+        if cursor + 2 > data.len() {
+            return Err(JpegMarkerError::TruncatedSegment {
+                offset: marker_offset,
+            });
+        }
+
+        let lp = u16::from_be_bytes([data[cursor], data[cursor + 1]]) as usize;
+        if lp < 2 || cursor + lp > data.len() {
+            return Err(JpegMarkerError::TruncatedSegment {
+                offset: marker_offset,
+            });
+        }
+
+        let payload = &data[cursor + 2..cursor + lp];
+        let total_len = cursor + lp - marker_offset;
+
+        segments.push(MarkerSegment {
+            marker,
+            offset: marker_offset,
+            length: total_len,
+            payload,
+        });
+
+        cursor += lp;
+
+        if marker == MARKER_SOS {
+            saw_sos = true;
+            break;
+        }
+    }
+
+    if !saw_sos {
+        return Err(JpegMarkerError::MissingSos);
+    }
+
+    Ok(segments)
+}
+
+/// Computes the domain-separated commitment over all immutable pre-`SOS` JPEG header segments
+/// (`SOF0`, `DQT`, `APP0`, `APP1`/EXIF, `APP2`/ICC, `APP14`/Adobe, `COM`, and any other marker
+/// except `SOI`, `DHT`, `DRI`, `SOS`, and Esper `APP11` `"JP"` packets):
+/// `SHA256("ESPER-v1-JPEG-HDR" || (marker || uint16_be(payload_len) || payload)*)`.
+///
+/// This hash is invariant across `wipe_tiles_lossless` (which rewrites only `DHT`, `DRI`, and
+/// the entropy-coded `SOS` scan).
+pub fn compute_jpeg_header_root(stripped_jpeg: &[u8]) -> Result<[u8; 32], JpegMarkerError> {
+    let segments = parse_marker_stream_strict(stripped_jpeg)?;
+    let header = parse_frame_header(stripped_jpeg)?;
+    if header.is_progressive {
+        return Err(JpegMarkerError::UnsupportedProgressive);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(TAG_JPEG_HDR.as_bytes());
+
+    for seg in &segments {
+        if seg.marker == MARKER_SOI
+            || seg.marker == MARKER_DHT
+            || seg.marker == MARKER_DRI
+            || seg.marker == MARKER_SOS
+        {
+            continue;
+        }
+        if seg.marker == MARKER_APP11 && seg.payload.len() >= 2 && &seg.payload[0..2] == b"JP" {
+            continue;
+        }
+
+        let payload_len = u16::try_from(seg.payload.len())
+            .map_err(|_| JpegMarkerError::TruncatedSegment { offset: seg.offset })?;
+        hasher.update([seg.marker]);
+        hasher.update(payload_len.to_be_bytes());
+        hasher.update(seg.payload);
+    }
+
+    Ok(hasher.finalize().into())
 }
 
 /// Parse the SOF frame header (SOF0 or SOF2) from JPEG bytes.
@@ -400,6 +541,108 @@ mod tests {
                 h_samp: 5,
                 v_samp: 1
             })
+        ));
+    }
+
+    #[test]
+    fn test_jpeg_header_root_invariant_across_wipe_and_detects_header_tampering() {
+        let base = crate::dct::build_synthetic_baseline_jpeg(64, 64);
+        let segs = parse_marker_stream(&base).unwrap();
+        let sos_off = segs.iter().find(|s| s.marker == MARKER_SOS).unwrap().offset;
+
+        // Add APP1/EXIF, COM, and DRI markers before SOS.
+        let app1 = [
+            0xFF,
+            MARKER_APP1,
+            0x00,
+            0x0E,
+            b'E',
+            b'x',
+            b'i',
+            b'f',
+            0x00,
+            0x00,
+            0x49,
+            0x49,
+            0x2A,
+            0x00,
+            0x08,
+            0x00,
+        ];
+        let com = [0xFF, 0xFE, 0x00, 0x06, b't', b'e', b's', b't'];
+        let dri = [0xFF, MARKER_DRI, 0x00, 0x04, 0x00, 0x00];
+
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&base[..2]); // SOI
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&com);
+        jpeg.extend_from_slice(&dri);
+        jpeg.extend_from_slice(&base[2..sos_off]);
+        jpeg.extend_from_slice(&base[sos_off..]);
+
+        let root_before = compute_jpeg_header_root(&jpeg).expect("header root before wipe");
+
+        // Lossless wipe rewrites DHT/DRI/SOS only -> header root MUST remain identical.
+        let wiped = crate::wipe::wipe_tiles_lossless(&jpeg, &[1, 2]).expect("lossless wipe");
+        let root_after = compute_jpeg_header_root(&wiped).expect("header root after wipe");
+        assert_eq!(root_before, root_after);
+
+        // Mutating DQT changes header root
+        let mut bad_dqt = wiped.clone();
+        let dqt_pos = parse_marker_stream_strict(&bad_dqt)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.marker == MARKER_DQT)
+            .unwrap()
+            .offset
+            + 5;
+        bad_dqt[dqt_pos] ^= 0x01;
+        assert_ne!(root_before, compute_jpeg_header_root(&bad_dqt).unwrap());
+
+        // Mutating SOF0 height changes header root
+        let mut bad_sof = wiped.clone();
+        let sof_pos = parse_marker_stream_strict(&bad_sof)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.marker == MARKER_SOF0)
+            .unwrap()
+            .offset
+            + 6;
+        bad_sof[sof_pos] ^= 0x01;
+        assert_ne!(root_before, compute_jpeg_header_root(&bad_sof).unwrap());
+
+        // Mutating APP1/EXIF changes header root
+        let mut bad_app1 = wiped.clone();
+        let app1_pos = parse_marker_stream_strict(&bad_app1)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.marker == MARKER_APP1)
+            .unwrap()
+            .offset
+            + 12;
+        bad_app1[app1_pos] ^= 0x01;
+        assert_ne!(root_before, compute_jpeg_header_root(&bad_app1).unwrap());
+
+        // Mutating COM changes header root
+        let mut bad_com = wiped.clone();
+        let com_pos = parse_marker_stream_strict(&bad_com)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.marker == 0xFE)
+            .unwrap()
+            .offset
+            + 4;
+        bad_com[com_pos] ^= 0x01;
+        assert_ne!(root_before, compute_jpeg_header_root(&bad_com).unwrap());
+
+        // Stray non-0xFF byte before SOS fails closed
+        let mut stray = Vec::with_capacity(wiped.len() + 1);
+        stray.extend_from_slice(&wiped[..2]);
+        stray.push(0x42);
+        stray.extend_from_slice(&wiped[2..]);
+        assert!(matches!(
+            compute_jpeg_header_root(&stray),
+            Err(JpegMarkerError::StrayBytesBeforeSos { offset: 2 })
         ));
     }
 }

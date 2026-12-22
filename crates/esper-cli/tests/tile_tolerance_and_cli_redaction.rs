@@ -479,6 +479,12 @@ fn generate_two_segment_session(redact_seg_2: bool) -> (Vec<u8>, EsperManifest, 
         }
     }
 
+    let init_bytes = esper_bmff::Fmp4Index::parse(&raw_mp4)
+        .unwrap()
+        .init_segment_bytes(&raw_mp4)
+        .unwrap();
+    let init_root = esper_bmff::compute_fmp4_init_root(init_bytes);
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&session_id, None).unwrap();
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -486,7 +492,8 @@ fn generate_two_segment_session(redact_seg_2: bool) -> (Vec<u8>, EsperManifest, 
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_pubkey,
-        segment_roots[0],
+        init_root,
+        meta_hash,
         &signer,
     )
     .unwrap();
@@ -841,6 +848,8 @@ fn sign_test_photo_for_cli() -> (Vec<u8>, PathBuf) {
 
     let signer = MockHardwareSigner::new_hybrid();
     let ephemeral_signer = EphemeralSigner::generate();
+    let header_root = esper_jpeg::compute_jpeg_header_root(&stripped).unwrap();
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x33; 16], None).unwrap();
     let anchor = build_anchor(
         PROFILE_STANDARD,
         CRYPTO_SUITE_P256_SW_MLDSA,
@@ -848,7 +857,8 @@ fn sign_test_photo_for_cli() -> (Vec<u8>, PathBuf) {
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_signer.pubkey(),
-        [0u8; 32],
+        header_root,
+        meta_hash,
         &signer,
     )
     .unwrap();

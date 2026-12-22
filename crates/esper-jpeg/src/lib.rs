@@ -25,9 +25,10 @@ pub use dct::{
     JpegDctImage, McuData, INVERSE_ZIGZAG, ZIGZAG,
 };
 pub use marker::{
-    parse_frame_header, parse_marker_stream, JpegComponent, JpegFrameHeader, JpegMarkerError,
-    MarkerSegment, MARKER_APP0, MARKER_APP1, MARKER_APP11, MARKER_DHT, MARKER_DQT, MARKER_EOI,
-    MARKER_SOF0, MARKER_SOF2, MARKER_SOI, MARKER_SOS,
+    compute_jpeg_header_root, parse_frame_header, parse_marker_stream, parse_marker_stream_strict,
+    JpegComponent, JpegFrameHeader, JpegMarkerError, MarkerSegment, MARKER_APP0, MARKER_APP1,
+    MARKER_APP11, MARKER_DHT, MARKER_DQT, MARKER_DRI, MARKER_EOI, MARKER_SOF0, MARKER_SOF2,
+    MARKER_SOI, MARKER_SOS,
 };
 pub use mcu::{compute_disjoint_grid_mcus, find_tile_for_mcu, TileMcuBounds};
 pub use wipe::{wipe_tiles_lossless, BitWriter, WipeError};

@@ -16,8 +16,8 @@ pub use leaf0::{
 };
 pub use wire::{
     AnchorTbs, DkTable, EsperManifest, L1ToL2Commit, L2SegmentChainRecord, L2SessionAnchor,
-    PuncturedNode, RFC9474BlindCertificate, RedactedLeafEntry, SaltDisclosure, SegmentL1Disclosure,
-    SidecarJournalEntry, Signature, TMaxReceipt,
+    ManifestMetadataTbs, PuncturedNode, RFC9474BlindCertificate, RedactedLeafEntry, SaltDisclosure,
+    SegmentL1Disclosure, SidecarJournalEntry, Signature, TMaxReceipt,
 };
 
 // ==============================================================================
@@ -42,6 +42,12 @@ pub const TAG_DSK_BIND: &str = "ESPER-v1-DSK-BIND";
 /// RFC 9474 `RSABSSA-SHA384-PSS-Randomized` prepared input:
 /// `msg_prefix (32B) || "ESPER-v1-BLINDCERT" || pubkey_bundle`
 pub const TAG_BLINDCERT: &str = "ESPER-v1-BLINDCERT";
+/// fMP4 init segment commitment: `SHA256("ESPER-v1-INIT" || init_segment_bytes)`
+pub const TAG_INIT: &str = "ESPER-v1-INIT";
+/// JPEG immutable header commitment: `SHA256("ESPER-v1-JPEG-HDR" || canonical_immutable_headers)`
+pub const TAG_JPEG_HDR: &str = "ESPER-v1-JPEG-HDR";
+/// Manifest metadata commitment: `SHA256("ESPER-v1-META" || canonical_cbor(Manifest_Metadata_TBS))`
+pub const TAG_META: &str = "ESPER-v1-META";
 
 /// 16-byte UUID identifying Esper JUMBF boxes and top-level MP4 UUID boxes.
 /// Hex: ASCII "ESPERv1-jumbf\0\0\0"

@@ -48,6 +48,8 @@ fn create_valid_signed_photo() -> (Vec<u8>, MockPhotoSigner) {
         .unwrap();
 
     let ephemeral_signer = esper_crypto::EphemeralSigner::generate();
+    let header_root = esper_jpeg::compute_jpeg_header_root(&stripped_jpeg).unwrap();
+    let meta_hash = esper_crypto::compute_manifest_metadata_hash(&[0x33u8; 16], None).unwrap();
     let anchor = esper_l2::anchor::build_anchor(
         esper_types::PROFILE_STANDARD,
         esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
@@ -55,7 +57,8 @@ fn create_valid_signed_photo() -> (Vec<u8>, MockPhotoSigner) {
         1,
         esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
         ephemeral_signer.pubkey(),
-        [0u8; 32],
+        header_root,
+        meta_hash,
         &signer,
     )
     .unwrap();
@@ -325,4 +328,213 @@ fn test_adversarial_unimplemented_cert_types_and_bad_time_receipts_fail_closed()
     assert_eq!(ok_report.time_bounds.t_max, Some(1_700_000_005_000));
     assert!(!ok_report.time_bounds.verified_offline);
     assert!(ok_report.time_bounds.tsa_pq_protected);
+}
+
+#[test]
+fn test_adversarial_redacted_jpeg_header_and_metadata_tampering_rejected() {
+    use esper_jpeg::{
+        build_synthetic_baseline_jpeg, compute_jpeg_header_root, extract_tile_digests_from_jpeg,
+        inject_app11_jumbf, parse_marker_stream_strict, strip_app11_markers, wipe_tiles_lossless,
+        MARKER_APP1, MARKER_DQT, MARKER_SOF0, MARKER_SOS,
+    };
+
+    // Build baseline JPEG with APP1/EXIF and COM before SOS
+    let base = build_synthetic_baseline_jpeg(64, 64);
+    let segs = parse_marker_stream_strict(&base).unwrap();
+    let sos_off = segs.iter().find(|s| s.marker == MARKER_SOS).unwrap().offset;
+    let app1 = [
+        0xFF,
+        MARKER_APP1,
+        0x00,
+        0x0E,
+        b'E',
+        b'x',
+        b'i',
+        b'f',
+        0x00,
+        0x00,
+        0x49,
+        0x49,
+        0x2A,
+        0x00,
+        0x08,
+        0x00,
+    ];
+    let com = [0xFF, 0xFE, 0x00, 0x06, b't', b'e', b's', b't'];
+    let mut raw_jpeg = Vec::new();
+    raw_jpeg.extend_from_slice(&base[..2]);
+    raw_jpeg.extend_from_slice(&app1);
+    raw_jpeg.extend_from_slice(&com);
+    raw_jpeg.extend_from_slice(&base[2..sos_off]);
+    raw_jpeg.extend_from_slice(&base[sos_off..]);
+
+    let stripped = strip_app11_markers(&raw_jpeg).unwrap();
+    let signer = MockPhotoSigner::new();
+    let eph = esper_crypto::EphemeralSigner::generate();
+    let seed = [0x61u8; 16];
+    let session_id = [0x71u8; 16];
+    let mut diagnostics = std::collections::BTreeMap::new();
+    diagnostics.insert("device_model".to_string(), "iPhone15,4".to_string());
+
+    let scorecard = esper_telemetry::default_rear_3d_leaf0(1_700_000_000_000)
+        .to_cbor()
+        .unwrap();
+    let tile_digests = extract_tile_digests_from_jpeg(&stripped).unwrap();
+    let commitment = esper_l1::PhotoSegmentBuilder::new(seed)
+        .with_scorecard(scorecard)
+        .with_stripped_jpeg(&stripped)
+        .with_tile_digests(tile_digests)
+        .build()
+        .unwrap();
+
+    let header_root = compute_jpeg_header_root(&stripped).unwrap();
+    let meta_hash =
+        esper_crypto::compute_manifest_metadata_hash(&session_id, Some(&diagnostics)).unwrap();
+    let anchor = esper_l2::anchor::build_anchor(
+        esper_types::PROFILE_STANDARD,
+        esper_types::CRYPTO_SUITE_P256_SW_MLDSA,
+        1_700_000_000_000,
+        1,
+        esper_attest::build_test_tsa_token_mldsa65(&[0xaa; 32], 1_700_000_000_000),
+        eph.pubkey(),
+        header_root,
+        meta_hash,
+        &signer,
+    )
+    .unwrap();
+    let mut engine = esper_l2::chain::L2SessionEngine::new(anchor.clone(), eph).unwrap();
+    let rec = engine
+        .step_segment(&commitment.segment_root(), 0, true, Some(&signer))
+        .unwrap();
+
+    let mut manifest = esper_types::EsperManifest {
+        spec_version: esper_types::SPEC_VERSION_U8,
+        session_id,
+        session_anchor: anchor,
+        chain_records: vec![rec],
+        segment_disclosures: vec![commitment.disclosure],
+        redacted_leaves: None,
+        t_max_receipt: None,
+        diagnostics: Some(diagnostics),
+    };
+    let signed_unredacted = inject_app11_jumbf(
+        &stripped,
+        &esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&manifest).unwrap()),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_session(&signed_unredacted, true).authenticity_status,
+        AuthenticityStatus::VerifiedExact
+    );
+
+    // 1. Metadata tampering on unredacted photo fails closed
+    let mut bad_sid = manifest.clone();
+    bad_sid.session_id[0] ^= 0x01;
+    let bad_sid_jpg = inject_app11_jumbf(
+        &stripped,
+        &esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&bad_sid).unwrap()),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_session(&bad_sid_jpg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    let mut bad_model = manifest.clone();
+    bad_model
+        .diagnostics
+        .as_mut()
+        .unwrap()
+        .insert("device_model".to_string(), "FakePhone".to_string());
+    let bad_model_jpg = inject_app11_jumbf(
+        &stripped,
+        &esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&bad_model).unwrap()),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_session(&bad_model_jpg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    let mut extra_diag = manifest.clone();
+    extra_diag
+        .diagnostics
+        .as_mut()
+        .unwrap()
+        .insert("extra".to_string(), "injected".to_string());
+    let extra_diag_jpg = inject_app11_jumbf(
+        &stripped,
+        &esper_jumbf::wrap_jumbf_manifest(
+            &esper_manifest::serialize_manifest(&extra_diag).unwrap(),
+        ),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_session(&extra_diag_jpg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 2. Redact tile 1 -> MUST verify as VerifiedRedactedExact
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &stripped);
+    let orig_leaf_2 = esper_crypto::leaf_hash(
+        &salts[2],
+        &manifest.segment_disclosures[0]
+            .dk_table
+            .as_ref()
+            .unwrap()
+            .tiles[0],
+    );
+    manifest.redacted_leaves = Some(vec![
+        esper_types::RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        esper_types::RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    manifest.segment_disclosures[0].salt_disclosure = esper_types::SaltDisclosure::punctured(
+        esper_crypto::compute_covering_nodes(&seed, &[1, 2]),
+    );
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+    let wiped_stripped = wipe_tiles_lossless(&stripped, &[1]).unwrap();
+    let redacted_jumbf =
+        esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&manifest).unwrap());
+    let signed_redacted = inject_app11_jumbf(&wiped_stripped, &redacted_jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&signed_redacted, true).authenticity_status,
+        AuthenticityStatus::VerifiedRedactedExact
+    );
+
+    // 3. Mutating DQT, SOF0, APP1/EXIF, COM, or injecting stray pre-SOS bytes MUST fail closed
+    for target_marker in [MARKER_DQT, MARKER_SOF0, MARKER_APP1, 0xFE] {
+        let mut tampered_stripped = wiped_stripped.clone();
+        let seg = parse_marker_stream_strict(&tampered_stripped)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.marker == target_marker)
+            .unwrap();
+        let flip_idx = seg.offset + seg.length - 1;
+        tampered_stripped[flip_idx] ^= 0x01;
+        let tampered_jpg = inject_app11_jumbf(&tampered_stripped, &redacted_jumbf, 1).unwrap();
+        assert_eq!(
+            verify_session(&tampered_jpg, true).authenticity_status,
+            AuthenticityStatus::TamperedInvalid,
+            "Redacted JPEG marker 0x{target_marker:02X} tampering must fail closed"
+        );
+    }
+
+    let mut stray_with_app11 = Vec::with_capacity(signed_redacted.len() + 1);
+    stray_with_app11.extend_from_slice(&signed_redacted[..2]);
+    stray_with_app11.push(0x99);
+    stray_with_app11.extend_from_slice(&signed_redacted[2..]);
+    assert_eq!(
+        verify_session(&stray_with_app11, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
 }

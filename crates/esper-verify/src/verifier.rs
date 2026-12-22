@@ -165,6 +165,19 @@ fn verify_manifest_core(
     verify_anchor_signatures(anchor)
         .map_err(|e| format!("Anchor hardware signature invalid: {e}"))?;
 
+    // 2b. Verify top-level manifest metadata commitment (session_id + diagnostics)
+    let expected_meta_hash = esper_crypto::compute_manifest_metadata_hash(
+        &manifest.session_id,
+        manifest.diagnostics.as_ref(),
+    )
+    .map_err(|e| format!("Failed to compute manifest metadata hash: {e}"))?;
+    if anchor.metadata_hash != expected_meta_hash {
+        return Err(
+            "Manifest metadata (session_id/diagnostics) does not match signed anchor metadata_hash"
+                .into(),
+        );
+    }
+
     // 3. Compute Chain_0 and verify Layer 2 Chain Records up to Final_Chain_Hash
     let tbs = anchor.to_tbs();
     let tbs_cbor = tbs
@@ -346,6 +359,27 @@ pub fn verify_manifest_and_media_with_trust_store(
     // Verify Layer 1 for each segment against MP4 fragments
     match Fmp4Index::parse(mp4_bytes) {
         Ok(index) => {
+            if let Err(err) = index.validate_strict_top_level_coverage(mp4_bytes) {
+                return failure_report(
+                    AuthenticityStatus::TamperedInvalid,
+                    format!("fMP4 top-level box validation failed: {err}"),
+                );
+            }
+            let Some(init_bytes) = index.init_segment_bytes(mp4_bytes) else {
+                return failure_report(
+                    AuthenticityStatus::TamperedInvalid,
+                    "Invalid or out-of-bounds fMP4 initialization segment".to_string(),
+                );
+            };
+            let expected_init_root = esper_bmff::compute_fmp4_init_root(init_bytes);
+            if anchor.segment_0_root != expected_init_root {
+                return failure_report(
+                    AuthenticityStatus::TamperedInvalid,
+                    "fMP4 init segment (ftyp/moov) does not match signed anchor.segment_0_root"
+                        .to_string(),
+                );
+            }
+
             if index.segment_count() != manifest.chain_records.len()
                 || manifest.segment_disclosures.len() != manifest.chain_records.len()
             {
@@ -1003,6 +1037,24 @@ pub fn verify_jpeg_session_with_trust_store(
             );
         }
     };
+
+    // Authenticate immutable pre-SOS JPEG headers (SOF0/DQT/APP/COM) on both unredacted and redacted photos
+    let expected_header_root = match esper_jpeg::compute_jpeg_header_root(&stripped_jpeg) {
+        Ok(h) => h,
+        Err(e) => {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                format!("Failed to hash immutable JPEG container headers: {e}"),
+            );
+        }
+    };
+    if anchor.segment_0_root != expected_header_root {
+        return failure_report(
+            AuthenticityStatus::TamperedInvalid,
+            "JPEG container headers (SOF0/DQT/APP/COM) do not match signed anchor.segment_0_root"
+                .into(),
+        );
+    }
 
     // Enforce single-segment photo constraints (manifest.chain_records.len() == 1 and record.segment_index == 1)
     if manifest.chain_records.len() != 1 || manifest.segment_disclosures.len() != 1 {

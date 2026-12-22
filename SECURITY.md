@@ -4,11 +4,8 @@
 
 EsperCam is currently **experimental (`0.1.0`)** and has **not** undergone an independent cryptographic or security audit.
 
-In particular, four verification and hardening limitations apply in `0.1.0`:
+In particular, one verification and hardening limitation applies in `0.1.0`:
 1. **Hardware certificate chain validation (`crates/esper-attest/src/trust_store.rs`):** `validate_signer_cert` fails closed on `cert_type` `2`, `3`, and `16`. For `cert_type = 1` (Apple App Attest), it parses the CBOR envelope and `authData` and fails closed unless `allow_test_roots` is enabled (returning `UNKNOWN_UNTRUSTED` rather than `APPLE_SEP_ATTESTED`), because Apple App Attestation Root CA X.509 chain verification and hardware public-key nonce binding are not yet implemented.
-2. **Unauthenticated fMP4 `moov` presentation metadata (`crates/esper-verify/src/verifier.rs`):** `Leaf 1` commits to `moof || mdat` fragments while `ftyp`/`moov` container metadata and `anchor.segment_0_root` are not yet authenticated by `esper-verify` in `0.1.0`.
-3. **Unauthenticated redacted-JPEG container headers (`crates/esper-jpeg/src/dct.rs`, `crates/esper-verify/src/verifier.rs`):** On redacted JPEGs (`VERIFIED_REDACTED_EXACT`), `Leaf 1` is punctured and verification enforces single-scan sequential `EOI` termination with zero trailing bytes after `EOI` and authenticates quantized `i16` DCT coefficients (`DkTable`), rather than authenticating `DQT` quantization tables, `SOF0` headers, `APP1`/EXIF metadata, or `COM` segments.
-4. **Unauthenticated manifest metadata (`crates/esper-types/src/wire.rs`):** Top-level `EsperManifest.session_id` and `EsperManifest.diagnostics` (including `device_model`) are not covered by `Anchor_TBS` signatures in `0.1.0` and can be altered without invalidating `VERIFIED_EXACT`.
 
 See [docs/threat-model.md](./docs/threat-model.md) for the complete trust boundary and non-goals.
 
@@ -46,4 +43,4 @@ Include as much of the following as possible:
 * Physical "analog hole" attacks (capturing genuinely 3D staged scenes, physical sculptures, or stereoscopic displays that satisfy the physical depth bounds documented in [docs/threat-model.md](./docs/threat-model.md)).
 * Compromised device kernels or OS-level camera/sensor spoofing prior to framework ingestion.
 * Verification passes produced when `--allow-test-roots` / `allow_test_roots: true` is explicitly enabled.
-* Placeholder/scaffold components and `0.1.0` limits explicitly documented above (`services/blind-ca`, `crates/esper-net`, deferred video/audio redaction placeholders in `crates/esper-redact/src/video.rs` and `EsperEditing`, unauthenticated `moov` presentation boxes, unauthenticated redacted-JPEG container headers, and the pending Apple App Attest X.509 chain and nonce-binding checks).
+* Placeholder/scaffold components and `0.1.0` limits explicitly documented above (`services/blind-ca`, `crates/esper-net`, deferred video/audio redaction placeholders in `crates/esper-redact/src/video.rs` and `EsperEditing`, and the pending Apple App Attest X.509 chain and nonce-binding checks).

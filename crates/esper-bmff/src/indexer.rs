@@ -3,7 +3,8 @@
 use crate::error::BmffError;
 use crate::fourcc::FourCc;
 use crate::parser::{parse_sequential, BmffBox};
-use esper_types::ESPER_JUMBF_UUID;
+use esper_types::{ESPER_JUMBF_UUID, TAG_INIT};
+use sha2::{Digest, Sha256};
 use std::ops::Range;
 
 /// Metadata for a fragmented media segment (`moof` + `mdat`).
@@ -220,6 +221,166 @@ impl Fmp4Index {
             .as_ref()
             .and_then(|r| data.get(r.clone()))
     }
+
+    /// Validates that every top-level ISO BMFF box in `data` is covered by the init segment
+    /// (`ftyp..=moov`), an indexed `(moof, mdat)` segment pair, or the single Esper `uuid` box.
+    /// Rejects stray/unauthenticated boxes (such as extra `free`, `mfra`, `sidx`, `udta`, `meta`,
+    /// or `mdat` boxes) and any gaps or overlaps.
+    pub fn validate_strict_top_level_coverage(&self, data: &[u8]) -> Result<(), BmffError> {
+        if self.init_segment_range.start != 0 || self.init_segment_range.end > data.len() {
+            return Err(BmffError::MalformedFragment(format!(
+                "Init segment must start at offset 0 (got {:?} for buffer length {})",
+                self.init_segment_range,
+                data.len()
+            )));
+        }
+
+        for seg in &self.segments {
+            if seg.moof_range.start < self.init_segment_range.end {
+                return Err(BmffError::MalformedFragment(format!(
+                    "Media fragment {} overlaps init segment (moof starts at {}, init ends at {})",
+                    seg.index, seg.moof_range.start, self.init_segment_range.end
+                )));
+            }
+            if seg.moof_range.end != seg.mdat_range.start {
+                return Err(BmffError::MalformedFragment(format!(
+                    "Media fragment {} has non-contiguous moof/mdat ({} != {})",
+                    seg.index, seg.moof_range.end, seg.mdat_range.start
+                )));
+            }
+        }
+
+        let boxes = parse_sequential(data)?;
+        let mut cursor = 0usize;
+        for b in &boxes {
+            let r = b.box_range();
+            if r.start != cursor {
+                return Err(BmffError::MalformedFragment(format!(
+                    "Unexpected gap or overlap before box '{}' at offset {} (expected {})",
+                    b.fourcc(),
+                    r.start,
+                    cursor
+                )));
+            }
+            cursor = r.end;
+
+            let in_init =
+                r.start >= self.init_segment_range.start && r.end <= self.init_segment_range.end;
+            let in_segment = self
+                .segments
+                .iter()
+                .any(|seg| r == seg.moof_range || r == seg.mdat_range);
+            let is_esper_uuid = self.esper_uuid_range.as_ref() == Some(&r);
+
+            if !in_init && !in_segment && !is_esper_uuid {
+                return Err(BmffError::MalformedFragment(format!(
+                    "Unauthenticated top-level box '{}' at {}..{}",
+                    b.fourcc(),
+                    r.start,
+                    r.end
+                )));
+            }
+        }
+
+        if cursor != data.len() {
+            return Err(BmffError::MalformedFragment(format!(
+                "Trailing unauthenticated bytes after last box ({cursor} != {})",
+                data.len()
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+/// Computes the domain-separated fMP4 initialization segment commitment stored in
+/// `anchor.segment_0_root`: `SHA256("ESPER-v1-INIT" || init_segment_bytes)`.
+pub fn compute_fmp4_init_root(init_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(TAG_INIT.as_bytes());
+    hasher.update(init_bytes);
+    hasher.finalize().into()
+}
+
+/// Validates an fMP4 initialization segment delivered prior to media segments:
+/// must start at offset 0, contain a single `moov` ending at `init_bytes.len()`,
+/// optional single `ftyp` at offset 0 preceding `moov`, and no `moof`/`mdat`/Esper `uuid` boxes.
+pub fn validate_init_segment(init_bytes: &[u8]) -> Result<(), BmffError> {
+    let boxes = parse_sequential(init_bytes)?;
+    if boxes.is_empty() {
+        return Err(BmffError::MissingInitSegment);
+    }
+
+    let mut ftyp_box: Option<&BmffBox<'_>> = None;
+    let mut moov_box: Option<&BmffBox<'_>> = None;
+    let mut cursor = 0usize;
+
+    for b in &boxes {
+        let r = b.box_range();
+        if r.start != cursor {
+            return Err(BmffError::MalformedFragment(format!(
+                "Gap or overlap in init segment before '{}' at {}",
+                b.fourcc(),
+                r.start
+            )));
+        }
+        cursor = r.end;
+
+        match b.fourcc() {
+            FourCc::FTYP => {
+                if ftyp_box.is_some() {
+                    return Err(BmffError::MalformedFragment(
+                        "Duplicate 'ftyp' boxes in init segment".into(),
+                    ));
+                }
+                if r.start != 0 {
+                    return Err(BmffError::MalformedFragment(format!(
+                        "'ftyp' box must start at offset 0 (got {})",
+                        r.start
+                    )));
+                }
+                ftyp_box = Some(b);
+            }
+            FourCc::MOOV => {
+                if moov_box.is_some() {
+                    return Err(BmffError::MalformedFragment(
+                        "Duplicate 'moov' boxes in init segment".into(),
+                    ));
+                }
+                moov_box = Some(b);
+            }
+            FourCc::MOOF | FourCc::MDAT => {
+                return Err(BmffError::MalformedFragment(format!(
+                    "Unexpected '{}' box inside init segment",
+                    b.fourcc()
+                )));
+            }
+            FourCc::UUID if b.uuid() == Some(&ESPER_JUMBF_UUID) => {
+                return Err(BmffError::MalformedFragment(
+                    "Unexpected Esper 'uuid' box inside init segment".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let moov = moov_box.ok_or(BmffError::MissingMoov)?;
+    if let Some(ftyp) = ftyp_box {
+        if moov.header.offset < ftyp.header.offset {
+            return Err(BmffError::MalformedFragment(
+                "'moov' precedes 'ftyp' in init segment".into(),
+            ));
+        }
+    }
+    if moov.box_range().end != init_bytes.len() || cursor != init_bytes.len() {
+        return Err(BmffError::MalformedFragment(format!(
+            "Init segment must end at 'moov' (moov ends at {}, buffer length {})",
+            moov.box_range().end,
+            init_bytes.len()
+        )));
+    }
+
+    Ok(())
 }
 
 /// Fragment indexer utility for ISO BMFF fMP4 segments.
