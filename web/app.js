@@ -221,7 +221,9 @@ function evaluateReportData(report, options = {}) {
     const algLabel = isPq ? "P-256 + ML-DSA-65" : "Classical signature";
     const root = report.hardware_trust_root;
     if (root === "APPLE_SEP_ATTESTED") {
-      crypto = ["ok", `Apple SEP · ${algLabel}`];
+      crypto = ["ok", `Apple SEP (App Attest) · ${algLabel}`];
+    } else if (root === "APPLE_SEP_DEV_ATTESTED") {
+      crypto = ["warn", `Apple Sandbox Dev · ${algLabel}`];
     } else if (root === "SOFTWARE_MOCK_ROOT" || root === "UNKNOWN_UNTRUSTED") {
       crypto = ["ok", `${algLabel} (dev\u00A0key)`];
     } else {

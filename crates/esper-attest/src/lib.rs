@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_attest;
+pub mod app_attest_roots;
 pub mod error;
 pub mod time;
 pub mod trust_store;
@@ -12,8 +13,16 @@ pub mod x509;
 
 pub use app_attest::{
     compute_app_attest_nonce, compute_client_data_hash, extract_app_attest_nonce,
-    verify_app_attest_binding, verify_app_attest_envelope, AppAttestEnvelope, ParsedAuthData,
-    AAGUID_APP_ATTEST_DEV, AAGUID_APP_ATTEST_PROD, APPLE_APP_ATTEST_NONCE_OID,
+    extract_app_attest_nonce_from_cert, parse_cose_p256_uncompressed, verify_app_attest_binding,
+    verify_app_attest_envelope, verify_app_attest_object, AppAttestEnvelope, AppAttestEnvironment,
+    ParsedAuthData, VerifiedAppAttest, AAGUID_APP_ATTEST_DEV, AAGUID_APP_ATTEST_PROD,
+    APPLE_APP_ATTEST_NONCE_OID, AUTH_DATA_FLAG_AT, AUTH_DATA_FLAG_ED,
+    ESPER_V1_HARDWARE_PUBKEYS_LEN, ESPER_V1_MLDSA65_PUBKEY_LEN, ESPER_V1_P256_PUBKEY_LEN,
+};
+pub use app_attest_roots::{
+    build_test_app_attest_envelope, test_app_attest_intermediate_cert_der,
+    test_app_attest_root_cert_der, AppAttestTrustStore, APPLE_APP_ATTEST_ROOT_DER,
+    APPLE_APP_ATTEST_ROOT_SHA256, OFFICIAL_PRODUCTION_RP_ID_HASHES, TEST_APP_ATTEST_APP_ID,
 };
 pub use error::AttestError;
 pub use time::{

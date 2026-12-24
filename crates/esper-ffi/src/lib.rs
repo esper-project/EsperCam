@@ -215,6 +215,18 @@ pub struct RecoveryResult {
 pub struct VerifyOptions {
     pub allow_test_roots: bool,
     pub verify_redacted: bool,
+    #[uniffi(default = [])]
+    pub allowed_app_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct VerifiedAppAttestInfo {
+    pub is_production_env: bool,
+    pub used_test_root: bool,
+    pub rp_id_hash_hex: String,
+    pub credential_id_hex: String,
+    pub cred_not_before_ms: u64,
+    pub cred_not_after_ms: u64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1670,9 +1682,13 @@ pub fn verify_media_bytes(
     decoder: Option<Arc<dyn FrameDecoder>>,
 ) -> VerificationReport {
     let decoder_adapter = decoder.map(FfiFrameDecoderAdapter);
-    let mut report = esper_verify::verify_session_with_decoder(
+    let mut trust_store = esper_attest::TrustStore::new(options.allow_test_roots);
+    for app_id in &options.allowed_app_ids {
+        trust_store = trust_store.with_allowed_app_id(app_id);
+    }
+    let mut report = esper_verify::verify_session_with_trust_store(
         &bytes,
-        options.allow_test_roots,
+        &trust_store,
         decoder_adapter
             .as_ref()
             .map(|d| d as &dyn esper_verify::FrameDecoder),
@@ -1861,6 +1877,81 @@ pub fn verify_tsa_response(
         gen_time_unix_ms: verified.gen_time_unix_ms,
         gen_time_iso: verified.gen_time_iso,
         tsa_pq_protected: verified.pq_protected,
+    })
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Cryptographically verifies an Apple App Attest CBOR attestation envelope against the
+/// pinned Apple App Attestation Root CA (or Esper's deterministic test root when
+/// `allow_test_roots = true`) and the caller's hybrid DSK public keys.
+#[uniffi::export]
+pub fn verify_app_attest_enrollment(
+    attestation_cbor: Vec<u8>,
+    dsk_p256_compressed: Vec<u8>,
+    dsk_mldsa65: Vec<u8>,
+    expected_app_id: Option<String>,
+    allow_dev_env: bool,
+    allow_test_roots: bool,
+) -> Result<VerifiedAppAttestInfo, EsperError> {
+    let mut hw_pubkeys = Vec::with_capacity(dsk_p256_compressed.len() + dsk_mldsa65.len());
+    hw_pubkeys.extend_from_slice(&dsk_p256_compressed);
+    hw_pubkeys.extend_from_slice(&dsk_mldsa65);
+
+    let mut store = esper_attest::AppAttestTrustStore::for_policy(allow_test_roots);
+    if let Some(app_id) = expected_app_id.as_deref() {
+        store = store.with_allowed_app_id(app_id);
+    }
+
+    let verified = esper_attest::verify_app_attest_object(
+        &attestation_cbor,
+        &hw_pubkeys,
+        &store,
+        allow_dev_env,
+        None,
+    )
+    .map_err(|e| EsperError::CryptoError {
+        reason: format!("App Attest verification failed: {e}"),
+    })?;
+
+    Ok(VerifiedAppAttestInfo {
+        is_production_env: verified.environment == esper_attest::AppAttestEnvironment::Production,
+        used_test_root: verified.used_test_root,
+        rp_id_hash_hex: bytes_to_hex(&verified.rp_id_hash),
+        credential_id_hex: bytes_to_hex(&verified.credential_id),
+        cred_not_before_ms: verified.cred_not_before_ms,
+        cred_not_after_ms: verified.cred_not_after_ms,
+    })
+}
+
+/// Builds a deterministic X.509 App Attest CBOR attestation envelope signed by the
+/// Esper Test App Attestation PKI (permitted only under `allow_test_roots = true`).
+#[uniffi::export]
+pub fn build_test_app_attest_envelope(
+    dsk_p256_compressed: Vec<u8>,
+    dsk_mldsa65: Vec<u8>,
+    app_id: String,
+    production_aaguid: bool,
+    not_before_ms: u64,
+    not_after_ms: u64,
+) -> Result<Vec<u8>, EsperError> {
+    let aaguid = if production_aaguid {
+        esper_attest::AAGUID_APP_ATTEST_PROD
+    } else {
+        esper_attest::AAGUID_APP_ATTEST_DEV
+    };
+    esper_attest::build_test_app_attest_envelope(
+        &dsk_p256_compressed,
+        &dsk_mldsa65,
+        &app_id,
+        aaguid,
+        not_before_ms,
+        not_after_ms,
+    )
+    .map_err(|e| EsperError::CryptoError {
+        reason: format!("Failed to build test App Attest envelope: {e}"),
     })
 }
 
@@ -2364,6 +2455,7 @@ mod tests {
             VerifyOptions {
                 allow_test_roots: true,
                 verify_redacted: false,
+                allowed_app_ids: vec![],
             },
             None,
         );
@@ -2442,6 +2534,7 @@ mod tests {
             VerifyOptions {
                 allow_test_roots: true,
                 verify_redacted: false,
+                allowed_app_ids: vec![],
             },
             None,
         );
@@ -2845,6 +2938,7 @@ mod tests {
             VerifyOptions {
                 allow_test_roots: true,
                 verify_redacted: true,
+                allowed_app_ids: vec![],
             },
             None,
         );
@@ -2855,6 +2949,7 @@ mod tests {
             VerifyOptions {
                 allow_test_roots: true,
                 verify_redacted: false,
+                allowed_app_ids: vec![],
             },
             None,
         );
@@ -3114,6 +3209,7 @@ mod tests {
             VerifyOptions {
                 allow_test_roots: true,
                 verify_redacted: true,
+                allowed_app_ids: vec![],
             },
             None,
         );

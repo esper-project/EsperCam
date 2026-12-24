@@ -42,6 +42,10 @@ enum Commands {
         /// Additional trusted TSA root CA certificate path (DER or PEM; repeatable)
         #[arg(long = "tsa-root")]
         tsa_roots: Vec<PathBuf>,
+
+        /// Additional allowed Apple App Attest App ID (`<TeamID>.<BundleID>`; repeatable)
+        #[arg(long = "app-id")]
+        app_ids: Vec<String>,
     },
 
     /// Conformance vector generator
@@ -102,6 +106,7 @@ fn main() -> ExitCode {
             json,
             allow_test_roots,
             tsa_roots,
+            app_ids,
         } => {
             let data = match fs::read(&file) {
                 Ok(bytes) => bytes,
@@ -112,6 +117,9 @@ fn main() -> ExitCode {
             };
 
             let mut trust_store = TrustStore::new(allow_test_roots);
+            for app_id in &app_ids {
+                trust_store = trust_store.with_allowed_app_id(app_id);
+            }
             for root_path in &tsa_roots {
                 let root_bytes = match fs::read(root_path) {
                     Ok(bytes) => bytes,
@@ -302,6 +310,7 @@ fn main() -> ExitCode {
                                 .map(|r| format!("present ({} bytes)", r.receipt_bytes.len()))
                                 .unwrap_or_else(|| "none".to_string())
                         );
+                        print_signer_cert_summary(&manifest.session_anchor);
                     }
                     Err(e) => println!("No valid manifest: {}", e),
                 }
@@ -362,6 +371,7 @@ fn main() -> ExitCode {
                             .map(|r| format!("present ({} bytes)", r.receipt_bytes.len()))
                             .unwrap_or_else(|| "none".to_string())
                     );
+                    print_signer_cert_summary(&manifest.session_anchor);
                 }
                 Err(e) => println!("No valid manifest: {}", e),
             }
@@ -422,6 +432,43 @@ fn main() -> ExitCode {
                 output.display()
             );
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn print_signer_cert_summary(anchor: &esper_types::L2SessionAnchor) {
+    println!(
+        "Signer Cert Type: {} ({} bytes)",
+        anchor.signer_certificate_type,
+        anchor.signer_certificate.len()
+    );
+    if anchor.signer_certificate_type == esper_types::SIGNER_CERT_APP_ATTEST
+        && !anchor.signer_certificate.starts_with(b"ESPER-MOCK")
+        && !anchor.signer_certificate.starts_with(b"MOCK")
+    {
+        match esper_attest::AppAttestEnvelope::parse(&anchor.signer_certificate) {
+            Ok(env) => {
+                println!("App Attest fmt:   {}", env.fmt);
+                println!("App Attest x5c:   {} certificate(s)", env.x5c.len());
+                if let Ok(auth) = esper_attest::ParsedAuthData::parse(&env.auth_data) {
+                    let aaguid_env = if auth.is_prod() {
+                        "PRODUCTION"
+                    } else if auth.is_dev() {
+                        "DEVELOPMENT"
+                    } else {
+                        "UNKNOWN"
+                    };
+                    println!("App Attest env:   {aaguid_env}");
+                    println!("App Attest rpIdH: {}", hex::encode(auth.rp_id_hash));
+                    println!("App Attest count: {}", auth.sign_count);
+                }
+                if let Some(leaf_der) = env.x5c.first() {
+                    if let Ok((nb, na)) = esper_attest::x509::parse_cert_validity_iso(leaf_der) {
+                        println!("credCert valid:   {nb} .. {na}");
+                    }
+                }
+            }
+            Err(e) => println!("App Attest parse: {e}"),
         }
     }
 }

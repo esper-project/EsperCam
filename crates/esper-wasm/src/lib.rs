@@ -13,6 +13,18 @@ mod wasm_exports {
         core::verify_media_json(bytes, allow_test_roots)
     }
 
+    /// Verifies an `.mp4` or `.jpg` media file offline with additional allowed App Attest App IDs
+    /// encoded as a JSON array of `"<TeamID>.<BundleID>"` strings.
+    #[wasm_bindgen]
+    pub fn verify_media_json_with_app_ids(
+        bytes: &[u8],
+        allow_test_roots: bool,
+        allowed_app_ids_json: &str,
+    ) -> String {
+        let app_ids: Vec<String> = serde_json::from_str(allowed_app_ids_json).unwrap_or_default();
+        core::verify_media_json_with_app_ids(bytes, allow_test_roots, &app_ids)
+    }
+
     /// Losslessly wipes 1-based tiles (`1..=64`) in a signed JPEG photo and returns the redacted `.jpg` bytes.
     #[wasm_bindgen]
     pub fn redact_jpeg_tiles_wasm(bytes: &[u8], tiles: &[u8]) -> Result<Vec<u8>, JsValue> {

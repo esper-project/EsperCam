@@ -1,8 +1,16 @@
-//! App Attest verification logic, nonce binding, and CBOR envelope helpers (see `docs/format/cddl/esper-v1.cddl`).
+//! Apple App Attest verification logic, strict ASN.1 nonce extension parsing,
+//! COSE EC2 P-256 checking, and CBOR envelope helpers (see `docs/format/cddl/esper-v1.cddl`).
 
+use crate::app_attest_roots::{AppAttestTrustStore, TEST_APP_ATTEST_APP_ID};
 use crate::error::AttestError;
+use crate::x509::{verify_app_attest_cert_chain, OID_APPLE_APP_ATTEST_NONCE};
+use der::asn1::OctetString;
+use der::{Decode, Sequence};
 use esper_types::TAG_DSK_BIND;
+use p256::ecdsa::VerifyingKey as P256VerifyingKey;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use x509_cert::Certificate;
 
 /// Development / Sandbox App Attest AAGUID (`"appattestdevelop"`).
 pub const AAGUID_APP_ATTEST_DEV: [u8; 16] = *b"appattestdevelop";
@@ -10,9 +18,52 @@ pub const AAGUID_APP_ATTEST_DEV: [u8; 16] = *b"appattestdevelop";
 /// Production App Attest AAGUID (`"appattest\0\0\0\0\0\0\0"`).
 pub const AAGUID_APP_ATTEST_PROD: [u8; 16] = *b"appattest\0\0\0\0\0\0\0";
 
-/// Apple App Attest nonce extension OID: `1.2.840.113635.100.8.2`
+/// Apple App Attest nonce extension OID: `1.2.840.113635.100.8.2`.
 pub const APPLE_APP_ATTEST_NONCE_OID: &[u8] =
     &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02];
+
+/// Esper v1 SEC1 compressed P-256 public key length (33 bytes).
+pub const ESPER_V1_P256_PUBKEY_LEN: usize = 33;
+
+/// Esper v1 FIPS 204 ML-DSA-65 public key length (1,952 bytes).
+pub const ESPER_V1_MLDSA65_PUBKEY_LEN: usize = 1952;
+
+/// Esper v1 hybrid `hardware_pubkeys` bundle length (`33 + 1,952 = 1,985` bytes).
+pub const ESPER_V1_HARDWARE_PUBKEYS_LEN: usize =
+    ESPER_V1_P256_PUBKEY_LEN + ESPER_V1_MLDSA65_PUBKEY_LEN;
+
+/// WebAuthn authenticator data `AT` flag (attested credential data present).
+pub const AUTH_DATA_FLAG_AT: u8 = 0x40;
+
+/// WebAuthn authenticator data `ED` flag (extension data present).
+pub const AUTH_DATA_FLAG_ED: u8 = 0x80;
+
+/// Apple App Attest environment derived from `authData.aaguid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppAttestEnvironment {
+    Production,
+    Development,
+}
+
+/// Verified details returned by [`verify_app_attest_object`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAppAttest {
+    pub environment: AppAttestEnvironment,
+    pub used_test_root: bool,
+    pub rp_id_hash: [u8; 32],
+    pub credential_id: [u8; 32],
+    pub cred_not_before_ms: u64,
+    pub cred_not_after_ms: u64,
+    pub root_subject: String,
+}
+
+/// ASN.1 DER structure inside Apple App Attest extension `1.2.840.113635.100.8.2`:
+/// `SEQUENCE { [1] EXPLICIT OCTET STRING }`.
+#[derive(Debug, Clone, Sequence)]
+struct AppleAppAttestNonceExt {
+    #[asn1(context_specific = "1", tag_mode = "EXPLICIT")]
+    nonce: OctetString,
+}
 
 /// Computes the `clientDataHash` binding the hardware Device Signing Key (DSK) public keys:
 /// `clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256_pub [|| dsk_mldsa_pub])`
@@ -109,6 +160,49 @@ impl ParsedAuthData {
         })
     }
 
+    /// Validates mandatory Apple App Attest registration invariants on `authData`:
+    /// - `AT` flag (`0x40`) must be set.
+    /// - `signCount` must be `0`.
+    /// - `credentialId` must be 32 bytes.
+    /// - `aaguid` must match either production (`"appattest\0\0\0\0\0\0\0"`) or development
+    ///   (`"appattestdevelop"`).
+    pub fn validate_for_attestation(&self) -> Result<AppAttestEnvironment, AttestError> {
+        if self.raw.len() < 87 {
+            return Err(AttestError::InvalidCertificate(format!(
+                "App Attest authData too short: {} bytes (expected >= 87)",
+                self.raw.len()
+            )));
+        }
+        if (self.flags & AUTH_DATA_FLAG_AT) == 0 {
+            return Err(AttestError::InvalidCertificate(format!(
+                "App Attest authData missing AT flag (0x40); flags=0x{:02x}",
+                self.flags
+            )));
+        }
+        if self.sign_count != 0 {
+            return Err(AttestError::InvalidCertificate(format!(
+                "App Attest authData signCount must be 0, got {}",
+                self.sign_count
+            )));
+        }
+        if self.credential_id.len() != 32 {
+            return Err(AttestError::InvalidCertificate(format!(
+                "App Attest credentialId must be 32 bytes, got {}",
+                self.credential_id.len()
+            )));
+        }
+
+        if self.is_prod() {
+            Ok(AppAttestEnvironment::Production)
+        } else if self.is_dev() {
+            Ok(AppAttestEnvironment::Development)
+        } else {
+            Err(AttestError::InvalidCertificate(
+                "Unknown App Attest AAGUID in authData".into(),
+            ))
+        }
+    }
+
     /// Returns true if the attestation was generated in a development / sandbox environment.
     pub fn is_dev(&self) -> bool {
         self.aaguid == AAGUID_APP_ATTEST_DEV
@@ -145,7 +239,7 @@ impl AppAttestEnvelope {
         let mut x5c: Vec<Vec<u8>> = Vec::new();
         let mut receipt: Option<Vec<u8>> = None;
 
-        let mut seen_outer = std::collections::HashSet::new();
+        let mut seen_outer = HashSet::new();
         for _ in 0..map_len {
             let key = decoder
                 .str()
@@ -179,7 +273,7 @@ impl AppAttestEnvelope {
                         .ok_or_else(|| {
                             AttestError::InvalidCertificate("Indefinite attStmt map".into())
                         })?;
-                    let mut seen_inner = std::collections::HashSet::new();
+                    let mut seen_inner = HashSet::new();
                     for _ in 0..inner_len {
                         let inner_key = decoder
                             .str()
@@ -258,7 +352,6 @@ impl AppAttestEnvelope {
         let mut buf = Vec::new();
         let mut encoder = minicbor::encode::Encoder::new(&mut buf);
 
-        // Map with 3 keys: attStmt (7), authData (8), fmt (3)
         // Canonical CBOR sort order by length then lexicographic:
         // 1. "fmt" (len 3)
         // 2. "attStmt" (len 7)
@@ -267,7 +360,6 @@ impl AppAttestEnvelope {
             .map(3)
             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
 
-        // 1. "fmt"
         encoder
             .str("fmt")
             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
@@ -275,7 +367,6 @@ impl AppAttestEnvelope {
             .str(&self.fmt)
             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
 
-        // 2. "attStmt" -> map
         let att_entries = if self.receipt.is_some() { 2 } else { 1 };
         encoder
             .str("attStmt")
@@ -284,7 +375,6 @@ impl AppAttestEnvelope {
             .map(att_entries)
             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
 
-        // Keys inside attStmt: "x5c" (len 3), "receipt" (len 7)
         encoder
             .str("x5c")
             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
@@ -306,7 +396,6 @@ impl AppAttestEnvelope {
                 .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
         }
 
-        // 3. "authData"
         encoder
             .str("authData")
             .map_err(|e| AttestError::InvalidCertificate(e.to_string()))?;
@@ -318,102 +407,188 @@ impl AppAttestEnvelope {
     }
 }
 
-/// Extracts the 32-byte App Attest nonce from the X.509 extension (OID `1.2.840.113635.100.8.2`).
+/// Strictly extracts the 32-byte App Attest nonce from a parsed X.509 `credCert`
+/// extension (`OID 1.2.840.113635.100.8.2`, `SEQUENCE { [1] EXPLICIT OCTET STRING }`).
+pub fn extract_app_attest_nonce_from_cert(cert: &Certificate) -> Result<[u8; 32], AttestError> {
+    let exts = cert.tbs_certificate.extensions.as_deref().ok_or_else(|| {
+        AttestError::InvalidCertificate("App Attest credCert missing X.509 extensions".into())
+    })?;
+
+    let mut matched = exts
+        .iter()
+        .filter(|e| e.extn_id == OID_APPLE_APP_ATTEST_NONCE);
+    let ext = matched.next().ok_or_else(|| {
+        AttestError::InvalidCertificate(
+            "Certificate does not contain App Attest nonce extension (1.2.840.113635.100.8.2)"
+                .into(),
+        )
+    })?;
+    if matched.next().is_some() {
+        return Err(AttestError::InvalidCertificate(
+            "Duplicate App Attest nonce extension (1.2.840.113635.100.8.2)".into(),
+        ));
+    }
+
+    let decoded = AppleAppAttestNonceExt::from_der(ext.extn_value.as_bytes()).map_err(|e| {
+        AttestError::InvalidCertificate(format!(
+            "Malformed App Attest nonce extension ASN.1 DER: {e}"
+        ))
+    })?;
+    let nonce_bytes = decoded.nonce.as_bytes();
+    if nonce_bytes.len() != 32 {
+        return Err(AttestError::InvalidCertificate(format!(
+            "Unexpected App Attest nonce length: {} bytes (expected 32)",
+            nonce_bytes.len()
+        )));
+    }
+
+    let mut nonce = [0u8; 32];
+    nonce.copy_from_slice(nonce_bytes);
+    Ok(nonce)
+}
+
+/// Strictly parses a DER-encoded X.509 `credCert` and extracts the 32-byte App Attest nonce
+/// from extension OID `1.2.840.113635.100.8.2`.
 ///
-/// # Security Limitations
-/// Scans raw DER bytes for the OID sequence rather than performing full ASN.1 X.509 certificate
-/// parsing or extension signature validation. Do not treat a bare extraction pass as cryptographic
-/// authenticity proof of the certificate chain.
+/// This helper does **not** verify the certificate chain signature; callers verifying
+/// untrusted attestations must use [`verify_app_attest_object`] or
+/// [`TrustStore::validate_signer_cert_at_time`](crate::TrustStore::validate_signer_cert_at_time).
 pub fn extract_app_attest_nonce(cert_der: &[u8]) -> Result<[u8; 32], AttestError> {
-    // Scan for the OID sequence: 06 09 2a 86 48 86 f7 63 64 08 02
-    let needle = [
-        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02,
-    ];
-    let pos = cert_der
-        .windows(needle.len())
-        .position(|w| w == needle)
+    let cert = Certificate::from_der(cert_der)
+        .map_err(|e| AttestError::InvalidCertificate(format!("Malformed credCert DER: {e}")))?;
+    extract_app_attest_nonce_from_cert(&cert)
+}
+
+/// Parses a COSE EC2 P-256 public key map from `authData[87..]` and returns the 65-byte
+/// uncompressed X9.62 point (`0x04 || x || y`).
+pub fn parse_cose_p256_uncompressed(
+    cose_and_ext_bytes: &[u8],
+    has_extensions_flag: bool,
+) -> Result<[u8; 65], AttestError> {
+    let mut decoder = minicbor::decode::Decoder::new(cose_and_ext_bytes);
+    let map_len = decoder
+        .map()
+        .map_err(|e| AttestError::InvalidCertificate(format!("Invalid COSE key CBOR: {e}")))?
         .ok_or_else(|| {
-            AttestError::InvalidCertificate(
-                "Certificate does not contain App Attest nonce extension (1.2.840.113635.100.8.2)"
-                    .into(),
-            )
+            AttestError::InvalidCertificate("Indefinite COSE key map not supported".into())
         })?;
 
-    let remainder = &cert_der[pos + needle.len()..];
+    let mut seen_keys = HashSet::new();
+    let mut kty: Option<i64> = None;
+    let mut alg: Option<i64> = None;
+    let mut crv: Option<i64> = None;
+    let mut x: Option<[u8; 32]> = None;
+    let mut y: Option<[u8; 32]> = None;
 
-    // Remainder contains optional BOOLEAN criticality (01 01 xx), followed by OCTET STRING (04 len ...)
-    let mut offset = 0;
-    if remainder.len() >= 3 && remainder[0] == 0x01 && remainder[1] == 0x01 {
-        offset += 3;
-    }
-
-    if remainder.len() <= offset + 2 {
-        return Err(AttestError::InvalidCertificate(
-            "Malformed extension value".into(),
-        ));
-    }
-
-    if remainder[offset] != 0x04 {
-        return Err(AttestError::InvalidCertificate(
-            "Expected OCTET STRING in extension value".into(),
-        ));
-    }
-
-    let mut ext_len = remainder[offset + 1] as usize;
-    let mut val_offset = offset + 2;
-    if ext_len & 0x80 != 0 {
-        let num_bytes = ext_len & 0x7f;
-        if !(1..=4).contains(&num_bytes) {
+    for _ in 0..map_len {
+        let key = decoder.i64().map_err(|e| {
+            AttestError::InvalidCertificate(format!("Invalid COSE key map label: {e}"))
+        })?;
+        if !seen_keys.insert(key) {
             return Err(AttestError::InvalidCertificate(format!(
-                "Invalid DER extension length byte count: {num_bytes}"
+                "Duplicate COSE key label {key}"
             )));
         }
-        ext_len = 0;
-        for i in 0..num_bytes {
-            let idx = val_offset.checked_add(i).ok_or_else(|| {
-                AttestError::InvalidCertificate("Extension length offset overflow".into())
-            })?;
-            let byte = *remainder.get(idx).ok_or_else(|| {
-                AttestError::InvalidCertificate("Truncated extension length".into())
-            })?;
-            ext_len = ext_len
-                .checked_shl(8)
-                .and_then(|v| v.checked_add(byte as usize))
-                .ok_or_else(|| {
-                    AttestError::InvalidCertificate("Extension length overflow".into())
+        match key {
+            1 => {
+                kty = Some(decoder.i64().map_err(|e| {
+                    AttestError::InvalidCertificate(format!("Invalid COSE kty: {e}"))
+                })?);
+            }
+            3 => {
+                alg = Some(decoder.i64().map_err(|e| {
+                    AttestError::InvalidCertificate(format!("Invalid COSE alg: {e}"))
+                })?);
+            }
+            -1 => {
+                crv = Some(decoder.i64().map_err(|e| {
+                    AttestError::InvalidCertificate(format!("Invalid COSE crv: {e}"))
+                })?);
+            }
+            -2 => {
+                let bytes = decoder.bytes().map_err(|e| {
+                    AttestError::InvalidCertificate(format!("Invalid COSE x coord: {e}"))
                 })?;
+                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                    AttestError::InvalidCertificate(
+                        "COSE P-256 x coordinate must be 32 bytes".into(),
+                    )
+                })?;
+                x = Some(arr);
+            }
+            -3 => {
+                let bytes = decoder.bytes().map_err(|e| {
+                    AttestError::InvalidCertificate(format!("Invalid COSE y coord: {e}"))
+                })?;
+                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                    AttestError::InvalidCertificate(
+                        "COSE P-256 y coordinate must be 32 bytes".into(),
+                    )
+                })?;
+                y = Some(arr);
+            }
+            _ => {
+                return Err(AttestError::InvalidCertificate(format!(
+                    "Unexpected COSE key label {key}"
+                )));
+            }
         }
-        val_offset = val_offset.checked_add(num_bytes).ok_or_else(|| {
-            AttestError::InvalidCertificate("Extension value offset overflow".into())
-        })?;
     }
 
-    let end = val_offset.checked_add(ext_len).ok_or_else(|| {
-        AttestError::InvalidCertificate("Extension value end offset overflow".into())
+    if kty != Some(2) {
+        return Err(AttestError::InvalidCertificate(
+            "COSE key type (kty) must be 2 (EC2)".into(),
+        ));
+    }
+    if alg != Some(-7) {
+        return Err(AttestError::InvalidCertificate(
+            "COSE algorithm (alg) must be -7 (ES256)".into(),
+        ));
+    }
+    if crv != Some(1) {
+        return Err(AttestError::InvalidCertificate(
+            "COSE curve (crv) must be 1 (P-256)".into(),
+        ));
+    }
+    let x = x.ok_or_else(|| AttestError::InvalidCertificate("Missing COSE x coordinate".into()))?;
+    let y = y.ok_or_else(|| AttestError::InvalidCertificate("Missing COSE y coordinate".into()))?;
+
+    if has_extensions_flag && decoder.position() < cose_and_ext_bytes.len() {
+        let ext_len = decoder
+            .map()
+            .map_err(|e| {
+                AttestError::InvalidCertificate(format!("Invalid authData extension map: {e}"))
+            })?
+            .ok_or_else(|| {
+                AttestError::InvalidCertificate(
+                    "Indefinite authData extension map not supported".into(),
+                )
+            })?;
+        for _ in 0..ext_len {
+            decoder.skip().map_err(|e| {
+                AttestError::InvalidCertificate(format!("Invalid authData extension key: {e}"))
+            })?;
+            decoder.skip().map_err(|e| {
+                AttestError::InvalidCertificate(format!("Invalid authData extension value: {e}"))
+            })?;
+        }
+    }
+
+    if decoder.position() != cose_and_ext_bytes.len() {
+        return Err(AttestError::InvalidCertificate(format!(
+            "Trailing bytes ({}) after COSE credentialPublicKey in authData",
+            cose_and_ext_bytes.len() - decoder.position()
+        )));
+    }
+
+    let mut uncompressed = [0u8; 65];
+    uncompressed[0] = 0x04;
+    uncompressed[1..33].copy_from_slice(&x);
+    uncompressed[33..65].copy_from_slice(&y);
+    P256VerifyingKey::from_sec1_bytes(&uncompressed).map_err(|e| {
+        AttestError::InvalidCertificate(format!("COSE P-256 point not valid on curve: {e}"))
     })?;
-    let val = remainder
-        .get(val_offset..end)
-        .ok_or_else(|| AttestError::InvalidCertificate("Truncated extension value".into()))?;
-
-    // Inside the extension value OCTET STRING, it may directly be 32 bytes or an inner OCTET STRING / SEQUENCE
-    if val.len() == 32 {
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(val);
-        return Ok(nonce);
-    } else if val.len() >= 34 && val[0] == 0x04 && val[1] == 0x20 {
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(&val[2..34]);
-        return Ok(nonce);
-    } else if val.len() >= 32 {
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(&val[val.len() - 32..]);
-        return Ok(nonce);
-    }
-
-    Err(AttestError::InvalidCertificate(format!(
-        "Unexpected nonce extension length: {} bytes (expected 32)",
-        val.len()
-    )))
+    Ok(uncompressed)
 }
 
 /// Verifies that `auth_data` and DSK public key(s) produce the exact `expected_nonce`:
@@ -432,14 +607,130 @@ pub fn verify_app_attest_binding(
     Ok(())
 }
 
-/// Parses an App Attest CBOR envelope, checks environment/format fields, and verifies nonce binding.
+/// Executes all 9 Apple App Attest validation steps offline against `store`:
+///
+/// 1. Strict CBOR envelope parsing (`fmt == "apple-appattest"`, `x5c.len() >= 2`).
+/// 2. Hybrid `hardware_pubkeys` validation (`33 B` SEC1 compressed P-256 + `1,952 B` ML-DSA-65).
+/// 3. `authData` parsing and invariants (`AT` flag `0x40`, `signCount == 0`, 32 B `credentialId`,
+///    and known `PROD`/`DEV` AAGUID; `DEV` rejected unless `allow_dev_env`).
+/// 4. X.509 chain verification from `credCert` through intermediate CA(s) to a pinned root in
+///    `store` (evaluated at `credCert.notBefore` for archival offline verification).
+/// 5. Strict ASN.1 DER extraction of nonce from `credCert` OID `1.2.840.113635.100.8.2`.
+/// 6. Nonce equality: `SHA256(authData || SHA256("ESPER-v1-DSK-BIND" || dsk_p256 || dsk_mldsa))`.
+/// 7. `SHA256(credCert uncompressed 65 B P-256 pubkey) == authData.credentialId`.
+/// 8. COSE EC2 P-256 public key in `authData[87..]` (when present) equals `credCert` pubkey.
+/// 9. `rpIdHash` pinning against `store.allowed_rp_id_hashes()` (or [`TEST_APP_ATTEST_APP_ID`] for
+///    the test PKI root when `allow_test_roots` enabled it).
+pub fn verify_app_attest_object(
+    cert_bytes: &[u8],
+    hardware_pubkeys: &[u8],
+    store: &AppAttestTrustStore,
+    allow_dev_env: bool,
+    capture_time_unix_ms: Option<u64>,
+) -> Result<VerifiedAppAttest, AttestError> {
+    if cert_bytes.is_empty() {
+        return Err(AttestError::UntrustedRoot(
+            "Missing or empty Apple App Attest certificate".into(),
+        ));
+    }
+
+    let env = AppAttestEnvelope::parse(cert_bytes).map_err(|e| {
+        AttestError::InvalidCertificate(format!("Malformed App Attest envelope: {e}"))
+    })?;
+    if env.fmt != "apple-appattest" {
+        return Err(AttestError::InvalidCertificate(format!(
+            "Unsupported attestation format: {}",
+            env.fmt
+        )));
+    }
+
+    if hardware_pubkeys.len() != ESPER_V1_HARDWARE_PUBKEYS_LEN {
+        return Err(AttestError::InvalidCertificate(format!(
+            "Invalid hardware_pubkeys length: {} bytes (expected {ESPER_V1_HARDWARE_PUBKEYS_LEN})",
+            hardware_pubkeys.len()
+        )));
+    }
+    let dsk_p256 = &hardware_pubkeys[..ESPER_V1_P256_PUBKEY_LEN];
+    let dsk_mldsa = &hardware_pubkeys[ESPER_V1_P256_PUBKEY_LEN..];
+    if !matches!(dsk_p256[0], 0x02 | 0x03) {
+        return Err(AttestError::InvalidCertificate(
+            "DSK P-256 public key must be SEC1 compressed (0x02 or 0x03 prefix)".into(),
+        ));
+    }
+    P256VerifyingKey::from_sec1_bytes(dsk_p256).map_err(|e| {
+        AttestError::InvalidCertificate(format!("Invalid DSK P-256 public key: {e}"))
+    })?;
+
+    let auth = ParsedAuthData::parse(&env.auth_data).map_err(|e| {
+        AttestError::InvalidCertificate(format!("Malformed authData in App Attest envelope: {e}"))
+    })?;
+    let environment = auth.validate_for_attestation()?;
+
+    if environment == AppAttestEnvironment::Development && !allow_dev_env {
+        return Err(AttestError::UntrustedRoot(
+            "App Attest development environment rejected (use --allow-test-roots to permit)".into(),
+        ));
+    }
+
+    let chain =
+        verify_app_attest_cert_chain(&env.x5c, &store.roots_with_kind(), capture_time_unix_ms)?;
+
+    let cert_nonce = extract_app_attest_nonce_from_cert(&chain.leaf_cert)?;
+    verify_app_attest_binding(&env.auth_data, dsk_p256, Some(dsk_mldsa), &cert_nonce)?;
+
+    let expected_cred_id: [u8; 32] = Sha256::digest(chain.leaf_uncompressed_pubkey).into();
+    if auth.credential_id.as_slice() != expected_cred_id.as_slice() {
+        return Err(AttestError::PublicKeyMismatch);
+    }
+
+    if !auth.credential_pubkey.is_empty() {
+        let cose_uncompressed = parse_cose_p256_uncompressed(
+            &auth.credential_pubkey,
+            (auth.flags & AUTH_DATA_FLAG_ED) != 0,
+        )?;
+        if cose_uncompressed != chain.leaf_uncompressed_pubkey {
+            return Err(AttestError::PublicKeyMismatch);
+        }
+    }
+
+    let test_rp_id_hash: [u8; 32] = Sha256::digest(TEST_APP_ATTEST_APP_ID.as_bytes()).into();
+    if !chain.used_test_root {
+        if store.allowed_rp_id_hashes().is_empty() {
+            return Err(AttestError::UntrustedRoot(
+                "No trusted Apple App Attest App ID configured".into(),
+            ));
+        }
+        if !store.allowed_rp_id_hashes().contains(&auth.rp_id_hash) {
+            return Err(AttestError::UntrustedRoot(
+                "App Attest rpIdHash does not match any trusted App ID".into(),
+            ));
+        }
+    } else if !store.allowed_rp_id_hashes().contains(&auth.rp_id_hash)
+        && auth.rp_id_hash != test_rp_id_hash
+    {
+        return Err(AttestError::UntrustedRoot(
+            "Test App Attest rpIdHash does not match any trusted App ID".into(),
+        ));
+    }
+
+    Ok(VerifiedAppAttest {
+        environment,
+        used_test_root: chain.used_test_root,
+        rp_id_hash: auth.rp_id_hash,
+        credential_id: expected_cred_id,
+        cred_not_before_ms: chain.cred_not_before_ms,
+        cred_not_after_ms: chain.cred_not_after_ms,
+        root_subject: chain.root_subject,
+    })
+}
+
+/// Checks App Attest envelope format, `authData` structure, and `ESPER-v1-DSK-BIND` nonce binding.
 ///
 /// # Security Limitations
-/// This function checks envelope structure, `authData` flags, and `ESPER-v1-DSK-BIND` nonce
-/// equality only. It does **not** verify the `x5c` X.509 certificate chain against the Apple App
+/// This helper does **not** verify the `x5c` X.509 certificate chain against the Apple App
 /// Attestation Root CA, nor does it validate `rp_id_hash` or `credential_id`. Production callers
-/// must use [`TrustStore::validate_signer_cert`](crate::TrustStore::validate_signer_cert) with
-/// `allow_test_roots = false`.
+/// must use [`verify_app_attest_object`] or
+/// [`TrustStore::validate_signer_cert_at_time`](crate::TrustStore::validate_signer_cert_at_time).
 pub fn verify_app_attest_envelope(
     envelope: &AppAttestEnvelope,
     dsk_p256_pub: &[u8],
@@ -452,7 +743,6 @@ pub fn verify_app_attest_envelope(
             envelope.fmt
         )));
     }
-
     if envelope.x5c.is_empty() {
         return Err(AttestError::InvalidCertificate(
             "Missing certificate chain in x5c".into(),
@@ -477,124 +767,111 @@ pub fn verify_app_attest_envelope(
     Ok(())
 }
 
-/// Builds a synthetic DER certificate holding the App Attest nonce extension for testing.
-pub fn build_mock_app_attest_cert(nonce: &[u8; 32]) -> Vec<u8> {
-    let mut cert = Vec::new();
-    // Minimal outer SEQUENCE
-    cert.extend_from_slice(&[0x30, 0x81, 0x5a]); // SEQUENCE (len ~90)
-    cert.extend_from_slice(b"MOCK-CERT-PREFIX-DATA");
-    // Extension: OID
-    cert.extend_from_slice(&[
-        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02,
-    ]);
-    // OCTET STRING containing the 32-byte nonce
-    cert.extend_from_slice(&[0x04, 0x20]);
-    cert.extend_from_slice(nonce);
-    cert.extend_from_slice(b"MOCK-CERT-SUFFIX-DATA");
-    cert
-}
-
-/// Builds a mock AppAttestEnvelope for testing.
-pub fn build_mock_app_attest_envelope(
-    auth_data: Vec<u8>,
-    nonce: &[u8; 32],
-    receipt: Option<Vec<u8>>,
-) -> AppAttestEnvelope {
-    let cert = build_mock_app_attest_cert(nonce);
-    AppAttestEnvelope {
-        fmt: "apple-appattest".into(),
-        x5c: vec![cert],
-        receipt,
-        auth_data,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_attest_roots::{
+        build_test_app_attest_envelope, encode_cose_p256_public_key, TEST_APP_ATTEST_APP_ID,
+    };
 
     #[test]
     fn test_client_data_hash_and_nonce_computation() {
         let p256_pub = vec![0x02; 33];
         let mldsa_pub = vec![0x03; 1952];
 
-        // P-256 only binding helper
         let cdh1 = compute_client_data_hash(&p256_pub, None);
         assert_eq!(cdh1.len(), 32);
 
-        // Hybrid binding helper (Suites 0x0001 / 0x0002)
         let cdh2 = compute_client_data_hash(&p256_pub, Some(&mldsa_pub));
         assert_eq!(cdh2.len(), 32);
         assert_ne!(cdh1, cdh2);
 
-        // Nonce computation
         let auth_data = vec![0x42; 60];
         let nonce = compute_app_attest_nonce(&auth_data, &cdh1);
-        assert_eq!(nonce.len(), 32);
-
-        // Binding verification should succeed
         assert!(verify_app_attest_binding(&auth_data, &p256_pub, None, &nonce).is_ok());
 
-        // Binding verification with tampered public key should fail
         let mut tampered_p256 = p256_pub.clone();
         tampered_p256[5] ^= 0xff;
         assert!(verify_app_attest_binding(&auth_data, &tampered_p256, None, &nonce).is_err());
     }
 
     #[test]
-    fn test_auth_data_parsing() {
-        let mut auth_data_bytes = vec![0u8; 37 + 16 + 2 + 10];
+    fn test_auth_data_parsing_and_validation() {
+        let mut auth_data_bytes = vec![0u8; 87];
+        auth_data_bytes[32] = AUTH_DATA_FLAG_AT;
         auth_data_bytes[37..53].copy_from_slice(&AAGUID_APP_ATTEST_PROD);
-        auth_data_bytes[53..55].copy_from_slice(&10u16.to_be_bytes()); // cred len = 10
+        auth_data_bytes[53..55].copy_from_slice(&32u16.to_be_bytes());
 
         let parsed = ParsedAuthData::parse(&auth_data_bytes).unwrap();
         assert!(parsed.is_prod());
         assert!(!parsed.is_dev());
-        assert_eq!(parsed.credential_id.len(), 10);
+        assert_eq!(parsed.credential_id.len(), 32);
+        assert_eq!(
+            parsed.validate_for_attestation().unwrap(),
+            AppAttestEnvironment::Production
+        );
 
-        // Dev environment
         auth_data_bytes[37..53].copy_from_slice(&AAGUID_APP_ATTEST_DEV);
         let parsed_dev = ParsedAuthData::parse(&auth_data_bytes).unwrap();
         assert!(parsed_dev.is_dev());
-        assert!(!parsed_dev.is_prod());
+        assert_eq!(
+            parsed_dev.validate_for_attestation().unwrap(),
+            AppAttestEnvironment::Development
+        );
     }
 
     #[test]
-    fn test_envelope_roundtrip_and_verification() {
-        let p256_pub = vec![0x02; 33];
-        let mut auth_data = vec![0x55; 37 + 16 + 2 + 10];
-        auth_data[37..53].copy_from_slice(&AAGUID_APP_ATTEST_DEV);
-        auth_data[53..55].copy_from_slice(&10u16.to_be_bytes());
-        let cdh = compute_client_data_hash(&p256_pub, None);
-        let nonce = compute_app_attest_nonce(&auth_data, &cdh);
+    fn test_envelope_roundtrip_and_strict_nonce_extraction() {
+        let dsk_sk = p256::ecdsa::SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+        let dsk_p256_pub = dsk_sk
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        let dsk_mldsa_pub = vec![0x44u8; 1952];
 
-        let env = build_mock_app_attest_envelope(auth_data, &nonce, Some(vec![1, 2, 3]));
-        let encoded = env.encode().unwrap();
+        let encoded = build_test_app_attest_envelope(
+            &dsk_p256_pub,
+            &dsk_mldsa_pub,
+            TEST_APP_ATTEST_APP_ID,
+            AAGUID_APP_ATTEST_DEV,
+            1_700_000_000_000,
+            1_700_259_200_000,
+        )
+        .unwrap();
+
         let decoded = AppAttestEnvelope::parse(&encoded).unwrap();
+        assert_eq!(decoded.fmt, "apple-appattest");
+        assert_eq!(decoded.x5c.len(), 2);
 
-        assert_eq!(env.fmt, decoded.fmt);
-        assert_eq!(env.x5c.len(), decoded.x5c.len());
-        assert_eq!(env.auth_data, decoded.auth_data);
-        assert_eq!(env.receipt, decoded.receipt);
+        let nonce = extract_app_attest_nonce(&decoded.x5c[0]).unwrap();
+        assert!(verify_app_attest_binding(
+            &decoded.auth_data,
+            &dsk_p256_pub,
+            Some(&dsk_mldsa_pub),
+            &nonce
+        )
+        .is_ok());
 
-        // Verify envelope
-        let res = verify_app_attest_envelope(&decoded, &p256_pub, None, true);
-        assert!(res.is_ok());
+        assert!(
+            verify_app_attest_envelope(&decoded, &dsk_p256_pub, Some(&dsk_mldsa_pub), true).is_ok()
+        );
+        assert!(
+            verify_app_attest_envelope(&decoded, &dsk_p256_pub, Some(&dsk_mldsa_pub), false)
+                .is_err()
+        );
     }
 
     #[test]
     fn test_strict_auth_data_and_envelope_reject_truncation_duplicates_and_trailing() {
-        // 1. Truncated AAGUID (40 bytes)
         assert!(matches!(
             ParsedAuthData::parse(&[0u8; 40]),
             Err(AttestError::InvalidCertificate(_))
         ));
-        // 2. Truncated credentialIdLength (54 bytes)
         assert!(matches!(
             ParsedAuthData::parse(&[0u8; 54]),
             Err(AttestError::InvalidCertificate(_))
         ));
-        // 3. credentialIdLength exceeds remaining bytes
         let mut short_cred = vec![0u8; 37 + 16 + 2 + 4];
         short_cred[53..55].copy_from_slice(&10u16.to_be_bytes());
         assert!(matches!(
@@ -602,10 +879,12 @@ mod tests {
             Err(AttestError::InvalidCertificate(_))
         ));
 
-        // 4. Trailing bytes after AppAttestEnvelope CBOR
-        let mut auth_data = vec![0u8; 37 + 16 + 2 + 4];
-        auth_data[53..55].copy_from_slice(&4u16.to_be_bytes());
-        let env = build_mock_app_attest_envelope(auth_data.clone(), &[0x11; 32], None);
+        let env = AppAttestEnvelope {
+            fmt: "apple-appattest".into(),
+            x5c: vec![],
+            receipt: None,
+            auth_data: vec![0u8; 87],
+        };
         let mut with_trailing = env.encode().unwrap();
         with_trailing.extend_from_slice(&[0x00, 0x01]);
         assert!(matches!(
@@ -613,7 +892,6 @@ mod tests {
             Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Trailing bytes")
         ));
 
-        // 5. Duplicate outer key ("fmt") in AppAttestEnvelope CBOR
         let mut dup_outer = Vec::new();
         {
             let mut enc = minicbor::encode::Encoder::new(&mut dup_outer);
@@ -629,7 +907,7 @@ mod tests {
                 .unwrap()
                 .str("authData")
                 .unwrap()
-                .bytes(&auth_data)
+                .bytes(&[0u8; 87])
                 .unwrap();
         }
         assert!(matches!(
@@ -637,7 +915,6 @@ mod tests {
             Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Duplicate CBOR map key")
         ));
 
-        // 6. Duplicate inner attStmt key ("x5c")
         let mut dup_inner = Vec::new();
         {
             let mut enc = minicbor::encode::Encoder::new(&mut dup_inner);
@@ -649,7 +926,7 @@ mod tests {
                 .unwrap()
                 .str("authData")
                 .unwrap()
-                .bytes(&auth_data)
+                .bytes(&[0u8; 87])
                 .unwrap()
                 .str("attStmt")
                 .unwrap()
@@ -671,71 +948,50 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_nonce_success() {
-        let expected_nonce = [0x77u8; 32];
-        let cert = build_mock_app_attest_cert(&expected_nonce);
-        let extracted = extract_app_attest_nonce(&cert).unwrap();
-        assert_eq!(extracted, expected_nonce);
+    fn test_extract_nonce_rejects_non_x509_garbage() {
+        let mut fake = vec![0x30, 0x35];
+        fake.extend_from_slice(&[
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02,
+        ]);
+        fake.extend_from_slice(&[0x04, 0x20]);
+        fake.extend_from_slice(&[0x77u8; 32]);
+        assert!(matches!(
+            extract_app_attest_nonce(&fake),
+            Err(AttestError::InvalidCertificate(_))
+        ));
     }
 
     #[test]
-    fn test_extract_nonce_rejects_truncated_and_overflow_der_lengths() {
-        let oid_prefix = [
-            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02,
-        ];
+    fn test_cose_key_parser_valid_and_rejects_trailing() {
+        let sk = p256::ecdsa::SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+        let pt = sk.verifying_key().to_encoded_point(false);
+        let bytes = pt.as_bytes();
+        let mut x = [0u8; 32];
+        let mut y = [0u8; 32];
+        x.copy_from_slice(&bytes[1..33]);
+        y.copy_from_slice(&bytes[33..65]);
+        let mut cose = encode_cose_p256_public_key(&x, &y).unwrap();
+        let parsed = parse_cose_p256_uncompressed(&cose, false).unwrap();
+        assert_eq!(&parsed[..], bytes);
 
-        // Case 1: OID + [0x04, 0x7f, 0x01, 0x02] (short-form truncated length 127 on 2 remaining bytes)
-        let mut truncated_short = oid_prefix.to_vec();
-        truncated_short.extend_from_slice(&[0x04, 0x7f, 0x01, 0x02]);
-        assert!(matches!(
-            extract_app_attest_nonce(&truncated_short),
-            Err(AttestError::InvalidCertificate(_))
-        ));
-
-        // Case 2: OID + [0x04, 0x88, 0xFF*8, 0x00] (8-byte length > 4 / usize::MAX overflow)
-        let mut overflow_long = oid_prefix.to_vec();
-        overflow_long.extend_from_slice(&[0x04, 0x88]);
-        overflow_long.extend_from_slice(&[0xFF; 8]);
-        overflow_long.push(0x00);
-        assert!(matches!(
-            extract_app_attest_nonce(&overflow_long),
-            Err(AttestError::InvalidCertificate(_))
-        ));
-
-        // Case 3: OID + [0x04, 0x80, 0x01, 0x02] (indefinite DER length)
-        let mut indefinite_len = oid_prefix.to_vec();
-        indefinite_len.extend_from_slice(&[0x04, 0x80, 0x01, 0x02]);
-        assert!(matches!(
-            extract_app_attest_nonce(&indefinite_len),
-            Err(AttestError::InvalidCertificate(_))
-        ));
-
-        // Case 4: OID + [0x04, 0x84, 0xFF*4, 0x00] (max 4-byte DER length truncated)
-        let mut max_u32_len = oid_prefix.to_vec();
-        max_u32_len.extend_from_slice(&[0x04, 0x84, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
-        assert!(matches!(
-            extract_app_attest_nonce(&max_u32_len),
-            Err(AttestError::InvalidCertificate(_))
-        ));
+        cose.push(0x00);
+        assert!(parse_cose_p256_uncompressed(&cose, false).is_err());
     }
 
     #[test]
     fn test_app_attest_envelope_rejects_inflated_map_headers_without_oom() {
-        // 1. 9-byte outer CBOR map header claiming u64::MAX keys (0xBB + 8 * 0xFF)
         let u64_max_map = [0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         assert!(matches!(
             AppAttestEnvelope::parse(&u64_max_map),
             Err(AttestError::InvalidCertificate(_))
         ));
 
-        // 2. 5-byte outer CBOR map header claiming 0x2000_0000 keys
         let huge_u32_map = [0xBA, 0x20, 0x00, 0x00, 0x00];
         assert!(matches!(
             AppAttestEnvelope::parse(&huge_u32_map),
             Err(AttestError::InvalidCertificate(_))
         ));
 
-        // 3. Valid outer header with attStmt inner map claiming u64::MAX keys
         let mut crafted_inner = Vec::new();
         {
             let mut enc = minicbor::encode::Encoder::new(&mut crafted_inner);

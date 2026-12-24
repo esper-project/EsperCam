@@ -175,6 +175,7 @@ fn test_invariant_video_session_emits_telemetry_blind_leaf0() {
         VerifyOptions {
             allow_test_roots: true,
             verify_redacted: false,
+            allowed_app_ids: vec![],
         },
         None,
     );

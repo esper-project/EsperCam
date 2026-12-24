@@ -1,11 +1,11 @@
 # ADR-009: Software Mock Signer and Esper Test Root CA for Simulator and CI
 
-- **Status:** Accepted (Partial)
+- **Status:** Accepted
 - **Date:** 2026-11-05
 - **Applies to:** `crates/esper-attest`, `crates/esper-l2`, `crates/esper-ffi`, CI pipelines
 
 > [!NOTE]
-> **Implementation Status:** Software mock signing (`crates/esper-l2/src/signer.rs`) and mock test-root gating (`--allow-test-roots` in `crates/esper-attest/src/trust_store.rs`) are implemented. Currently `trust_store.rs` identifies mock certificates via `cert_type = 0 / 255` or `"ESPER-MOCK"` / `"MOCK"` byte prefixes and fails closed on unverified production certificate types (`1, 2, 3, 16`) until full Apple App Attestation Root CA X.509 chain verification is implemented.
+> **Implementation Status:** Software mock signing (`crates/esper-l2/src/signer.rs`), mock test-root gating (`--allow-test-roots` in `crates/esper-attest/src/trust_store.rs`), and deterministic Test App Attest & TSA PKIs are implemented. Production Apple App Attestation Root CA X.509 chain verification is implemented per [ADR-014](./ADR-014-apple-app-attest-chain-and-appid-pinning.md).
 
 ---
 

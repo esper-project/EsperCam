@@ -1,4 +1,5 @@
-use crate::app_attest::{AppAttestEnvelope, ParsedAuthData};
+use crate::app_attest::{verify_app_attest_object, AppAttestEnvironment};
+use crate::app_attest_roots::AppAttestTrustStore;
 use crate::error::AttestError;
 use crate::tsa_roots::TsaTrustStore;
 use crate::types::{HardwareTrustRoot, IdentityMode, PqProtection, TrustVerification};
@@ -6,11 +7,13 @@ use esper_types::{
     CRYPTO_SUITE_P256_SE_MLDSA, CRYPTO_SUITE_P256_SW_MLDSA, PROFILE_ANONYMOUS, PROFILE_STANDARD,
 };
 
-/// Trust Store holding validated hardware and RFC 3161 TSA roots and policy flags.
+/// Trust Store holding validated hardware, Apple App Attest, and RFC 3161 TSA roots
+/// and policy flags.
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     pub allow_test_roots: bool,
     tsa_roots: TsaTrustStore,
+    app_attest_roots: AppAttestTrustStore,
 }
 
 impl TrustStore {
@@ -18,6 +21,7 @@ impl TrustStore {
         Self {
             allow_test_roots,
             tsa_roots: TsaTrustStore::for_policy(allow_test_roots),
+            app_attest_roots: AppAttestTrustStore::for_policy(allow_test_roots),
         }
     }
 
@@ -39,32 +43,84 @@ impl TrustStore {
         Ok(self)
     }
 
+    /// Pins an additional Apple App Attest App ID (`"<TeamID>.<BundleID>"`).
+    pub fn with_allowed_app_id(mut self, app_id: &str) -> Self {
+        self.app_attest_roots = self.app_attest_roots.with_allowed_app_id(app_id);
+        self
+    }
+
+    /// Pins an additional Apple App Attest 32-byte `rpIdHash`.
+    pub fn with_allowed_rp_id_hash(mut self, rp_id_hash: [u8; 32]) -> Self {
+        self.app_attest_roots = self.app_attest_roots.with_allowed_rp_id_hash(rp_id_hash);
+        self
+    }
+
+    /// Adds a custom trusted App Attest root CA certificate in DER format.
+    pub fn with_extra_app_attest_root_der(mut self, cert_der: &[u8]) -> Result<Self, AttestError> {
+        self.app_attest_roots = self.app_attest_roots.with_extra_root_der(cert_der)?;
+        Ok(self)
+    }
+
+    /// Adds one or more custom trusted App Attest root CA certificates from PEM or DER bytes.
+    pub fn with_extra_app_attest_root_bytes(mut self, bytes: &[u8]) -> Result<Self, AttestError> {
+        self.app_attest_roots = self.app_attest_roots.with_extra_root_bytes(bytes)?;
+        Ok(self)
+    }
+
     pub fn tsa_roots(&self) -> &TsaTrustStore {
         &self.tsa_roots
     }
 
-    /// Validates the signer certificate and determines the root of trust, identity mode,
-    /// and post-quantum protection level.
+    pub fn app_attest_roots(&self) -> &AppAttestTrustStore {
+        &self.app_attest_roots
+    }
+
+    /// Validates the signer certificate without a capture timestamp bound.
     ///
-    /// # Current Implementation Behavior
-    /// - Software mock certificates (`cert_type = 0` or `255`, or `ESPER-MOCK`/`MOCK` prefix)
-    ///   are permitted only when `allow_test_roots` is `true`.
-    /// - `cert_type = 1` (Apple App Attest) parses the CBOR envelope and `authData` and rejects
-    ///   development AAGUIDs when `allow_test_roots` is `false`. Because Apple App Attestation Root
-    ///   CA X.509 signature-chain verification and hardware public-key nonce binding are not yet
-    ///   implemented, `cert_type = 1` fails closed when `allow_test_roots` is `false`, and
-    ///   returns `HardwareTrustRoot::UnknownUntrusted` when `allow_test_roots` is `true`.
-    /// - `cert_type = 2`, `3`, and `16` always fail closed (unless matched as explicit mock test
-    ///   certificates above) until their cryptographic chain verification is implemented.
+    /// Prefer [`Self::validate_signer_cert_at_time`] when verifying a session anchor so
+    /// `credCert.notBefore <= capture_start_unix_ms + 60s` is enforced.
     pub fn validate_signer_cert(
         &self,
         profile_id: u32,
         crypto_suite_id: u32,
         cert_type: u32,
         cert_bytes: &[u8],
-        _hardware_pubkeys: &[u8],
+        hardware_pubkeys: &[u8],
     ) -> Result<TrustVerification, AttestError> {
-        // Identity Mode check
+        self.validate_signer_cert_at_time(
+            profile_id,
+            crypto_suite_id,
+            cert_type,
+            cert_bytes,
+            hardware_pubkeys,
+            None,
+        )
+    }
+
+    /// Validates the signer certificate and determines the root of trust, identity mode,
+    /// and post-quantum protection level.
+    ///
+    /// # Behavior
+    /// - Software mock certificates (`cert_type = 0` or `255`, or `ESPER-MOCK`/`MOCK` prefix
+    ///   on known Esper cert types) are permitted only when `allow_test_roots` is `true` and
+    ///   return [`HardwareTrustRoot::SoftwareMockRoot`].
+    /// - Non-mock `cert_type = 1` (Apple App Attest) always executes full 9-step verification
+    ///   via [`verify_app_attest_object`]: X.509 chain to pinned Apple App Attestation Root CA
+    ///   (or deterministic test root when `allow_test_roots` is `true`), strict ASN.1 DER nonce
+    ///   extension (`1.2.840.113635.100.8.2`), `ESPER-v1-DSK-BIND` binding to `hardware_pubkeys`,
+    ///   `credCert` public key hash match against `credentialId`, COSE EC2 P-256 match,
+    ///   `signCount == 0`, `AT` flag, AAGUID policy, and `rpIdHash` pinning.
+    /// - `cert_type = 2`, `3`, and `16` always fail closed (unless matched as explicit mock test
+    ///   certificates above) until their cryptographic chain verification is implemented.
+    pub fn validate_signer_cert_at_time(
+        &self,
+        profile_id: u32,
+        crypto_suite_id: u32,
+        cert_type: u32,
+        cert_bytes: &[u8],
+        hardware_pubkeys: &[u8],
+        capture_time_unix_ms: Option<u64>,
+    ) -> Result<TrustVerification, AttestError> {
         let identity_mode = match profile_id {
             PROFILE_STANDARD => IdentityMode::DeviceCertVerified,
             PROFILE_ANONYMOUS => IdentityMode::BlindHardwareBatchVerified,
@@ -75,7 +131,6 @@ impl TrustStore {
             }
         };
 
-        // Determine PQ protection level (Esper v1 requires hybrid ML-DSA-65 suites 0x0001 or 0x0002)
         let pq_protection = match crypto_suite_id {
             CRYPTO_SUITE_P256_SW_MLDSA => PqProtection::Software,
             CRYPTO_SUITE_P256_SE_MLDSA => PqProtection::Hardware,
@@ -86,9 +141,6 @@ impl TrustStore {
             }
         };
 
-        // Mock test certificates: cert_type 0 / 255, or known Esper cert_types (1, 2, 3, 16)
-        // carrying an explicit "ESPER-MOCK"/"MOCK" test prefix (strictly rejected unless
-        // allow_test_roots is true, and never accepted for arbitrary unknown cert_types).
         let is_known_cert_type = matches!(cert_type, 0 | 1 | 2 | 3 | 16 | 255);
         let is_mock = cert_type == 0
             || cert_type == 255
@@ -109,42 +161,26 @@ impl TrustStore {
             });
         }
 
-        // Certificate validation paths (fail closed until full cryptographic chain verification is implemented)
         match cert_type {
             1 => {
-                // Apple App Attest (fail-closed)
-                if cert_bytes.is_empty() {
-                    return Err(AttestError::UntrustedRoot(
-                        "Missing or empty Apple App Attest certificate".into(),
-                    ));
-                }
+                let verified = verify_app_attest_object(
+                    cert_bytes,
+                    hardware_pubkeys,
+                    &self.app_attest_roots,
+                    self.allow_test_roots,
+                    capture_time_unix_ms,
+                )?;
 
-                // Must parse as valid AppAttestEnvelope
-                let env = AppAttestEnvelope::parse(cert_bytes).map_err(|e| {
-                    AttestError::InvalidCertificate(format!("Malformed App Attest envelope: {e:?}"))
-                })?;
-
-                // Parse authenticator data
-                let auth = ParsedAuthData::parse(&env.auth_data).map_err(|e| {
-                    AttestError::InvalidCertificate(format!(
-                        "Malformed authData in App Attest envelope: {e:?}"
-                    ))
-                })?;
-
-                if auth.is_dev() && !self.allow_test_roots {
-                    return Err(AttestError::UntrustedRoot(
-                        "App Attest development environment rejected (use --allow-test-roots to permit)".into(),
-                    ));
-                }
-
-                if !self.allow_test_roots {
-                    return Err(AttestError::UntrustedRoot(
-                        "Apple App Attest X.509 certificate-chain verification is not yet implemented (use --allow-test-roots for local development)".into(),
-                    ));
-                }
+                let hardware_trust_root = if verified.used_test_root {
+                    HardwareTrustRoot::SoftwareMockRoot
+                } else if verified.environment == AppAttestEnvironment::Production {
+                    HardwareTrustRoot::AppleSepAttested
+                } else {
+                    HardwareTrustRoot::AppleSepDevAttested
+                };
 
                 Ok(TrustVerification {
-                    hardware_trust_root: HardwareTrustRoot::UnknownUntrusted,
+                    hardware_trust_root,
                     identity_mode,
                     pq_protection,
                 })
@@ -162,66 +198,59 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_attest::{
-        build_mock_app_attest_envelope, AAGUID_APP_ATTEST_DEV, AAGUID_APP_ATTEST_PROD,
+    use crate::app_attest::{AAGUID_APP_ATTEST_DEV, AAGUID_APP_ATTEST_PROD};
+    use crate::app_attest_roots::{
+        build_test_app_attest_envelope, test_app_attest_root_cert_der, TEST_APP_ATTEST_APP_ID,
     };
 
-    fn make_test_envelope_cbor(aaguid: [u8; 16]) -> Vec<u8> {
-        let mut auth_data = vec![0u8; 37 + 16 + 2 + 10];
-        auth_data[37..53].copy_from_slice(&aaguid);
-        auth_data[53..55].copy_from_slice(&10u16.to_be_bytes()); // cred_len = 10
-        let nonce = [0x5au8; 32];
-        let env = build_mock_app_attest_envelope(auth_data, &nonce, None);
-        env.encode()
-            .expect("Failed to encode mock AppAttestEnvelope")
+    fn make_dsk_pubkeys(seed_byte: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let sk = p256::ecdsa::SigningKey::from_slice(&[seed_byte; 32]).unwrap();
+        let p256_pub = sk
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        let mldsa_pub = vec![seed_byte.wrapping_add(1); 1952];
+        let mut bundle = p256_pub.clone();
+        bundle.extend_from_slice(&mldsa_pub);
+        (p256_pub, mldsa_pub, bundle)
     }
 
     #[test]
     fn test_empty_cert_bytes_rejected_in_trust_store() {
-        let store_strict = TrustStore::new(false);
-        let res = store_strict.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1, // Apple App Attest
-            &[],
-            b"pubkey",
-        );
-        match res {
-            Err(AttestError::UntrustedRoot(msg)) => {
-                assert!(msg.contains("Missing or empty Apple App Attest certificate"));
-            }
-            other => panic!("Expected Err(UntrustedRoot), got: {:?}", other),
-        }
-
-        // Even with allow_test_roots = true, empty cert must be rejected
-        let store_dev = TrustStore::new(true);
-        let res_dev = store_dev.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            &[],
-            b"pubkey",
-        );
-        match res_dev {
-            Err(AttestError::UntrustedRoot(msg)) => {
-                assert!(msg.contains("Missing or empty Apple App Attest certificate"));
-            }
-            other => panic!("Expected Err(UntrustedRoot), got: {:?}", other),
+        let (_, _, hw_pubkeys) = make_dsk_pubkeys(0x11);
+        for allow_test in [false, true] {
+            let store = TrustStore::new(allow_test);
+            let res = store.validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                1,
+                &[],
+                &hw_pubkeys,
+            );
+            assert!(
+                matches!(res, Err(AttestError::UntrustedRoot(ref msg)) if msg.contains("Missing or empty Apple App Attest certificate")),
+                "allow_test={allow_test}: got {res:?}"
+            );
         }
     }
 
     #[test]
     fn test_unsupported_suite_0_and_3_rejected_fail_closed() {
+        let (p256_pub, mldsa_pub, hw_pubkeys) = make_dsk_pubkeys(0x22);
         let store = TrustStore::new(true);
-        let prod_cbor = make_test_envelope_cbor(AAGUID_APP_ATTEST_PROD);
+        let cbor = build_test_app_attest_envelope(
+            &p256_pub,
+            &mldsa_pub,
+            TEST_APP_ATTEST_APP_ID,
+            AAGUID_APP_ATTEST_PROD,
+            1_700_000_000_000,
+            1_700_259_200_000,
+        )
+        .unwrap();
         for invalid_suite in [0u32, 3u32] {
-            let res = store.validate_signer_cert(
-                PROFILE_STANDARD,
-                invalid_suite,
-                1,
-                &prod_cbor,
-                b"pubkey",
-            );
+            let res =
+                store.validate_signer_cert(PROFILE_STANDARD, invalid_suite, 1, &cbor, &hw_pubkeys);
             assert!(
                 matches!(res, Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Unsupported crypto_suite_id")),
                 "Suite {invalid_suite} must fail closed, got {res:?}"
@@ -231,110 +260,120 @@ mod tests {
 
     #[test]
     fn test_malformed_envelope_bytes_rejected() {
+        let (_, _, hw_pubkeys) = make_dsk_pubkeys(0x33);
         let store = TrustStore::new(false);
         let res = store.validate_signer_cert(
             PROFILE_STANDARD,
             CRYPTO_SUITE_P256_SW_MLDSA,
             1,
             b"NOT_A_VALID_CBOR_ENVELOPE",
-            b"pubkey",
-        );
-        match res {
-            Err(AttestError::InvalidCertificate(msg)) => {
-                assert!(msg.contains("Malformed App Attest envelope"));
-            }
-            other => panic!("Expected Err(InvalidCertificate), got: {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_malformed_auth_data_in_envelope_rejected() {
-        let store = TrustStore::new(false);
-        // Valid envelope but truncated auth_data (< 37 bytes)
-        let nonce = [0x5au8; 32];
-        let env = build_mock_app_attest_envelope(vec![0u8; 10], &nonce, None);
-        let env_cbor = env.encode().expect("encode");
-        let res = store.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            &env_cbor,
-            b"pubkey",
-        );
-        match res {
-            Err(AttestError::InvalidCertificate(msg)) => {
-                assert!(msg.contains("Malformed authData in App Attest envelope"));
-            }
-            other => panic!("Expected Err(InvalidCertificate), got: {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_app_attest_dev_environment_rejected_without_allow_test_roots() {
-        let store = TrustStore::new(false);
-        let dev_cbor = make_test_envelope_cbor(AAGUID_APP_ATTEST_DEV);
-
-        let res = store.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            &dev_cbor,
-            b"pubkey",
-        );
-        match res {
-            Err(AttestError::UntrustedRoot(msg)) => {
-                assert!(msg.contains("App Attest development environment rejected"));
-            }
-            other => panic!("Expected Err(UntrustedRoot), got: {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_app_attest_dev_environment_permitted_with_allow_test_roots() {
-        let store = TrustStore::new(true);
-        let dev_cbor = make_test_envelope_cbor(AAGUID_APP_ATTEST_DEV);
-
-        let res = store.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            &dev_cbor,
-            b"pubkey",
-        );
-        assert!(res.is_ok());
-        let ver = res.unwrap();
-        assert_eq!(ver.hardware_trust_root, HardwareTrustRoot::UnknownUntrusted);
-    }
-
-    #[test]
-    fn test_app_attest_prod_environment_fails_closed_without_x509_verification() {
-        let store_strict = TrustStore::new(false);
-        let prod_cbor = make_test_envelope_cbor(AAGUID_APP_ATTEST_PROD);
-
-        let res = store_strict.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            &prod_cbor,
-            b"pubkey",
+            &hw_pubkeys,
         );
         assert!(
-            matches!(res, Err(AttestError::UntrustedRoot(ref msg)) if msg.contains("X.509")),
-            "Strict store must fail closed without X.509 verification, got {res:?}"
+            matches!(res, Err(AttestError::InvalidCertificate(ref msg)) if msg.contains("Malformed App Attest envelope"))
+        );
+    }
+
+    #[test]
+    fn test_app_attest_dev_and_prod_policy_mapping() {
+        let (p256_pub, mldsa_pub, hw_pubkeys) = make_dsk_pubkeys(0x44);
+        let dev_cbor = build_test_app_attest_envelope(
+            &p256_pub,
+            &mldsa_pub,
+            TEST_APP_ATTEST_APP_ID,
+            AAGUID_APP_ATTEST_DEV,
+            1_700_000_000_000,
+            1_700_259_200_000,
+        )
+        .unwrap();
+        let prod_cbor = build_test_app_attest_envelope(
+            &p256_pub,
+            &mldsa_pub,
+            TEST_APP_ATTEST_APP_ID,
+            AAGUID_APP_ATTEST_PROD,
+            1_700_000_000_000,
+            1_700_259_200_000,
+        )
+        .unwrap();
+
+        // Strict store rejects test root for both DEV and PROD envelopes
+        let strict = TrustStore::production();
+        assert!(matches!(
+            strict.validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                1,
+                &dev_cbor,
+                &hw_pubkeys
+            ),
+            Err(AttestError::UntrustedRoot(ref msg)) if msg.contains("development environment rejected")
+        ));
+        assert!(matches!(
+            strict.validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                1,
+                &prod_cbor,
+                &hw_pubkeys
+            ),
+            Err(AttestError::UntrustedRoot(_))
+        ));
+
+        // Dev store verifies test PKI and marks SOFTWARE_MOCK_ROOT
+        let dev_store = TrustStore::with_test_roots();
+        let ver_dev = dev_store
+            .validate_signer_cert(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SW_MLDSA,
+                1,
+                &dev_cbor,
+                &hw_pubkeys,
+            )
+            .unwrap();
+        assert_eq!(
+            ver_dev.hardware_trust_root,
+            HardwareTrustRoot::SoftwareMockRoot
         );
 
-        let store_dev = TrustStore::new(true);
-        let res_dev = store_dev.validate_signer_cert(
-            PROFILE_STANDARD,
-            CRYPTO_SUITE_P256_SW_MLDSA,
-            1,
-            &prod_cbor,
-            b"pubkey",
-        );
-        assert!(res_dev.is_ok());
+        // When root is registered as a production anchor + App ID pinned,
+        // PROD yields APPLE_SEP_ATTESTED and DEV yields APPLE_SEP_DEV_ATTESTED (when allowed).
+        let custom_prod = TrustStore::production()
+            .with_extra_app_attest_root_der(&test_app_attest_root_cert_der())
+            .unwrap()
+            .with_allowed_app_id(TEST_APP_ATTEST_APP_ID);
+        let ver_prod = custom_prod
+            .validate_signer_cert_at_time(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SE_MLDSA,
+                1,
+                &prod_cbor,
+                &hw_pubkeys,
+                Some(1_700_000_000_000),
+            )
+            .unwrap();
         assert_eq!(
-            res_dev.unwrap().hardware_trust_root,
-            HardwareTrustRoot::UnknownUntrusted
+            ver_prod.hardware_trust_root,
+            HardwareTrustRoot::AppleSepAttested
+        );
+        assert_eq!(ver_prod.pq_protection, PqProtection::Hardware);
+
+        let custom_dev_allowed = TrustStore::with_test_roots()
+            .with_extra_app_attest_root_der(&test_app_attest_root_cert_der())
+            .unwrap()
+            .with_allowed_app_id(TEST_APP_ATTEST_APP_ID);
+        let ver_sep_dev = custom_dev_allowed
+            .validate_signer_cert_at_time(
+                PROFILE_STANDARD,
+                CRYPTO_SUITE_P256_SE_MLDSA,
+                1,
+                &dev_cbor,
+                &hw_pubkeys,
+                Some(1_700_000_000_000),
+            )
+            .unwrap();
+        assert_eq!(
+            ver_sep_dev.hardware_trust_root,
+            HardwareTrustRoot::AppleSepDevAttested
         );
     }
 

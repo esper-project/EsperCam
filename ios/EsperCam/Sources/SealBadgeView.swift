@@ -141,6 +141,7 @@ public struct EsperVerificationSummary {
     public let primaryLabel: String
     public let isRedacted: Bool
     public let isTestRoot: Bool
+    public let trustRootBadgeLabel: String
     public let tMinSourceLabel: String
     public let tMinVerifiedOffline: Bool
     public let tMaxSource: String?
@@ -166,6 +167,13 @@ public struct EsperVerificationSummary {
             || report.hardwareTrustRoot.contains("UNTRUSTED")
             || report.hardwareTrustRoot.contains("UNKNOWN")
         self.isTestRoot = isTest
+        if report.hardwareTrustRoot == "APPLE_SEP_DEV_ATTESTED" {
+            self.trustRootBadgeLabel = "Apple Sandbox Dev Build"
+        } else if report.hardwareTrustRoot == "SOFTWARE_MOCK_ROOT" {
+            self.trustRootBadgeLabel = "Simulator / Test Mock Key"
+        } else {
+            self.trustRootBadgeLabel = "Dev / Unverified Key"
+        }
         self.isRedacted = report.isVerifiedRedactedExact
 
         var parsedSessionEval: EsperSessionTelemetryEvaluationInfo?
@@ -331,11 +339,11 @@ public struct SealBadgeView: View {
                         .lineLimit(1)
 
                     if summary.isRedacted && summary.isTestRoot && summary.sealState != .unverified {
-                        Text("Redacted • Dev / Unverified Key")
+                        Text("Redacted • \(summary.trustRootBadgeLabel)")
                             .font(.caption2)
                             .foregroundColor(.orange.opacity(0.95))
                     } else if summary.isTestRoot && summary.sealState != .unverified {
-                        Text("Dev / Unverified Key • Tap for Layer 1/2 proof")
+                        Text("\(summary.trustRootBadgeLabel) • Tap for Layer 1/2 proof")
                             .font(.caption2)
                             .foregroundColor(.orange.opacity(0.95))
                     } else if summary.isRedacted && summary.sealState != .unverified {

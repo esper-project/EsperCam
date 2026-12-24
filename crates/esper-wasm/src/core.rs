@@ -5,7 +5,7 @@
 
 use esper_jpeg::{compute_disjoint_grid_mcus, parse_frame_header};
 use esper_redact::{redact_jpeg_tiles, TileId};
-use esper_verify::verify_session;
+use esper_verify::{verify_session, verify_session_with_app_ids};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -39,6 +39,17 @@ pub struct JpegTileGrid {
 /// Verifies an `.mp4` or `.jpg` capture offline and returns a serialized `VerificationReport` JSON string.
 pub fn verify_media_json(bytes: &[u8], allow_test_roots: bool) -> String {
     let report = verify_session(bytes, allow_test_roots);
+    serde_json::to_string(&report)
+        .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string())
+}
+
+/// Verifies an `.mp4` or `.jpg` capture offline with optional extra allowed Apple App Attest App IDs.
+pub fn verify_media_json_with_app_ids(
+    bytes: &[u8],
+    allow_test_roots: bool,
+    allowed_app_ids: &[String],
+) -> String {
+    let report = verify_session_with_app_ids(bytes, allow_test_roots, allowed_app_ids);
     serde_json::to_string(&report)
         .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string())
 }

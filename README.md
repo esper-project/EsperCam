@@ -13,7 +13,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 
 > **Status: Experimental / Pre-Audit (`0.1.0`, wire format `Esper v1`)**
 >
-> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, offline RFC 3161 CMS timestamp verification, redaction, and Layer 1 telemetry are implemented and tested, while Apple App Attest X.509 chain verification remains incomplete in `crates/esper-attest`. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
+> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, Apple App Attest X.509 chain and nonce-binding verification, offline RFC 3161 CMS timestamp verification, redaction, and Layer 1 telemetry are implemented and tested; live on-device validation of Apple-issued App Attest captures on physical iPhones remains separate from automated CI. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
 
 ---
 
@@ -29,7 +29,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 26 negative tamper vectors (`test-vectors/v1/`) |
 | Browser showcase & WASM verifier (`esper-wasm`, `web/`) | Implemented | Static GitHub Pages showcase & client-side WebAssembly verifier/redactor ([live demo](https://esper-project.github.io/EsperCam/)) |
 | iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
-| Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
+| Apple App Attest root chain & nonce binding (`esper-attest`) | Implemented | Pure-Rust 9-step X.509 chain check against pinned Apple App Attestation Root CA (`secp384r1`), strict DER OID `1.2.840.113635.100.8.2` nonce + `ESPER-v1-DSK-BIND` binding, `credentialId`/COSE P-256 check, `signCount == 0`, `AT` flag, archival `credCert.notBefore` validity, and hashed `rpIdHash` pinning ([ADR-014](./docs/adr/ADR-014-apple-app-attest-chain-and-appid-pinning.md)); live iPhone testing pending |
 | RFC 3161 TSA verification (`esper-attest`) | Implemented | Pure-Rust offline CMS `SignedData`, RFC 5816 `ESSCertIDv2`, X.509 chain verification against bundled public TSA roots (`--tsa-root` for custom anchors), `Final_Chain_Hash` `MessageImprint` binding, and RFC 9881/9882 `ML-DSA-44`/`65`/`87` support (`verified_offline`, `tsa_pq_protected`); Profile 2 Roughtime remains unimplemented |
 | Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |
 | Android capture client | Planned | See Planned Work below; embedded Linux clients are deferred beyond `v1.0` |

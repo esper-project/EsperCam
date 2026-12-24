@@ -179,6 +179,7 @@
       "type": "string",
       "enum": [
         "APPLE_SEP_ATTESTED",
+        "APPLE_SEP_DEV_ATTESTED",
         "ANDROID_STRONGBOX_ATTESTED",
         "ANDROID_TEE_ATTESTED",
         "DEDICATED_TPM_ATTESTED",

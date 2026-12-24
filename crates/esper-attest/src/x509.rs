@@ -21,6 +21,8 @@ use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsag
 use x509_cert::time::Time;
 use x509_cert::Certificate;
 
+use crate::time::MAX_DEVICE_CLOCK_SKEW_MS;
+
 // Hash OIDs (NIST CSOR)
 pub const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 pub const OID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
@@ -62,6 +64,9 @@ pub const OID_ANY_EXTENDED_KEY_USAGE: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("2.5.29.37.0");
 pub const OID_KP_TIME_STAMPING: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
+/// Apple App Attest nonce extension OID (`1.2.840.113635.100.8.2`).
+pub const OID_APPLE_APP_ATTEST_NONCE: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113635.100.8.2");
 
 const MIN_RSA_BITS: usize = 2048;
 const MAX_CHAIN_DEPTH: usize = 6;
@@ -74,6 +79,17 @@ pub struct VerifiedTsaChain {
     pub root_subject: String,
     pub used_test_root: bool,
     pub all_links_pq: bool,
+}
+
+/// Verified Apple App Attest X.509 certificate chain (`credCert -> intermediate(s) -> root`).
+#[derive(Debug, Clone)]
+pub struct VerifiedAppAttestChain {
+    pub leaf_cert: Certificate,
+    pub leaf_uncompressed_pubkey: [u8; 65],
+    pub cred_not_before_ms: u64,
+    pub cred_not_after_ms: u64,
+    pub root_subject: String,
+    pub used_test_root: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,6 +620,7 @@ pub fn verify_tsa_cert_chain(
         &prod_roots,
         false,
         eval_time_unix_ms,
+        true,
     ) {
         return Ok(verified);
     }
@@ -615,6 +632,7 @@ pub fn verify_tsa_cert_chain(
             &test_roots,
             true,
             eval_time_unix_ms,
+            true,
         ) {
             return Ok(verified);
         }
@@ -626,6 +644,212 @@ pub fn verify_tsa_cert_chain(
     )))
 }
 
+/// Validates an Apple App Attest `x5c` certificate chain (`credCert`, intermediate CA(s)) up to
+/// a pinned trust anchor.
+///
+/// Archival offline validity rules:
+/// - Asserts `credCert.notBefore < credCert.notAfter`.
+/// - When `capture_time_unix_ms` is provided, asserts `credCert.notBefore <= capture_time + 60s`
+///   (captures cannot predate hardware enrollment). Captures taken after `credCert.notAfter`
+///   remain valid because Apple issues ~72h leaf certs for online submission while EsperCam
+///   enrolls persistent Secure Enclave keys for offline capture.
+/// - Evaluates intermediate CA and Root CA validity windows at `credCert.notBefore`.
+pub fn verify_app_attest_cert_chain(
+    x5c: &[Vec<u8>],
+    roots: &[(&Certificate, bool /* is_test_root */)],
+    capture_time_unix_ms: Option<u64>,
+) -> Result<VerifiedAppAttestChain, AttestError> {
+    if x5c.len() < 2 {
+        return Err(AttestError::InvalidCertificate(format!(
+            "App Attest x5c must contain at least 2 certificates (leaf + intermediate), got {}",
+            x5c.len()
+        )));
+    }
+    if x5c.len() > MAX_CHAIN_DEPTH {
+        return Err(AttestError::InvalidCertificate(format!(
+            "App Attest x5c exceeds maximum chain depth ({MAX_CHAIN_DEPTH}): {}",
+            x5c.len()
+        )));
+    }
+
+    let mut certs = Vec::with_capacity(x5c.len());
+    for (idx, raw) in x5c.iter().enumerate() {
+        let cert = Certificate::from_der(raw).map_err(|e| {
+            AttestError::InvalidCertificate(format!("Malformed DER certificate at x5c[{idx}]: {e}"))
+        })?;
+        certs.push(cert);
+    }
+
+    let leaf = certs[0].clone();
+    let intermediates = &certs[1..];
+    let (cred_not_before_ms, cred_not_after_ms, leaf_uncompressed_pubkey) =
+        validate_app_attest_leaf_constraints(&leaf, capture_time_unix_ms)?;
+
+    let leaf_der = x5c[0].as_slice();
+    let prod_roots: Vec<&Certificate> = roots
+        .iter()
+        .filter(|&&(_, is_test)| !is_test)
+        .map(|&(r, _)| r)
+        .collect();
+    let test_roots: Vec<&Certificate> = roots
+        .iter()
+        .filter(|&&(_, is_test)| is_test)
+        .map(|&(r, _)| r)
+        .collect();
+
+    if let Some(verified) = search_chain_dfs(
+        &leaf,
+        leaf_der,
+        intermediates,
+        &prod_roots,
+        false,
+        cred_not_before_ms,
+        false,
+    ) {
+        return Ok(VerifiedAppAttestChain {
+            leaf_cert: leaf,
+            leaf_uncompressed_pubkey,
+            cred_not_before_ms,
+            cred_not_after_ms,
+            root_subject: verified.root_subject,
+            used_test_root: false,
+        });
+    }
+    if !test_roots.is_empty() {
+        if let Some(verified) = search_chain_dfs(
+            &leaf,
+            leaf_der,
+            intermediates,
+            &test_roots,
+            true,
+            cred_not_before_ms,
+            false,
+        ) {
+            return Ok(VerifiedAppAttestChain {
+                leaf_cert: leaf,
+                leaf_uncompressed_pubkey,
+                cred_not_before_ms,
+                cred_not_after_ms,
+                root_subject: verified.root_subject,
+                used_test_root: true,
+            });
+        }
+    }
+
+    Err(AttestError::UntrustedRoot(format!(
+        "Unable to build verified Apple App Attest certificate chain from '{}' to a trusted root",
+        leaf.tbs_certificate.subject
+    )))
+}
+
+fn validate_app_attest_leaf_constraints(
+    leaf: &Certificate,
+    capture_time_unix_ms: Option<u64>,
+) -> Result<(u64, u64, [u8; 65]), AttestError> {
+    let (not_before_ms, _) = x509_time_to_unix_ms(&leaf.tbs_certificate.validity.not_before)?;
+    let (not_after_ms, _) = x509_time_to_unix_ms(&leaf.tbs_certificate.validity.not_after)?;
+    if not_before_ms >= not_after_ms {
+        return Err(AttestError::InvalidCertificate(
+            "App Attest credCert validity notBefore must precede notAfter".into(),
+        ));
+    }
+    if let Some(cap_ms) = capture_time_unix_ms {
+        if not_before_ms > cap_ms.saturating_add(MAX_DEVICE_CLOCK_SKEW_MS) {
+            return Err(AttestError::CertificateExpired);
+        }
+    }
+
+    let exts = leaf.tbs_certificate.extensions.as_deref().ok_or_else(|| {
+        AttestError::InvalidCertificate("App Attest credCert missing X.509 extensions".into())
+    })?;
+    validate_extensions_hygiene(
+        exts,
+        &[
+            OID_BASIC_CONSTRAINTS,
+            OID_KEY_USAGE,
+            OID_APPLE_APP_ATTEST_NONCE,
+        ],
+    )?;
+
+    if let Some(bc_ext) = exts.iter().find(|e| e.extn_id == OID_BASIC_CONSTRAINTS) {
+        let bc = BasicConstraints::from_der(bc_ext.extn_value.as_bytes()).map_err(|e| {
+            AttestError::InvalidCertificate(format!("Malformed BasicConstraints: {e}"))
+        })?;
+        if bc.ca {
+            return Err(AttestError::InvalidCertificate(
+                "App Attest credCert must not have BasicConstraints cA=TRUE".into(),
+            ));
+        }
+    }
+
+    if let Some(ku_ext) = exts.iter().find(|e| e.extn_id == OID_KEY_USAGE) {
+        let ku = KeyUsage::from_der(ku_ext.extn_value.as_bytes())
+            .map_err(|e| AttestError::InvalidCertificate(format!("Malformed KeyUsage: {e}")))?;
+        if ku.0.contains(KeyUsages::KeyCertSign) || ku.0.contains(KeyUsages::CRLSign) {
+            return Err(AttestError::InvalidCertificate(
+                "App Attest credCert KeyUsage must not permit keyCertSign or cRLSign".into(),
+            ));
+        }
+        if !ku.0.contains(KeyUsages::DigitalSignature) {
+            return Err(AttestError::InvalidCertificate(
+                "App Attest credCert KeyUsage lacks digitalSignature".into(),
+            ));
+        }
+    }
+
+    let spki = &leaf.tbs_certificate.subject_public_key_info;
+    if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
+        return Err(AttestError::InvalidCertificate(format!(
+            "App Attest credCert SPKI must be EC public key, got {}",
+            spki.algorithm.oid
+        )));
+    }
+    let curve_oid = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|any| any.decode_as::<ObjectIdentifier>().ok())
+        .ok_or_else(|| {
+            AttestError::InvalidCertificate("App Attest credCert missing EC curve OID".into())
+        })?;
+    if curve_oid != OID_SECP256R1 {
+        return Err(AttestError::InvalidCertificate(format!(
+            "App Attest credCert must use secp256r1 (P-256), got {curve_oid}"
+        )));
+    }
+
+    let point_bytes = spki.subject_public_key.as_bytes().ok_or_else(|| {
+        AttestError::InvalidCertificate(
+            "App Attest credCert public key BIT STRING has non-zero unused bits".into(),
+        )
+    })?;
+    if point_bytes.len() != 65 || point_bytes[0] != 0x04 {
+        return Err(AttestError::InvalidCertificate(format!(
+            "App Attest credCert must carry 65-byte uncompressed X9.62 point, got {} bytes",
+            point_bytes.len()
+        )));
+    }
+    // Validate point lies on secp256r1 curve
+    P256VerifyingKey::from_sec1_bytes(point_bytes).map_err(|e| {
+        AttestError::InvalidCertificate(format!("Invalid App Attest credCert P-256 point: {e}"))
+    })?;
+    let mut uncompressed = [0u8; 65];
+    uncompressed.copy_from_slice(point_bytes);
+
+    Ok((not_before_ms, not_after_ms, uncompressed))
+}
+
+/// Parses a DER-encoded certificate's `validity` window as ISO 8601 UTC strings
+/// `(not_before_iso, not_after_iso)` for diagnostic display.
+pub fn parse_cert_validity_iso(cert_der: &[u8]) -> Result<(String, String), AttestError> {
+    let cert = Certificate::from_der(cert_der)
+        .map_err(|e| AttestError::InvalidCertificate(format!("Malformed certificate DER: {e}")))?;
+    let (_, nb) = x509_time_to_unix_ms(&cert.tbs_certificate.validity.not_before)?;
+    let (_, na) = x509_time_to_unix_ms(&cert.tbs_certificate.validity.not_after)?;
+    Ok((nb, na))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn search_chain_dfs(
     leaf: &Certificate,
     leaf_der: &[u8],
@@ -633,6 +857,7 @@ fn search_chain_dfs(
     roots: &[&Certificate],
     used_test_root: bool,
     eval_time_unix_ms: u64,
+    require_tsa_eku: bool,
 ) -> Option<VerifiedTsaChain> {
     if roots.is_empty() {
         return None;
@@ -648,6 +873,7 @@ fn search_chain_dfs(
         eval_time_unix_ms,
         0,
         true,
+        require_tsa_eku,
         &mut path_ders,
         &mut visits,
     )
@@ -663,6 +889,7 @@ fn dfs_step(
     eval_time_unix_ms: u64,
     depth: usize,
     all_links_pq: bool,
+    require_tsa_eku: bool,
     path_ders: &mut Vec<Vec<u8>>,
     visits: &mut usize,
 ) -> Option<VerifiedTsaChain> {
@@ -674,7 +901,8 @@ fn dfs_step(
     // 1. Direct verification against real pinned trust anchors
     for &root in roots {
         if current.tbs_certificate.issuer == root.tbs_certificate.subject
-            && validate_ca_constraints(root, depth, eval_time_unix_ms, true).is_ok()
+            && validate_ca_constraints(root, depth, eval_time_unix_ms, true, require_tsa_eku)
+                .is_ok()
         {
             if let Ok(link_pq) = verify_cert_signature(current, root) {
                 return Some(VerifiedTsaChain {
@@ -705,7 +933,8 @@ fn dfs_step(
         if path_ders.iter().any(|seen| seen == &cand_der) {
             continue;
         }
-        if validate_ca_constraints(cand, depth, eval_time_unix_ms, false).is_err() {
+        if validate_ca_constraints(cand, depth, eval_time_unix_ms, false, require_tsa_eku).is_err()
+        {
             continue;
         }
         if let Ok(link_pq) = verify_cert_signature(current, cand) {
@@ -719,6 +948,7 @@ fn dfs_step(
                 eval_time_unix_ms,
                 depth + 1,
                 all_links_pq && link_pq,
+                require_tsa_eku,
                 path_ders,
                 visits,
             );
@@ -821,6 +1051,7 @@ fn validate_ca_constraints(
     subordinate_intermediates: usize,
     eval_time_unix_ms: u64,
     is_root: bool,
+    require_tsa_eku: bool,
 ) -> Result<(), AttestError> {
     check_validity(ca, eval_time_unix_ms)?;
 
@@ -868,14 +1099,18 @@ fn validate_ca_constraints(
         ));
     }
 
-    if let Some(eku_ext) = exts.iter().find(|e| e.extn_id == OID_EXTENDED_KEY_USAGE) {
-        let eku = ExtendedKeyUsage::from_der(eku_ext.extn_value.as_bytes()).map_err(|e| {
-            AttestError::InvalidCertificate(format!("Malformed CA ExtendedKeyUsage: {e}"))
-        })?;
-        if !eku.0.contains(&OID_KP_TIME_STAMPING) && !eku.0.contains(&OID_ANY_EXTENDED_KEY_USAGE) {
-            return Err(AttestError::InvalidCertificate(
-                "Intermediate CA ExtendedKeyUsage excludes id-kp-timeStamping".into(),
-            ));
+    if require_tsa_eku {
+        if let Some(eku_ext) = exts.iter().find(|e| e.extn_id == OID_EXTENDED_KEY_USAGE) {
+            let eku = ExtendedKeyUsage::from_der(eku_ext.extn_value.as_bytes()).map_err(|e| {
+                AttestError::InvalidCertificate(format!("Malformed CA ExtendedKeyUsage: {e}"))
+            })?;
+            if !eku.0.contains(&OID_KP_TIME_STAMPING)
+                && !eku.0.contains(&OID_ANY_EXTENDED_KEY_USAGE)
+            {
+                return Err(AttestError::InvalidCertificate(
+                    "Intermediate CA ExtendedKeyUsage excludes id-kp-timeStamping".into(),
+                ));
+            }
         }
     }
 

@@ -39,6 +39,8 @@
 		02000D /* VerificationDetailsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerificationDetailsSheet.swift; sourceTree = "<group>"; };
 		02000E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		02000F /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		020010 /* EsperCam.Debug.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EsperCam.Debug.entitlements; sourceTree = "<group>"; };
+		020011 /* EsperCam.Release.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EsperCam.Release.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -103,6 +105,8 @@
 			isa = PBXGroup;
 			children = (
 				02000F /* Signing.xcconfig */,
+				020010 /* EsperCam.Debug.entitlements */,
+				020011 /* EsperCam.Release.entitlements */,
 			);
 			path = Config;
 			sourceTree = "<group>";
@@ -200,6 +204,7 @@
 			buildSettings = {
 				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = Config/EsperCam.Debug.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
@@ -223,6 +228,7 @@
 			buildSettings = {
 				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = Config/EsperCam.Release.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;

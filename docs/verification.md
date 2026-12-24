@@ -11,12 +11,13 @@ The `esper` CLI (`crates/esper-cli`) verifies media files, inspects container st
 Verifies an `.mp4` or `.jpg` file and exits with status `0` for `VERIFIED_EXACT`, `VERIFIED_REDACTED_EXACT`, or `VERIFIED_INCOMPLETE`, and non-zero otherwise.
 
 ```bash
-cargo run -q -p esper-cli -- verify [--json] [--allow-test-roots] [--tsa-root <PATH>] <FILE>
+cargo run -q -p esper-cli -- verify [--json] [--allow-test-roots] [--tsa-root <PATH>] [--app-id <TEAMID.BUNDLEID>] <FILE>
 ```
 
 * `--json`: Emit the machine-readable JSON report conforming to [docs/format/json-schema/verification-report.json](./format/json-schema/verification-report.json).
-* `--allow-test-roots`: Accept synthetic test root certificates (`ESPER-MOCK` / `cert_type = 0` or `255` / `t_min_token_type = 0` / test ML-DSA TSA root) and permit unverified App Attest envelopes as `UNKNOWN_UNTRUSTED`. Omit in production verification workflows. Note that synthetic test TSA roots never set `time_bounds.verified_offline = true`.
+* `--allow-test-roots`: Accept synthetic test root certificates (`ESPER-MOCK` / `cert_type = 0` or `255` / `t_min_token_type = 0` / deterministic test TSA and App Attest PKIs) and permit Apple Sandbox (`appattestdevelop`) chains as `APPLE_SEP_DEV_ATTESTED`. Omit in production verification workflows. Note that synthetic test TSA roots never set `time_bounds.verified_offline = true`.
 * `--tsa-root <PATH>`: Load an additional DER or PEM root CA certificate (repeatable) into the offline RFC 3161 TSA trust store.
+* `--app-id <TEAMID.BUNDLEID>`: Allow an additional Apple App Attest App ID (repeatable, hashed to `rpIdHash = SHA256(app_id)`) beyond the pinned `OFFICIAL_PRODUCTION_RP_ID_HASHES`.
 * **Note on `.mp4` verification:** Signed `.mp4` videos verify exact (`VERIFIED_EXACT` / `VERIFIED_INCOMPLETE`). Video/audio redaction in `0.1.0` is deferred as a future placeholder, while signed `.jpg` photos verify both unredacted and tile-wiped (`VERIFIED_REDACTED_EXACT`) directly in the CLI.
 
 ### `esper dump`

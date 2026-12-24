@@ -493,6 +493,11 @@ void uniffi_esper_ffi_fn_func_attach_tmax_receipt_with_options(RustBuffer path, 
 RustBuffer uniffi_esper_ffi_fn_func_build_synthetic_photo(uint32_t width, uint32_t height, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TEST_APP_ATTEST_ENVELOPE
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TEST_APP_ATTEST_ENVELOPE
+RustBuffer uniffi_esper_ffi_fn_func_build_test_app_attest_envelope(RustBuffer dsk_p256_compressed, RustBuffer dsk_mldsa65, RustBuffer app_id, int8_t production_aaguid, uint64_t not_before_ms, uint64_t not_after_ms, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
 RustBuffer uniffi_esper_ffi_fn_func_build_test_tsa_token_mldsa65(RustBuffer digest, uint64_t gen_time_unix_ms, RustCallStatus *_Nonnull out_status
@@ -557,6 +562,11 @@ RustBuffer uniffi_esper_ffi_fn_func_recover_session(RustBuffer journal_path, Rus
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_REDACT_JPEG_TILES
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_REDACT_JPEG_TILES
 RustBuffer uniffi_esper_ffi_fn_func_redact_jpeg_tiles(RustBuffer jpeg_bytes, RustBuffer wiped_tiles, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_APP_ATTEST_ENROLLMENT
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_APP_ATTEST_ENROLLMENT
+RustBuffer uniffi_esper_ffi_fn_func_verify_app_attest_enrollment(RustBuffer attestation_cbor, RustBuffer dsk_p256_compressed, RustBuffer dsk_mldsa65, RustBuffer expected_app_id, int8_t allow_dev_env, int8_t allow_test_roots, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_VERIFY_FILE
@@ -878,6 +888,12 @@ uint16_t uniffi_esper_ffi_checksum_func_build_synthetic_photo(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_TEST_APP_ATTEST_ENVELOPE
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_TEST_APP_ATTEST_ENVELOPE
+uint16_t uniffi_esper_ffi_checksum_func_build_test_app_attest_envelope(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_BUILD_TEST_TSA_TOKEN_MLDSA65
 uint16_t uniffi_esper_ffi_checksum_func_build_test_tsa_token_mldsa65(void
@@ -953,6 +969,12 @@ uint16_t uniffi_esper_ffi_checksum_func_recover_session(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_REDACT_JPEG_TILES
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_REDACT_JPEG_TILES
 uint16_t uniffi_esper_ffi_checksum_func_redact_jpeg_tiles(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_VERIFY_APP_ATTEST_ENROLLMENT
+#define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_CHECKSUM_FUNC_VERIFY_APP_ATTEST_ENROLLMENT
+uint16_t uniffi_esper_ffi_checksum_func_verify_app_attest_enrollment(void
     
 );
 #endif
