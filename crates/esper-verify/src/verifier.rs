@@ -1513,6 +1513,25 @@ pub fn verify_jpeg_session_with_trust_store(
             );
         }
 
+        // Security check 4: Layer 2 bijective canonical Annex K baseline re-encoding check
+        // Eliminates the entire class of JPEG DHT/DRI/RSTn/SOS/bitstream parser differentials.
+        let canonical_jpeg =
+            match esper_jpeg::encode_canonical_baseline_jpeg(&stripped_jpeg, &dct_image) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return failure_report(
+                        AuthenticityStatus::TamperedInvalid,
+                        format!("Failed to canonicalize redacted JPEG: {e}"),
+                    );
+                }
+            };
+        if canonical_jpeg != stripped_jpeg {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                "Redacted JPEG violates canonical Annex K baseline encoding (non-canonical DHT/DRI/SOS/bitstream)".into(),
+            );
+        }
+
         redaction_map.push(crate::report::RedactionSummary {
             segment_index: record.segment_index,
             redacted_tiles,

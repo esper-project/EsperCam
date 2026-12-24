@@ -2,7 +2,8 @@
 //! SHA-256 tile digests (D_k) per `docs/format/cddl/esper-v1.cddl`.
 
 use crate::marker::{
-    parse_frame_header, JpegFrameHeader, MARKER_DHT, MARKER_DRI, MARKER_EOI, MARKER_SOS,
+    parse_frame_header_from_segments, parse_marker_stream_strict, validate_dqt_segments,
+    JpegFrameHeader, MARKER_DHT, MARKER_DRI, MARKER_EOI, MARKER_SOS,
 };
 use crate::mcu::compute_disjoint_grid_mcus;
 use sha2::{Digest, Sha256};
@@ -23,6 +24,12 @@ pub enum DctError {
     CorruptBitstream { bit_offset: usize },
     #[error("Progressive JPEG is not supported for DCT extraction; baseline required")]
     UnsupportedProgressive,
+    #[error("Unsupported JPEG sample precision {precision} (expected 8-bit baseline)")]
+    UnsupportedPrecision { precision: u8 },
+    #[error("Invalid DHT (Define Huffman Table) segment: {0}")]
+    InvalidDht(String),
+    #[error("Invalid DRI (Define Restart Interval) segment: {0}")]
+    InvalidDri(String),
     #[error("Decoded DCT block count {blocks} exceeds maximum permitted {max_blocks}")]
     ImageTooLarge { blocks: usize, max_blocks: usize },
 }
@@ -89,9 +96,12 @@ struct HuffmanCode {
 }
 
 impl HuffmanTable {
-    pub fn parse(payload: &[u8]) -> Vec<Self> {
+    pub fn parse_strict(payload: &[u8]) -> Result<Vec<Self>, DctError> {
+        if payload.is_empty() {
+            return Err(DctError::InvalidDht("Empty DHT segment payload".into()));
+        }
         let mut tables = Vec::new();
-        let mut cursor = 0;
+        let mut cursor = 0usize;
 
         while cursor < payload.len() {
             let header = payload[cursor];
@@ -99,26 +109,62 @@ impl HuffmanTable {
             let dest_id = header & 0x0F;
             cursor += 1;
 
+            if class > 1 {
+                return Err(DctError::InvalidDht(format!(
+                    "Invalid Huffman table class {class} (must be 0 or 1)"
+                )));
+            }
+            if dest_id > 3 {
+                return Err(DctError::InvalidDht(format!(
+                    "Invalid Huffman table destination id {dest_id} (must be 0..=3)"
+                )));
+            }
+
             if cursor + 16 > payload.len() {
-                break;
+                return Err(DctError::InvalidDht(
+                    "Truncated DHT bit-length count table".into(),
+                ));
             }
 
             let mut bits = [0u8; 16];
             bits.copy_from_slice(&payload[cursor..cursor + 16]);
             cursor += 16;
 
-            let mut codes = Vec::new();
-            let mut code = 0u16;
+            let total_symbols: usize = bits.iter().map(|&b| b as usize).sum();
+            let sym_end = cursor
+                .checked_add(total_symbols)
+                .ok_or_else(|| DctError::InvalidDht("DHT symbol count overflow".into()))?;
+            if sym_end > payload.len() {
+                return Err(DctError::InvalidDht("Truncated DHT symbol list".into()));
+            }
+
+            let mut codes = Vec::with_capacity(total_symbols);
+            let mut seen_symbols = [false; 256];
+            let mut code = 0u32;
 
             for (len_idx, &count) in bits.iter().enumerate() {
                 let len = (len_idx + 1) as u8;
+                let max_codes = 1u32 << len;
                 for _ in 0..count {
-                    if cursor < payload.len() {
-                        let symbol = payload[cursor];
-                        cursor += 1;
-                        codes.push(HuffmanCode { code, len, symbol });
-                        code = code.wrapping_add(1);
+                    if code >= max_codes {
+                        return Err(DctError::InvalidDht(
+                            "Over-subscribed Huffman code table (violates Kraft inequality)".into(),
+                        ));
                     }
+                    let symbol = payload[cursor];
+                    cursor += 1;
+                    if seen_symbols[symbol as usize] {
+                        return Err(DctError::InvalidDht(format!(
+                            "Duplicate Huffman symbol 0x{symbol:02X} in table ({class}, {dest_id})"
+                        )));
+                    }
+                    seen_symbols[symbol as usize] = true;
+                    codes.push(HuffmanCode {
+                        code: code as u16,
+                        len,
+                        symbol,
+                    });
+                    code += 1;
                 }
                 code <<= 1;
             }
@@ -130,7 +176,7 @@ impl HuffmanTable {
             });
         }
 
-        tables
+        Ok(tables)
     }
 
     fn decode_symbol(&self, reader: &mut BitReader) -> Result<u8, DctError> {
@@ -172,20 +218,27 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Discard remaining padding bits in the current byte and consume any immediately
-    /// following 0xFF + RSTn (0xD0..=0xD7) restart marker at a DRI boundary.
-    pub fn consume_restart_marker(&mut self) {
+    /// Discard remaining padding bits in the current byte and require the exact expected
+    /// `0xFF + RSTn` (`0xD0 + (expected_rst_index % 8)`) restart marker at a DRI boundary.
+    pub fn consume_restart_marker(&mut self, expected_rst_index: u8) -> Result<(), DctError> {
         self.bits_left = 0;
-        let mut lookahead = self.byte_pos;
-        while lookahead < self.data.len() && self.data[lookahead] == 0xFF {
-            lookahead += 1;
+        let mut pos = self.byte_pos;
+        if pos >= self.data.len() || self.data[pos] != 0xFF {
+            return Err(DctError::CorruptBitstream {
+                bit_offset: self.bit_pos,
+            });
         }
-        if lookahead > self.byte_pos && lookahead < self.data.len() {
-            let marker = self.data[lookahead];
-            if (0xD0..=0xD7).contains(&marker) {
-                self.byte_pos = lookahead + 1;
-            }
+        while pos < self.data.len() && self.data[pos] == 0xFF {
+            pos += 1;
         }
+        let expected_marker = 0xD0 + (expected_rst_index % 8);
+        if pos >= self.data.len() || self.data[pos] != expected_marker {
+            return Err(DctError::CorruptBitstream {
+                bit_offset: self.bit_pos,
+            });
+        }
+        self.byte_pos = pos + 1;
+        Ok(())
     }
 
     pub fn read_bit(&mut self) -> Result<u8, DctError> {
@@ -196,10 +249,10 @@ impl<'a> BitReader<'a> {
                 });
             }
 
-            let mut b = self.data[self.byte_pos];
+            let b = self.data[self.byte_pos];
             self.byte_pos += 1;
 
-            while b == 0xFF {
+            if b == 0xFF {
                 if self.byte_pos >= self.data.len() {
                     return Err(DctError::CorruptBitstream {
                         bit_offset: self.bit_pos,
@@ -209,22 +262,8 @@ impl<'a> BitReader<'a> {
                 if next == 0x00 {
                     // Stuffed 0xFF 0x00 -> literal 0xFF byte
                     self.byte_pos += 1;
-                    break;
-                } else if (0xD0..=0xD7).contains(&next) {
-                    // Restart marker encountered: skip marker and read next byte
-                    self.byte_pos += 1;
-                    if self.byte_pos >= self.data.len() {
-                        return Err(DctError::CorruptBitstream {
-                            bit_offset: self.bit_pos,
-                        });
-                    }
-                    b = self.data[self.byte_pos];
-                    self.byte_pos += 1;
-                } else if next == 0xFF {
-                    // Fill 0xFF byte: advance and keep checking
-                    self.byte_pos += 1;
                 } else {
-                    // Unexpected marker (e.g., premature EOI 0xD9 or extra SOS) inside coded scan
+                    // Unexpected marker (including mid-MCU RSTn, fill 0xFF, premature EOI, or SOS)
                     return Err(DctError::CorruptBitstream {
                         bit_offset: self.bit_pos,
                     });
@@ -299,26 +338,50 @@ impl<'a> BitReader<'a> {
 pub fn extract_dct_coefficients_with_eoi_offset(
     jpeg_bytes: &[u8],
 ) -> Result<(JpegDctImage, usize), DctError> {
-    let header = parse_frame_header(jpeg_bytes)?;
+    let segments = parse_marker_stream_strict(jpeg_bytes)?;
+    let header = parse_frame_header_from_segments(&segments)?;
     if header.is_progressive {
         return Err(DctError::UnsupportedProgressive);
     }
+    if header.precision != 8 {
+        return Err(DctError::UnsupportedPrecision {
+            precision: header.precision,
+        });
+    }
+    validate_dqt_segments(&segments, &header)?;
 
-    // Find DHT tables, DRI restart interval, and SOS segment
-    let segments = crate::marker::parse_marker_stream(jpeg_bytes)?;
     let mut huffman_tables = Vec::new();
+    let mut seen_dht = [[false; 4]; 2];
     let mut sos_offset = None;
     let mut sos_components: Vec<(u8, u8, u8)> = Vec::new();
+    let mut saw_dri = false;
     let mut restart_interval: u16 = 0;
 
     for seg in &segments {
         if seg.marker == MARKER_DHT {
-            let tables = HuffmanTable::parse(seg.payload);
-            huffman_tables.extend(tables);
-        } else if seg.marker == MARKER_DRI {
-            if seg.payload.len() >= 2 {
-                restart_interval = u16::from_be_bytes([seg.payload[0], seg.payload[1]]);
+            let tables = HuffmanTable::parse_strict(seg.payload)?;
+            for t in tables {
+                if seen_dht[t.class as usize][t.dest_id as usize] {
+                    return Err(DctError::InvalidDht(format!(
+                        "Duplicate Huffman table ({}, {})",
+                        t.class, t.dest_id
+                    )));
+                }
+                seen_dht[t.class as usize][t.dest_id as usize] = true;
+                huffman_tables.push(t);
             }
+        } else if seg.marker == MARKER_DRI {
+            if saw_dri {
+                return Err(DctError::InvalidDri("Duplicate DRI marker segment".into()));
+            }
+            if seg.payload.len() != 2 {
+                return Err(DctError::InvalidDri(format!(
+                    "Invalid DRI payload length {} (expected 2)",
+                    seg.payload.len()
+                )));
+            }
+            saw_dri = true;
+            restart_interval = u16::from_be_bytes([seg.payload[0], seg.payload[1]]);
         } else if seg.marker == MARKER_SOS {
             sos_offset = Some(seg.offset + seg.length);
             let p = seg.payload;
@@ -340,6 +403,9 @@ pub fn extract_dct_coefficients_with_eoi_offset(
                 let tables = p[1 + i * 2 + 1];
                 let dc_table = tables >> 4;
                 let ac_table = tables & 0x0F;
+                if dc_table > 3 || ac_table > 3 {
+                    return Err(DctError::CorruptBitstream { bit_offset: 0 });
+                }
                 if sos_components.iter().any(|(id, _, _)| *id == comp_id) {
                     return Err(DctError::CorruptBitstream { bit_offset: 0 });
                 }
@@ -358,6 +424,27 @@ pub fn extract_dct_coefficients_with_eoi_offset(
         .any(|comp| !sos_components.iter().any(|(id, _, _)| *id == comp.id))
     {
         return Err(DctError::CorruptBitstream { bit_offset: 0 });
+    }
+
+    // Resolve component decoding order strictly in SOS order (ITU-T T.81 §B.2.3).
+    let mut sos_scan_plan = Vec::with_capacity(sos_components.len());
+    for &(comp_id, dc_table_id, ac_table_id) in &sos_components {
+        let sof_comp_idx = header
+            .components
+            .iter()
+            .position(|c| c.id == comp_id)
+            .ok_or(DctError::CorruptBitstream { bit_offset: 0 })?;
+        let comp = &header.components[sof_comp_idx];
+        let blocks_count = (comp.h_samp * comp.v_samp) as usize;
+        let dc_huff = huffman_tables
+            .iter()
+            .find(|t| t.class == 0 && t.dest_id == dc_table_id)
+            .ok_or(DctError::MissingDht)?;
+        let ac_huff = huffman_tables
+            .iter()
+            .find(|t| t.class == 1 && t.dest_id == ac_table_id)
+            .ok_or(DctError::MissingDht)?;
+        sos_scan_plan.push((sof_comp_idx, blocks_count, dc_huff, ac_huff));
     }
 
     let scan_data = &jpeg_bytes[scan_start..];
@@ -402,68 +489,78 @@ pub fn extract_dct_coefficients_with_eoi_offset(
     }
 
     let mut mcus = Vec::with_capacity(total_mcus.min(4096));
-    let mut last_dc = vec![0i16; header.components.len()];
+    let mut last_dc = vec![0i32; header.components.len()];
+    let mut rst_index: u8 = 0;
 
-    // Decode MCUs in raster order
+    // Decode MCUs in raster order, components in SOS order (stored in SOF0 order)
     for mcu_idx in 0..total_mcus {
         if restart_interval > 0 && mcu_idx > 0 && (mcu_idx % (restart_interval as usize)) == 0 {
-            reader.consume_restart_marker();
+            reader.consume_restart_marker(rst_index)?;
+            rst_index = rst_index.wrapping_add(1);
             last_dc.fill(0);
         }
 
-        let mut comp_blocks = Vec::with_capacity(header.components.len());
+        let mut comp_blocks: Vec<Vec<DctBlock>> = vec![Vec::new(); header.components.len()];
 
-        for (comp_idx, comp) in header.components.iter().enumerate() {
-            let blocks_count = (comp.h_samp * comp.v_samp) as usize;
+        for &(sof_comp_idx, blocks_count, dc_huff, ac_huff) in &sos_scan_plan {
             let mut blocks = Vec::with_capacity(blocks_count);
-
-            // Find matching DC and AC Huffman tables (strictly present in SOS + DHT)
-            let (_, dc_table_id, ac_table_id) = sos_components
-                .iter()
-                .find(|(id, _, _)| *id == comp.id)
-                .cloned()
-                .ok_or(DctError::CorruptBitstream { bit_offset: 0 })?;
-
-            let dc_huff = huffman_tables
-                .iter()
-                .find(|t| t.class == 0 && t.dest_id == dc_table_id)
-                .ok_or(DctError::MissingDht)?;
-
-            let ac_huff = huffman_tables
-                .iter()
-                .find(|t| t.class == 1 && t.dest_id == ac_table_id)
-                .ok_or(DctError::MissingDht)?;
 
             for _ in 0..blocks_count {
                 let mut block = DctBlock::default();
 
-                // 1. Decode DC coefficient
+                // 1. Decode DC coefficient (8-bit baseline limits category <= 11, DC in -2048..=2047)
                 let dc_len = dc_huff.decode_symbol(&mut reader)?;
-                let dc_diff = reader.decode_value(dc_len)?;
-                last_dc[comp_idx] = last_dc[comp_idx].wrapping_add(dc_diff);
-                block.coeffs[0] = last_dc[comp_idx];
+                if dc_len > 11 {
+                    return Err(DctError::CorruptBitstream {
+                        bit_offset: reader.bit_pos,
+                    });
+                }
+                let dc_diff = i32::from(reader.decode_value(dc_len)?);
+                let next_dc = last_dc[sof_comp_idx].checked_add(dc_diff).ok_or(
+                    DctError::CorruptBitstream {
+                        bit_offset: reader.bit_pos,
+                    },
+                )?;
+                if !(-2048..=2047).contains(&next_dc) {
+                    return Err(DctError::CorruptBitstream {
+                        bit_offset: reader.bit_pos,
+                    });
+                }
+                last_dc[sof_comp_idx] = next_dc;
+                block.coeffs[0] = next_dc as i16;
 
-                // 2. Decode AC coefficients in zigzag order
+                // 2. Decode AC coefficients in zigzag order (strict ITU-T T.81 8-bit baseline bounds)
                 let mut k = 1usize;
                 while k < 64 {
                     let rs = ac_huff.decode_symbol(&mut reader)?;
-                    let run = (rs >> 4) as usize;
-                    let size = rs & 0x0F;
-
                     if rs == 0x00 {
                         // End of block (EOB)
                         break;
                     }
-
                     if rs == 0xF0 {
                         // Zero run length (ZRL: 16 zero ACs)
                         k += 16;
+                        if k >= 64 {
+                            return Err(DctError::CorruptBitstream {
+                                bit_offset: reader.bit_pos,
+                            });
+                        }
                         continue;
+                    }
+
+                    let run = (rs >> 4) as usize;
+                    let size = rs & 0x0F;
+                    if size == 0 || size > 10 {
+                        return Err(DctError::CorruptBitstream {
+                            bit_offset: reader.bit_pos,
+                        });
                     }
 
                     k += run;
                     if k >= 64 {
-                        break;
+                        return Err(DctError::CorruptBitstream {
+                            bit_offset: reader.bit_pos,
+                        });
                     }
 
                     let val = reader.decode_value(size)?;
@@ -475,7 +572,7 @@ pub fn extract_dct_coefficients_with_eoi_offset(
                 blocks.push(block);
             }
 
-            comp_blocks.push(blocks);
+            comp_blocks[sof_comp_idx] = blocks;
         }
 
         mcus.push(McuData {
@@ -812,6 +909,11 @@ mod tests {
         );
     }
 
+    fn push_minimal_dqt(jpeg: &mut Vec<u8>) {
+        jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        jpeg.resize(jpeg.len() + 64, 16);
+    }
+
     #[test]
     fn test_decode_value_rejects_length_gt_16() {
         let bytes = [0xFFu8; 8];
@@ -828,6 +930,7 @@ mod tests {
         // Craft a 1-component 8x8 baseline JPEG with a DC DHT symbol = 17 (0x11)
         let mut jpeg = Vec::new();
         jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        push_minimal_dqt(&mut jpeg);
         jpeg.extend_from_slice(&[
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
         ]); // SOF0
@@ -852,27 +955,23 @@ mod tests {
 
     #[test]
     fn test_dc_i16_boundary_wrapping_no_panic() {
-        // Craft a 1-component 16x8 (2 MCUs) baseline JPEG where each MCU encodes dc_diff = +32767 (category 15)
-        // followed by EOB, exercising wrapping_add across i16::MAX without panicking.
+        // 1. dc_len = 15 exceeds 8-bit baseline maximum (11) -> fail closed without panic.
         let mut jpeg = Vec::new();
         jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        push_minimal_dqt(&mut jpeg);
         jpeg.extend_from_slice(&[
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
         ]); // SOF0: 16x8, 1 comp, 1x1
-            // DHT DC class=0 id=0: 2 symbols of length 1 and 2? Wait: len 1 has 1 code (0 -> cat 15), len 2 has 1 code (10 -> cat 16)
         jpeg.extend_from_slice(&[
             0xFF, 0xC4, 0x00, 0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 15, 16,
         ]);
-        // DHT AC class=1 id=0: 1 symbol of length 1 -> 0x00 (EOB, code 0)
         jpeg.extend_from_slice(&[
             0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ]);
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]); // SOS
 
-        // MCU 0: code '0' (cat 15), 15 bits all 1 (+32767), AC EOB '0'
-        // MCU 1: code '0' (cat 15), 15 bits all 1 (+32767), AC EOB '0'
         let mut writer = crate::wipe::BitWriter::new();
         for _ in 0..2 {
             writer.write_bits(0, 1);
@@ -883,13 +982,40 @@ mod tests {
         jpeg.extend_from_slice(&writer.bytes);
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
 
-        let decoded = extract_dct_coefficients(&jpeg).expect("wrapped DC must not panic");
-        assert_eq!(decoded.mcus.len(), 2);
-        assert_eq!(decoded.mcus[0].component_blocks[0][0].coeffs[0], 32767);
-        assert_eq!(
-            decoded.mcus[1].component_blocks[0][0].coeffs[0],
-            32767i16.wrapping_add(32767)
-        );
+        assert!(matches!(
+            extract_dct_coefficients(&jpeg),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 2. Repeated dc_len = 11 (+2047 + +2047 = +4094 > 2047) -> fail closed without wrapping.
+        let mut jpeg_ov = Vec::new();
+        jpeg_ov.extend_from_slice(&[0xFF, 0xD8]);
+        push_minimal_dqt(&mut jpeg_ov);
+        jpeg_ov.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        jpeg_ov.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 11,
+        ]);
+        jpeg_ov.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        jpeg_ov.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        let mut w2 = crate::wipe::BitWriter::new();
+        for _ in 0..2 {
+            w2.write_bits(0, 1);
+            w2.write_bits(0x07FF, 11);
+            w2.write_bits(0, 1);
+        }
+        w2.flush();
+        jpeg_ov.extend_from_slice(&w2.bytes);
+        jpeg_ov.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(matches!(
+            extract_dct_coefficients(&jpeg_ov),
+            Err(DctError::CorruptBitstream { .. })
+        ));
     }
 
     #[test]
@@ -897,6 +1023,7 @@ mod tests {
         // 65535x65535 SOF0 -> 67,108,864 MCUs with only 4 bytes of scan data must fail closed cleanly.
         let mut jpeg = Vec::new();
         jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        push_minimal_dqt(&mut jpeg);
         jpeg.extend_from_slice(&[
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x01, 0x11, 0x00,
         ]);
@@ -952,6 +1079,7 @@ mod tests {
         // With ~501 KB of scan bytes, max_possible_bits passes, so MAX_DCT_BLOCKS must reject cleanly.
         let mut jpeg = Vec::with_capacity(510_000);
         jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        push_minimal_dqt(&mut jpeg);
         let dim = 16_008u16.to_be_bytes();
         jpeg.extend_from_slice(&[
             0xFF, 0xC0, 0x00, 0x0B, 0x08, dim[0], dim[1], dim[0], dim[1], 0x01, 0x01, 0x11, 0x00,
@@ -1007,5 +1135,256 @@ mod tests {
         // 3. Valid synthetic JPEG returns exact eoi_end_offset == len
         let (_img, eoi_end) = extract_dct_coefficients_with_eoi_offset(&base).unwrap();
         assert_eq!(eoi_end, base.len());
+    }
+
+    #[test]
+    fn test_strict_dht_rejects_duplicates_and_malformed_tables() {
+        // Empty payload
+        assert!(matches!(
+            HuffmanTable::parse_strict(&[]),
+            Err(DctError::InvalidDht(_))
+        ));
+        // Invalid class (2)
+        let mut bad_class = vec![0x20u8];
+        bad_class.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            HuffmanTable::parse_strict(&bad_class),
+            Err(DctError::InvalidDht(_))
+        ));
+        // Invalid dest_id (4)
+        let mut bad_dest = vec![0x04u8];
+        bad_dest.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            HuffmanTable::parse_strict(&bad_dest),
+            Err(DctError::InvalidDht(_))
+        ));
+        // Truncated counts
+        assert!(matches!(
+            HuffmanTable::parse_strict(&[0x00, 0x01, 0x02]),
+            Err(DctError::InvalidDht(_))
+        ));
+        // Truncated symbols
+        let mut trunc_syms = vec![0x00u8, 2];
+        trunc_syms.extend_from_slice(&[0u8; 15]);
+        trunc_syms.push(0x00);
+        assert!(matches!(
+            HuffmanTable::parse_strict(&trunc_syms),
+            Err(DctError::InvalidDht(_))
+        ));
+        // Duplicate symbol inside a table
+        let mut dup_sym = vec![0x00u8, 2];
+        dup_sym.extend_from_slice(&[0u8; 15]);
+        dup_sym.extend_from_slice(&[0x01, 0x01]);
+        assert!(matches!(
+            HuffmanTable::parse_strict(&dup_sym),
+            Err(DctError::InvalidDht(_))
+        ));
+        // Kraft overflow (3 symbols of bit length 1)
+        let mut kraft = vec![0x00u8, 3];
+        kraft.extend_from_slice(&[0u8; 15]);
+        kraft.extend_from_slice(&[0x01, 0x02, 0x03]);
+        assert!(matches!(
+            HuffmanTable::parse_strict(&kraft),
+            Err(DctError::InvalidDht(_))
+        ));
+
+        // Duplicate (class, dest_id) across DHT segments inside a JPEG
+        let base = build_synthetic_baseline_jpeg(64, 64);
+        let segs = crate::marker::parse_marker_stream_strict(&base).unwrap();
+        let dht = segs.iter().find(|s| s.marker == MARKER_DHT).unwrap();
+        let mut dup_dht = Vec::new();
+        dup_dht.extend_from_slice(&base[..dht.offset]);
+        dup_dht.extend_from_slice(&base[dht.offset..dht.offset + dht.length]);
+        dup_dht.extend_from_slice(&base[dht.offset..dht.offset + dht.length]);
+        dup_dht.extend_from_slice(&base[dht.offset + dht.length..]);
+        assert!(matches!(
+            extract_dct_coefficients(&dup_dht),
+            Err(DctError::InvalidDht(_))
+        ));
+    }
+
+    #[test]
+    fn test_sos_component_reordering_decodes_in_sos_order() {
+        // 16x16 4:4:4 image with 1 MCU containing distinct Y=1, Cb=2, Cr=3.
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        push_minimal_dqt(&mut jpeg);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, // SOF0: 8x8, 3 comps
+            0x01, 0x11, 0x00, // id=1 (Y)
+            0x02, 0x11, 0x00, // id=2 (Cb)
+            0x03, 0x11, 0x00, // id=3 (Cr)
+        ]);
+        // DHT DC id=0: cat 1 -> code '0', cat 2 -> code '10'
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+        ]);
+        // DHT AC id=0: EOB -> code '0'
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // SOS in swapped order: id=1, id=3 (Cr), id=2 (Cb)
+        jpeg.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x3F, 0x00,
+        ]);
+
+        let mut w = crate::wipe::BitWriter::new();
+        // Block 1 (Y): +1 (cat 1, bit 1), EOB
+        w.write_bits(0, 1);
+        w.write_bits(1, 1);
+        w.write_bits(0, 1);
+        // Block 2 (Cr, id=3): +3 (cat 2, bits 11), EOB
+        w.write_bits(0b10, 2);
+        w.write_bits(0b11, 2);
+        w.write_bits(0, 1);
+        // Block 3 (Cb, id=2): -1 (cat 1, bit 0), EOB
+        w.write_bits(0, 1);
+        w.write_bits(0, 1);
+        w.write_bits(0, 1);
+        w.flush();
+        jpeg.extend_from_slice(&w.bytes);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let dct = extract_dct_coefficients(&jpeg).expect("reordered SOS must decode strictly");
+        assert_eq!(dct.mcus[0].component_blocks[0][0].coeffs[0], 1); // Y
+        assert_eq!(dct.mcus[0].component_blocks[1][0].coeffs[0], -1); // Cb (id=2)
+        assert_eq!(dct.mcus[0].component_blocks[2][0].coeffs[0], 3); // Cr (id=3)
+    }
+
+    #[test]
+    fn test_strict_dri_and_rstn_rejections() {
+        let base = build_synthetic_baseline_jpeg(64, 64);
+        let segs = crate::marker::parse_marker_stream_strict(&base).unwrap();
+        let sos = segs.iter().find(|s| s.marker == MARKER_SOS).unwrap();
+
+        // 1. Duplicate DRI
+        let mut dup_dri = Vec::new();
+        dup_dri.extend_from_slice(&base[..sos.offset]);
+        dup_dri.extend_from_slice(&[0xFF, MARKER_DRI, 0x00, 0x04, 0x00, 0x04]);
+        dup_dri.extend_from_slice(&[0xFF, MARKER_DRI, 0x00, 0x04, 0x00, 0x04]);
+        dup_dri.extend_from_slice(&base[sos.offset..]);
+        assert!(matches!(
+            extract_dct_coefficients(&dup_dri),
+            Err(DctError::InvalidDri(_))
+        ));
+
+        // 2. Invalid DRI payload length (3 bytes instead of 2)
+        let mut bad_dri = Vec::new();
+        bad_dri.extend_from_slice(&base[..sos.offset]);
+        bad_dri.extend_from_slice(&[0xFF, MARKER_DRI, 0x00, 0x05, 0x00, 0x04, 0x00]);
+        bad_dri.extend_from_slice(&base[sos.offset..]);
+        assert!(matches!(
+            extract_dct_coefficients(&bad_dri),
+            Err(DctError::InvalidDri(_))
+        ));
+
+        // 3. DRI=1 with missing RST0 marker
+        let mut missing_rst = Vec::new();
+        missing_rst.extend_from_slice(&base[..sos.offset]);
+        missing_rst.extend_from_slice(&[0xFF, MARKER_DRI, 0x00, 0x04, 0x00, 0x01]);
+        missing_rst.extend_from_slice(&base[sos.offset..]);
+        assert!(matches!(
+            extract_dct_coefficients(&missing_rst),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 4. Mid-scan RST0 when DRI == 0
+        let mut mid_rst = base[..sos.offset + sos.length].to_vec();
+        mid_rst.extend_from_slice(&[0xFF, 0xD0]);
+        mid_rst.extend_from_slice(&base[sos.offset + sos.length..]);
+        assert!(matches!(
+            extract_dct_coefficients(&mid_rst),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 5. consume_restart_marker rejects out-of-sequence RST1 when RST0 expected
+        let mut reader = BitReader::new(&[0xFF, 0xD1]);
+        assert!(matches!(
+            reader.consume_restart_marker(0),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+    }
+
+    #[test]
+    fn test_strict_ac_overflow_zrl_zero_size_and_size_bounds() {
+        let build_1mcu = |ac_syms: &[u8], scan_fn: &dyn Fn(&mut crate::wipe::BitWriter)| {
+            let mut jpeg = Vec::new();
+            jpeg.extend_from_slice(&[0xFF, 0xD8]);
+            push_minimal_dqt(&mut jpeg);
+            jpeg.extend_from_slice(&[
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+            ]);
+            jpeg.extend_from_slice(&[
+                0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]);
+            let mut counts = [0u8; 16];
+            counts[ac_syms.len() - 1] = ac_syms.len() as u8;
+            let lp = (2 + 1 + 16 + ac_syms.len()) as u16;
+            jpeg.extend_from_slice(&[0xFF, 0xC4, (lp >> 8) as u8, (lp & 0xFF) as u8, 0x10]);
+            jpeg.extend_from_slice(&counts);
+            jpeg.extend_from_slice(ac_syms);
+            jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+            let mut w = crate::wipe::BitWriter::new();
+            w.write_bits(0, 1); // DC = 0
+            scan_fn(&mut w);
+            w.flush();
+            jpeg.extend_from_slice(&w.bytes);
+            jpeg.extend_from_slice(&[0xFF, 0xD9]);
+            jpeg
+        };
+
+        // 1. ZRL overflow (4 * ZRL -> k = 1 + 64 = 65 >= 64)
+        let zrl_ov = build_1mcu(&[0xF0], &|w| {
+            for _ in 0..4 {
+                w.write_bits(0, 1);
+            }
+        });
+        assert!(matches!(
+            extract_dct_coefficients(&zrl_ov),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 2. AC size == 0 with run > 0 (rs = 0x10)
+        let zero_sz = build_1mcu(&[0x10], &|w| w.write_bits(0, 1));
+        assert!(matches!(
+            extract_dct_coefficients(&zero_sz),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 3. AC size == 11 (> 10 for 8-bit baseline)
+        let big_sz = build_1mcu(&[0x0B], &|w| {
+            w.write_bits(0, 1);
+            w.write_bits(0, 11);
+        });
+        assert!(matches!(
+            extract_dct_coefficients(&big_sz),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+
+        // 4. AC index overflow with non-ZRL symbol (3 * ZRL -> k=49, then rs=0xF1 run=15 => k+run=64 >= 64)
+        let ac_ov = build_1mcu(&[0xF0, 0xF1], &|w| {
+            for _ in 0..3 {
+                w.write_bits(0b00, 2); // ZRL -> k = 49
+            }
+            w.write_bits(0b01, 2); // rs = 0xF1 (run=15, size=1) -> 49 + 15 = 64 >= 64
+        });
+        assert!(matches!(
+            extract_dct_coefficients(&ac_ov),
+            Err(DctError::CorruptBitstream { .. })
+        ));
+    }
+
+    #[test]
+    fn test_encode_canonical_baseline_jpeg_idempotence() {
+        let base = build_synthetic_baseline_jpeg(64, 64);
+        let dct = extract_dct_coefficients(&base).unwrap();
+        let c1 = crate::wipe::encode_canonical_baseline_jpeg(&base, &dct).unwrap();
+        let dct1 = extract_dct_coefficients(&c1).unwrap();
+        let c2 = crate::wipe::encode_canonical_baseline_jpeg(&c1, &dct1).unwrap();
+        assert_eq!(c1, c2);
+        assert_eq!(dct.mcus, dct1.mcus);
     }
 }

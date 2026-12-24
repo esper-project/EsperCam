@@ -4,8 +4,11 @@
 //! MCU range while preserving untouched neighbor tile DCT coefficients and 32-byte SHA-256
 //! digests (D_k) 100% bit-identically across 4:2:0, 4:2:2, and 4:4:4 JPEGs.
 
-use crate::dct::{extract_dct_coefficients, DctBlock, DctError};
-use crate::marker::{parse_marker_stream, MARKER_DHT, MARKER_DRI, MARKER_EOI, MARKER_SOS};
+use crate::dct::{extract_dct_coefficients, DctBlock, DctError, JpegDctImage};
+use crate::marker::{
+    parse_marker_stream_strict, JpegMarkerError, MARKER_APP11, MARKER_DHT, MARKER_DRI, MARKER_EOI,
+    MARKER_SOI, MARKER_SOS,
+};
 use crate::mcu::compute_disjoint_grid_mcus;
 use thiserror::Error;
 
@@ -250,6 +253,107 @@ fn encode_dct_block(
     Ok(())
 }
 
+/// Canonically re-encodes a baseline 8-bit JPEG from `source_jpeg`'s immutable pre-`SOS`
+/// header segments and a decoded `dct_image`.
+///
+/// Always emits:
+/// - `SOI` followed by immutable pre-`SOS` segments in their original order (single-`0xFF`
+///   marker framing, skipping `SOI`, `DHT`, `DRI`, `SOS`, and Esper `APP11` `"JP"` packets),
+/// - the 4 standard ITU-T T.81 Annex K `DHT` segments immediately before `SOS`,
+/// - a canonical `SOF0`-ordered `SOS` header (`Td/Ta = 0x00` for component 0, `0x11` for
+///   components `1..N`, `Ss = 0`, `Se = 63`, `AhAl = 0`),
+/// - the canonical Annex K entropy-coded scan (zero `DRI`/`RSTn`, `1`-bit flush padding),
+/// - `EOI` (`0xFF 0xD9`).
+pub fn encode_canonical_baseline_jpeg(
+    source_jpeg: &[u8],
+    dct_image: &JpegDctImage,
+) -> Result<Vec<u8>, WipeError> {
+    if dct_image.header.precision != 8 {
+        return Err(WipeError::UnsupportedPrecision {
+            precision: dct_image.header.precision,
+        });
+    }
+    let comp_count = dct_image.header.components.len();
+    if !(1..=4).contains(&comp_count) {
+        return Err(WipeError::UnsupportedComponentCount { count: comp_count });
+    }
+
+    let segments = parse_marker_stream_strict(source_jpeg).map_err(DctError::MarkerError)?;
+
+    let mut writer = BitWriter::new();
+    let dc_luma = standard_dc_luma_encoder();
+    let dc_chroma = standard_dc_chroma_encoder();
+    let ac_luma = standard_ac_luma_encoder();
+    let ac_chroma = standard_ac_chroma_encoder();
+
+    let mut last_dc = vec![0i16; comp_count];
+
+    for mcu in &dct_image.mcus {
+        for (comp_idx, blocks) in mcu.component_blocks.iter().enumerate() {
+            let (dc_enc, ac_enc) = if comp_idx == 0 {
+                (&dc_luma, &ac_luma)
+            } else {
+                (&dc_chroma, &ac_chroma)
+            };
+
+            for block in blocks {
+                encode_dct_block(block, &mut last_dc[comp_idx], dc_enc, ac_enc, &mut writer)?;
+            }
+        }
+    }
+
+    writer.flush();
+    let encoded_scan = writer.bytes;
+
+    let mut output = Vec::with_capacity(source_jpeg.len() + encoded_scan.len());
+    output.extend_from_slice(&[0xFF, MARKER_SOI]);
+
+    for seg in &segments {
+        if seg.marker == MARKER_SOI
+            || seg.marker == MARKER_DHT
+            || seg.marker == MARKER_DRI
+            || seg.marker == MARKER_SOS
+        {
+            continue;
+        }
+        if seg.marker == MARKER_APP11 && seg.payload.len() >= 2 && &seg.payload[0..2] == b"JP" {
+            continue;
+        }
+        let lp = seg
+            .payload
+            .len()
+            .checked_add(2)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or(DctError::MarkerError(JpegMarkerError::TruncatedSegment {
+                offset: seg.offset,
+            }))?;
+        output.push(0xFF);
+        output.push(seg.marker);
+        output.extend_from_slice(&lp.to_be_bytes());
+        output.extend_from_slice(seg.payload);
+    }
+
+    append_standard_dht_segments(&mut output);
+
+    // Canonical SOF0-ordered SOS segment (Ss=0, Se=63, AhAl=0)
+    let sos_lp = (6 + 2 * comp_count) as u16;
+    output.push(0xFF);
+    output.push(MARKER_SOS);
+    output.extend_from_slice(&sos_lp.to_be_bytes());
+    output.push(comp_count as u8);
+    for (i, comp) in dct_image.header.components.iter().enumerate() {
+        output.push(comp.id);
+        output.push(if i == 0 { 0x00 } else { 0x11 });
+    }
+    output.extend_from_slice(&[0x00, 0x3F, 0x00]);
+
+    output.extend_from_slice(&encoded_scan);
+    output.push(0xFF);
+    output.push(MARKER_EOI);
+
+    Ok(output)
+}
+
 /// Perform lossless MCU wipe redaction on specified tiles.
 ///
 /// For each wiped tile k in `wiped_tiles`:
@@ -264,7 +368,12 @@ pub fn wipe_tiles_lossless(original_jpeg: &[u8], wiped_tiles: &[u8]) -> Result<V
     }
 
     // 1. Extract DCT coefficients and verify 8-bit baseline compatibility with standard Annex K tables
-    let mut dct_image = extract_dct_coefficients(original_jpeg)?;
+    let mut dct_image = extract_dct_coefficients(original_jpeg).map_err(|e| match e {
+        DctError::UnsupportedPrecision { precision } => {
+            WipeError::UnsupportedPrecision { precision }
+        }
+        other => WipeError::Dct(other),
+    })?;
     if dct_image.header.precision != 8 {
         return Err(WipeError::UnsupportedPrecision {
             precision: dct_image.header.precision,
@@ -296,74 +405,8 @@ pub fn wipe_tiles_lossless(original_jpeg: &[u8], wiped_tiles: &[u8]) -> Result<V
         }
     }
 
-    // 3. Re-encode scan data losslessly using standard Huffman tables
-    let mut writer = BitWriter::new();
-    let dc_luma = standard_dc_luma_encoder();
-    let dc_chroma = standard_dc_chroma_encoder();
-    let ac_luma = standard_ac_luma_encoder();
-    let ac_chroma = standard_ac_chroma_encoder();
-
-    let mut last_dc = vec![0i16; dct_image.header.components.len()];
-
-    for mcu in &dct_image.mcus {
-        for (comp_idx, blocks) in mcu.component_blocks.iter().enumerate() {
-            let (dc_enc, ac_enc) = if comp_idx == 0 {
-                (&dc_luma, &ac_luma)
-            } else {
-                (&dc_chroma, &ac_chroma)
-            };
-
-            for block in blocks {
-                encode_dct_block(block, &mut last_dc[comp_idx], dc_enc, ac_enc, &mut writer)?;
-            }
-        }
-    }
-
-    writer.flush();
-    let encoded_scan = writer.bytes;
-
-    // 4. Reconstruct JPEG container up to SOS, replacing custom DHT tables with standard Annex K tables
-    // and stripping DRI markers (since the re-encoded scan omits RSTn markers).
-    let segments = parse_marker_stream(original_jpeg).map_err(DctError::MarkerError)?;
-    let mut output = Vec::with_capacity(original_jpeg.len() + encoded_scan.len());
-    let mut dht_written = false;
-
-    for seg in &segments {
-        if seg.marker == MARKER_SOS {
-            if !dht_written {
-                append_standard_dht_segments(&mut output);
-            }
-            let mut sos_bytes = original_jpeg[seg.offset..seg.offset + seg.length].to_vec();
-            if sos_bytes.len() >= 5 {
-                let ns = sos_bytes[4] as usize;
-                for i in 0..ns {
-                    let td_ta_pos = 5 + i * 2 + 1;
-                    if td_ta_pos < sos_bytes.len() {
-                        sos_bytes[td_ta_pos] = if i == 0 { 0x00 } else { 0x11 };
-                    }
-                }
-            }
-            output.extend_from_slice(&sos_bytes);
-            break;
-        } else if seg.marker == MARKER_DHT {
-            if !dht_written {
-                append_standard_dht_segments(&mut output);
-                dht_written = true;
-            }
-        } else if seg.marker == MARKER_DRI {
-            // Re-encoded scan does not insert restart markers; drop DRI so decoders do not expect RSTn.
-            continue;
-        } else {
-            output.extend_from_slice(&original_jpeg[seg.offset..seg.offset + seg.length]);
-        }
-    }
-
-    output.extend_from_slice(&encoded_scan);
-    // Append EOI
-    output.push(0xFF);
-    output.push(MARKER_EOI);
-
-    Ok(output)
+    // 3. Emit canonical Annex K baseline JPEG
+    encode_canonical_baseline_jpeg(original_jpeg, &dct_image)
 }
 
 fn append_standard_dht_segments(output: &mut Vec<u8>) {

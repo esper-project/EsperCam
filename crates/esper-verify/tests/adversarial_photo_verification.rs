@@ -1070,3 +1070,170 @@ fn test_15_redacted_photo_rejects_duplicate_audio_and_invalid_redacted_leaves() 
         );
     }
 }
+
+// ============================================================================
+// 4. Two-Layer JPEG Hardening & Canonical Redacted Encoding Adversarial Tests
+// ============================================================================
+
+fn build_valid_redacted_photo() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let raw_jpeg = build_synthetic_baseline_jpeg(128, 128);
+    let signer = MockPhotoSigner::new();
+    let signed_jpeg = sign_test_photo(&raw_jpeg, &signer, 1, true);
+
+    let orig_jumbf = extract_app11_jumbf(&signed_jpeg).unwrap();
+    let orig_cbor = esper_jumbf::extract_jumbf_manifest(&orig_jumbf).unwrap();
+    let mut manifest = esper_manifest::deserialize_manifest(&orig_cbor).unwrap();
+
+    let pre_stripped = strip_app11_markers(&signed_jpeg).unwrap();
+    let seed = manifest.segment_disclosures[0]
+        .salt_disclosure
+        .seed
+        .unwrap();
+    let salts = esper_crypto::derive_all_salts(&seed);
+    let orig_leaf_1 = esper_crypto::leaf_hash(&salts[1], &pre_stripped);
+    let orig_digest_0 = manifest.segment_disclosures[0]
+        .dk_table
+        .as_ref()
+        .unwrap()
+        .tiles[0]
+        .clone();
+    let orig_leaf_2 = esper_crypto::leaf_hash(&salts[2], &orig_digest_0);
+
+    manifest.redacted_leaves = Some(vec![
+        RedactedLeafEntry::new(1, 1, orig_leaf_1),
+        RedactedLeafEntry::new(1, 2, orig_leaf_2),
+    ]);
+    let covering_nodes = esper_crypto::compute_covering_nodes(&seed, &[1, 2]);
+    manifest.segment_disclosures[0].salt_disclosure =
+        esper_types::SaltDisclosure::punctured(covering_nodes);
+    manifest.segment_disclosures[0]
+        .dk_table
+        .as_mut()
+        .unwrap()
+        .tiles[0]
+        .clear();
+
+    let wiped_stripped = wipe_tiles_lossless(&pre_stripped, &[1]).unwrap();
+    let new_jumbf =
+        esper_jumbf::wrap_jumbf_manifest(&esper_manifest::serialize_manifest(&manifest).unwrap());
+    (signed_jpeg, wiped_stripped, new_jumbf)
+}
+
+#[test]
+fn test_16_path_b_rejects_jpeg_parser_differentials_and_non_canonical_encodings() {
+    let (signed_jpeg, wiped_stripped, jumbf) = build_valid_redacted_photo();
+
+    // Sanity check: unmodified canonical redacted photo verifies cleanly
+    let valid_redacted = inject_app11_jumbf(&wiped_stripped, &jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&valid_redacted, true).authenticity_status,
+        AuthenticityStatus::VerifiedRedactedExact
+    );
+
+    let segs = esper_jpeg::parse_marker_stream_strict(&wiped_stripped).unwrap();
+    let first_dht = segs
+        .iter()
+        .find(|s| s.marker == esper_jpeg::MARKER_DHT)
+        .unwrap();
+    let sos = segs.iter().find(|s| s.marker == MARKER_SOS).unwrap();
+
+    // 1. Duplicate DHT table appended after first DHT
+    let mut dup_dht = Vec::new();
+    dup_dht.extend_from_slice(&wiped_stripped[..sos.offset]);
+    dup_dht
+        .extend_from_slice(&wiped_stripped[first_dht.offset..first_dht.offset + first_dht.length]);
+    dup_dht.extend_from_slice(&wiped_stripped[sos.offset..]);
+    let dup_dht_jpeg = inject_app11_jumbf(&dup_dht, &jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&dup_dht_jpeg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 2. Swapped Cb/Cr component order in SOS
+    let mut swapped_sos = wiped_stripped.clone();
+    // SOS payload: [Ns=3, id1, t1, id2, t2, id3, t3, Ss, Se, AhAl]
+    let comp2_off = sos.offset + 4 + 3;
+    let comp3_off = sos.offset + 4 + 5;
+    swapped_sos.swap(comp2_off, comp3_off);
+    swapped_sos.swap(comp2_off + 1, comp3_off + 1);
+    let swapped_sos_jpeg = inject_app11_jumbf(&swapped_sos, &jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&swapped_sos_jpeg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 3. Valid non-canonical single DHT (rename DC chroma dest_id from 1 -> 2 in DHT and SOS)
+    let mut custom_dht = wiped_stripped.clone();
+    let dc_chroma = segs
+        .iter()
+        .find(|s| s.marker == esper_jpeg::MARKER_DHT && s.payload[0] == 0x01)
+        .unwrap();
+    custom_dht[dc_chroma.offset + 4] = 0x02;
+    custom_dht[sos.offset + 4 + 4] = 0x21; // Cb DC=2, AC=1
+    custom_dht[sos.offset + 4 + 6] = 0x21; // Cr DC=2, AC=1
+    let custom_dht_jpeg = inject_app11_jumbf(&custom_dht, &jumbf, 1).unwrap();
+    let rep_custom = verify_session(&custom_dht_jpeg, true);
+    assert_eq!(
+        rep_custom.authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+    assert!(
+        rep_custom
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("canonical Annex K"),
+        "expected canonical Annex K rejection, got {:?}",
+        rep_custom.failure_reason
+    );
+
+    // 4. Valid DRI + matching RSTn markers injected into redacted photo (no DCT change)
+    let mut dri_only = Vec::new();
+    dri_only.extend_from_slice(&wiped_stripped[..sos.offset]);
+    dri_only.extend_from_slice(&[0xFF, esper_jpeg::MARKER_DRI, 0x00, 0x04, 0x00, 0x40]);
+    dri_only.extend_from_slice(&wiped_stripped[sos.offset..]);
+    let dri_jpeg = inject_app11_jumbf(&dri_only, &jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&dri_jpeg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 5. Mid-scan RST0 marker when DRI == 0
+    let mut mid_rst = wiped_stripped[..sos.offset + sos.length].to_vec();
+    mid_rst.extend_from_slice(&[0xFF, 0xD0]);
+    mid_rst.extend_from_slice(&wiped_stripped[sos.offset + sos.length..]);
+    let mid_rst_jpeg = inject_app11_jumbf(&mid_rst, &jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&mid_rst_jpeg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    // 6. Extra 0xFF fill byte before DQT on Path B (canonical re-encode) and Path A (Leaf 1)
+    let dqt = segs
+        .iter()
+        .find(|s| s.marker == esper_jpeg::MARKER_DQT)
+        .unwrap();
+    let mut fill_b = Vec::with_capacity(wiped_stripped.len() + 1);
+    fill_b.extend_from_slice(&wiped_stripped[..dqt.offset]);
+    fill_b.push(0xFF);
+    fill_b.extend_from_slice(&wiped_stripped[dqt.offset..]);
+    let fill_b_jpeg = inject_app11_jumbf(&fill_b, &jumbf, 1).unwrap();
+    assert_eq!(
+        verify_session(&fill_b_jpeg, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+
+    let signed_segs = esper_jpeg::parse_marker_stream_strict(&signed_jpeg).unwrap();
+    let signed_dqt = signed_segs
+        .iter()
+        .find(|s| s.marker == esper_jpeg::MARKER_DQT)
+        .unwrap();
+    let mut fill_a = Vec::with_capacity(signed_jpeg.len() + 1);
+    fill_a.extend_from_slice(&signed_jpeg[..signed_dqt.offset]);
+    fill_a.push(0xFF);
+    fill_a.extend_from_slice(&signed_jpeg[signed_dqt.offset..]);
+    assert_eq!(
+        verify_session(&fill_a, true).authenticity_status,
+        AuthenticityStatus::TamperedInvalid
+    );
+}

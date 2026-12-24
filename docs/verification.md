@@ -36,7 +36,7 @@ Redacts 1-based `8x8` spatial tiles (`1..=64`) on `.jpg` photos, rewriting the `
 cargo run -q -p esper-cli -- redact <INPUT.jpg> --output <OUTPUT.jpg> --tiles 1,2
 ```
 
-> **Note:** Editing and redaction in `0.1.0` are scoped to lossless `.jpg` photo tile wiping only. Passing `.mp4` video or audio slice inputs fails closed with an unsupported-media placeholder error (`Video redaction is not implemented in this MVP release`).
+> **Note:** Editing and redaction in `0.1.0` are scoped to lossless `.jpg` photo tile wiping only. Passing `.mp4` video or audio slice inputs fails closed with an unsupported-media placeholder error (`Video redaction is not implemented in this MVP release`). Redacted `.jpg` files verified as `VERIFIED_REDACTED_EXACT` must match the canonical ITU-T T.81 Annex K baseline encoding emitted by `wipe_tiles_lossless` (standard Annex K `DHT` segments immediately before a canonical `SOF0`-ordered `SOS`, no `DRI`/`RSTn`, single-`0xFF` pre-`SOS` framing, and `1`-bit scan flush padding).
 
 ### `esper vectors gen`
 
@@ -70,7 +70,7 @@ cargo run -q -p esper-cli -- vectors gen --out-dir test-vectors/v1
 | `INCONCLUSIVE` | Calibration, skew, or observability gate failed, or `1000 < p_nonplanar_bp < 1800`. |
 | `TELEMETRY_ABSENT` | No Layer 1 telemetry recorded (`ext_id = 0`, such as Video Mode in `0.1.0`; Video Mode 3D telemetry is planned future work). |
 
-> **Note on `time_bounds`:** Offline RFC 3161 CMS/ESS/X.509/TSTInfo verification validates `t_min` and `t_max` against bundled public TSA root CAs (and any `--tsa-root` certificates), setting `verified_offline = true` when all present tokens verify against production trusted roots and `tsa_pq_protected = true` when verified tokens use pure ML-DSA (RFC 9881/9882). Software mock test roots (`--allow-test-roots`) keep `verified_offline = false`.
+> **Note on `time_bounds`:** Offline RFC 3161 CMS/ESS/X.509/TSTInfo verification validates `t_min` and `t_max` against bundled public TSA root CAs (and any `--tsa-root` certificates), setting `verified_offline = true` when all present tokens verify against production trusted roots and `tsa_pq_protected = true` when verified tokens use pure ML-DSA (RFC 9881/9882). Software mock test roots (`--allow-test-roots`) keep `verified_offline = false`. Because `t_max_receipt` is fetched after `Final_Chain_Hash` is sealed and is not signed by the device, a third party can strip `t_max_receipt` (leaving `t_max: null`) or replace it with a later RFC 3161 TSA token, though they cannot backdate `T_max` earlier than capture.
 
 ---
 
