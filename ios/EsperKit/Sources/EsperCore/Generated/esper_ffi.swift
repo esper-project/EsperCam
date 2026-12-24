@@ -3394,6 +3394,104 @@ public func FfiConverterTypeVerificationReport_lower(_ value: VerificationReport
 }
 
 
+public struct VerifiedAppAttestInfo {
+    public var isProductionEnv: Bool
+    public var usedTestRoot: Bool
+    public var rpIdHashHex: String
+    public var credentialIdHex: String
+    public var credNotBeforeMs: UInt64
+    public var credNotAfterMs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(isProductionEnv: Bool, usedTestRoot: Bool, rpIdHashHex: String, credentialIdHex: String, credNotBeforeMs: UInt64, credNotAfterMs: UInt64) {
+        self.isProductionEnv = isProductionEnv
+        self.usedTestRoot = usedTestRoot
+        self.rpIdHashHex = rpIdHashHex
+        self.credentialIdHex = credentialIdHex
+        self.credNotBeforeMs = credNotBeforeMs
+        self.credNotAfterMs = credNotAfterMs
+    }
+}
+
+
+
+extension VerifiedAppAttestInfo: Equatable, Hashable {
+    public static func ==(lhs: VerifiedAppAttestInfo, rhs: VerifiedAppAttestInfo) -> Bool {
+        if lhs.isProductionEnv != rhs.isProductionEnv {
+            return false
+        }
+        if lhs.usedTestRoot != rhs.usedTestRoot {
+            return false
+        }
+        if lhs.rpIdHashHex != rhs.rpIdHashHex {
+            return false
+        }
+        if lhs.credentialIdHex != rhs.credentialIdHex {
+            return false
+        }
+        if lhs.credNotBeforeMs != rhs.credNotBeforeMs {
+            return false
+        }
+        if lhs.credNotAfterMs != rhs.credNotAfterMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(isProductionEnv)
+        hasher.combine(usedTestRoot)
+        hasher.combine(rpIdHashHex)
+        hasher.combine(credentialIdHex)
+        hasher.combine(credNotBeforeMs)
+        hasher.combine(credNotAfterMs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVerifiedAppAttestInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VerifiedAppAttestInfo {
+        return
+            try VerifiedAppAttestInfo(
+                isProductionEnv: FfiConverterBool.read(from: &buf), 
+                usedTestRoot: FfiConverterBool.read(from: &buf), 
+                rpIdHashHex: FfiConverterString.read(from: &buf), 
+                credentialIdHex: FfiConverterString.read(from: &buf), 
+                credNotBeforeMs: FfiConverterUInt64.read(from: &buf), 
+                credNotAfterMs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: VerifiedAppAttestInfo, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.isProductionEnv, into: &buf)
+        FfiConverterBool.write(value.usedTestRoot, into: &buf)
+        FfiConverterString.write(value.rpIdHashHex, into: &buf)
+        FfiConverterString.write(value.credentialIdHex, into: &buf)
+        FfiConverterUInt64.write(value.credNotBeforeMs, into: &buf)
+        FfiConverterUInt64.write(value.credNotAfterMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedAppAttestInfo_lift(_ buf: RustBuffer) throws -> VerifiedAppAttestInfo {
+    return try FfiConverterTypeVerifiedAppAttestInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedAppAttestInfo_lower(_ value: VerifiedAppAttestInfo) -> RustBuffer {
+    return FfiConverterTypeVerifiedAppAttestInfo.lower(value)
+}
+
+
 public struct VerifiedTsaToken {
     public var tokenDer: Data
     public var genTimeUnixMs: UInt64
@@ -3479,12 +3577,14 @@ public func FfiConverterTypeVerifiedTsaToken_lower(_ value: VerifiedTsaToken) ->
 public struct VerifyOptions {
     public var allowTestRoots: Bool
     public var verifyRedacted: Bool
+    public var allowedAppIds: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(allowTestRoots: Bool, verifyRedacted: Bool) {
+    public init(allowTestRoots: Bool, verifyRedacted: Bool, allowedAppIds: [String] = []) {
         self.allowTestRoots = allowTestRoots
         self.verifyRedacted = verifyRedacted
+        self.allowedAppIds = allowedAppIds
     }
 }
 
@@ -3498,12 +3598,16 @@ extension VerifyOptions: Equatable, Hashable {
         if lhs.verifyRedacted != rhs.verifyRedacted {
             return false
         }
+        if lhs.allowedAppIds != rhs.allowedAppIds {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(allowTestRoots)
         hasher.combine(verifyRedacted)
+        hasher.combine(allowedAppIds)
     }
 }
 
@@ -3516,13 +3620,15 @@ public struct FfiConverterTypeVerifyOptions: FfiConverterRustBuffer {
         return
             try VerifyOptions(
                 allowTestRoots: FfiConverterBool.read(from: &buf), 
-                verifyRedacted: FfiConverterBool.read(from: &buf)
+                verifyRedacted: FfiConverterBool.read(from: &buf), 
+                allowedAppIds: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
     public static func write(_ value: VerifyOptions, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.allowTestRoots, into: &buf)
         FfiConverterBool.write(value.verifyRedacted, into: &buf)
+        FfiConverterSequenceString.write(value.allowedAppIds, into: &buf)
     }
 }
 
@@ -4121,6 +4227,31 @@ fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeAudioRedactionSlice: FfiConverterRustBuffer {
     typealias SwiftType = [AudioRedactionSlice]
 
@@ -4220,6 +4351,22 @@ public func buildSyntheticPhoto(width: UInt32, height: UInt32) -> Data {
     uniffi_esper_ffi_fn_func_build_synthetic_photo(
         FfiConverterUInt32.lower(width),
         FfiConverterUInt32.lower(height),$0
+    )
+})
+}
+/**
+ * Builds a deterministic X.509 App Attest CBOR attestation envelope signed by the
+ * Esper Test App Attestation PKI (permitted only under `allow_test_roots = true`).
+ */
+public func buildTestAppAttestEnvelope(dskP256Compressed: Data, dskMldsa65: Data, appId: String, productionAaguid: Bool, notBeforeMs: UInt64, notAfterMs: UInt64)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+    uniffi_esper_ffi_fn_func_build_test_app_attest_envelope(
+        FfiConverterData.lower(dskP256Compressed),
+        FfiConverterData.lower(dskMldsa65),
+        FfiConverterString.lower(appId),
+        FfiConverterBool.lower(productionAaguid),
+        FfiConverterUInt64.lower(notBeforeMs),
+        FfiConverterUInt64.lower(notAfterMs),$0
     )
 })
 }
@@ -4327,6 +4474,23 @@ public func redactJpegTiles(jpegBytes: Data, wipedTiles: Data)throws  -> Data {
     )
 })
 }
+/**
+ * Cryptographically verifies an Apple App Attest CBOR attestation envelope against the
+ * pinned Apple App Attestation Root CA (or Esper's deterministic test root when
+ * `allow_test_roots = true`) and the caller's hybrid DSK public keys.
+ */
+public func verifyAppAttestEnrollment(attestationCbor: Data, dskP256Compressed: Data, dskMldsa65: Data, expectedAppId: String?, allowDevEnv: Bool, allowTestRoots: Bool)throws  -> VerifiedAppAttestInfo {
+    return try  FfiConverterTypeVerifiedAppAttestInfo.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+    uniffi_esper_ffi_fn_func_verify_app_attest_enrollment(
+        FfiConverterData.lower(attestationCbor),
+        FfiConverterData.lower(dskP256Compressed),
+        FfiConverterData.lower(dskMldsa65),
+        FfiConverterOptionString.lower(expectedAppId),
+        FfiConverterBool.lower(allowDevEnv),
+        FfiConverterBool.lower(allowTestRoots),$0
+    )
+})
+}
 public func verifyFile(path: String, options: VerifyOptions, decoder: FrameDecoder?) -> VerificationReport {
     return try!  FfiConverterTypeVerificationReport.lift(try! rustCall() {
     uniffi_esper_ffi_fn_func_verify_file(
@@ -4382,6 +4546,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_esper_ffi_checksum_func_build_synthetic_photo() != 43493) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_esper_ffi_checksum_func_build_test_app_attest_envelope() != 45578) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_esper_ffi_checksum_func_build_test_tsa_token_mldsa65() != 29897) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4419,6 +4586,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_func_redact_jpeg_tiles() != 58725) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_esper_ffi_checksum_func_verify_app_attest_enrollment() != 57507) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_esper_ffi_checksum_func_verify_file() != 33367) {

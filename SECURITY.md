@@ -5,7 +5,7 @@
 EsperCam is currently **experimental (`0.1.0`)** and has **not** undergone an independent cryptographic or security audit.
 
 In particular, one verification and hardening limitation applies in `0.1.0`:
-1. **Hardware certificate chain validation (`crates/esper-attest/src/trust_store.rs`):** `validate_signer_cert` fails closed on `cert_type` `2`, `3`, and `16`. For `cert_type = 1` (Apple App Attest), it parses the CBOR envelope and `authData` and fails closed unless `allow_test_roots` is enabled (returning `UNKNOWN_UNTRUSTED` rather than `APPLE_SEP_ATTESTED`), because Apple App Attestation Root CA X.509 chain verification and hardware public-key nonce binding are not yet implemented.
+1. **Unimplemented hardware attestation formats (`crates/esper-attest/src/trust_store.rs`):** `validate_signer_cert_at_time` implements full 9-step pure-Rust Apple App Attest (`cert_type = 1`) verification against the pinned official Apple App Attestation Root CA and hashed `rpIdHash` pins, while failing closed on `cert_type` `2` (Android KeyAttest), `3` (TPM/ATECC), and `16` (RFC 9474 Blind Certificate). Physical `iPhone 15` (`iPhone15,4`, `iOS 26+`) Debug and Release Apple-issued `credCert` chains were verified manually, while automated CI tests offline using the deterministic ECDSA test PKI.
 
 See [docs/threat-model.md](./docs/threat-model.md) for the complete trust boundary and non-goals.
 
@@ -43,4 +43,4 @@ Include as much of the following as possible:
 * Physical "analog hole" attacks (capturing genuinely 3D staged scenes, physical sculptures, or stereoscopic displays that satisfy the physical depth bounds documented in [docs/threat-model.md](./docs/threat-model.md)).
 * Compromised device kernels or OS-level camera/sensor spoofing prior to framework ingestion.
 * Verification passes produced when `--allow-test-roots` / `allow_test_roots: true` is explicitly enabled.
-* Placeholder/scaffold components and `0.1.0` limits explicitly documented above (`services/blind-ca`, `crates/esper-net`, deferred video/audio redaction placeholders in `crates/esper-redact/src/video.rs` and `EsperEditing`, and the pending Apple App Attest X.509 chain and nonce-binding checks).
+* Placeholder/scaffold components and `0.1.0` limits explicitly documented above (`services/blind-ca`, `crates/esper-net`, deferred video/audio redaction placeholders in `crates/esper-redact/src/video.rs` and `EsperEditing`, and unimplemented `cert_type` `2`, `3`, and `16` validators).

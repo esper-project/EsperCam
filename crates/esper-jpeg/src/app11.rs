@@ -186,9 +186,8 @@ pub fn strip_app11_markers(jpeg_bytes: &[u8]) -> Result<Vec<u8>, App11Error> {
         }
 
         if marker == MARKER_SOI || marker == 0xD9 /* EOI */ || (0xD0..=0xD7).contains(&marker) {
-            // Standalone marker: append 0xFF <marker>
-            stripped.push(0xFF);
-            stripped.push(marker);
+            // Standalone marker: preserve exact original bytes (including any 0xFF fill bytes)
+            stripped.extend_from_slice(&jpeg_bytes[marker_start..cursor]);
             continue;
         }
 
@@ -226,10 +225,8 @@ pub fn strip_app11_markers(jpeg_bytes: &[u8]) -> Result<Vec<u8>, App11Error> {
             }
         }
 
-        // Retain all other segments verbatim
-        stripped.push(0xFF);
-        stripped.push(marker);
-        stripped.extend_from_slice(&jpeg_bytes[cursor..seg_end]);
+        // Retain all other segments verbatim (including any 0xFF fill bytes)
+        stripped.extend_from_slice(&jpeg_bytes[marker_start..seg_end]);
         cursor = seg_end;
 
         // If this was SOS (0xDA), remainder of file is entropy scan data until EOI

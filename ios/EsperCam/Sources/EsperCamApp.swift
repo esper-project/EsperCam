@@ -28,9 +28,15 @@ struct EsperCamApp: App {
         }
     }
 
-    /// Pre-fetches a production RFC 3161 `T_min` token (`isTestMode: false`, never caching offline
-    /// test tokens) and drains any queued `T_max` receipts via shared Keychain / `EsperStorageManager` state.
+    /// Pre-fetches Apple App Attest enrollment and a production RFC 3161 `T_min` token (`isTestMode: false`,
+    /// never caching offline test tokens) and drains any queued `T_max` receipts via shared Keychain state.
     private func refreshTimeTokens() async {
+        #if DEBUG
+        let allowDevAttest = true
+        #else
+        let allowDevAttest = false
+        #endif
+        await securityManager.prefetchAppAttestIfNeeded(allowDevEnv: allowDevAttest)
         await securityManager.prefetchTMinIfNeeded(isTestMode: false)
         let upgraded = await storageManager.processPendingTMaxQueue(securityManager: securityManager)
         if upgraded > 0 {

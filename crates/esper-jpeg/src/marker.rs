@@ -32,6 +32,14 @@ pub enum JpegMarkerError {
     MissingSos,
     #[error("Progressive JPEG is not supported for header commitment; baseline SOF0 required")]
     UnsupportedProgressive,
+    #[error("Duplicate component id {component_id} in SOF frame header")]
+    DuplicateComponentId { component_id: u8 },
+    #[error("Invalid quantization table id {table_id} (must be 0..=3)")]
+    InvalidQuantTableId { table_id: u8 },
+    #[error("Invalid or malformed DQT segment at offset {offset}")]
+    InvalidDqt { offset: usize },
+    #[error("Missing quantization table id {table_id} referenced by SOF frame header")]
+    MissingQuantTable { table_id: u8 },
 }
 
 pub const MARKER_SOI: u8 = 0xD8; // Start of Image
@@ -272,7 +280,7 @@ pub fn parse_marker_stream_strict<'a>(
 /// the entropy-coded `SOS` scan).
 pub fn compute_jpeg_header_root(stripped_jpeg: &[u8]) -> Result<[u8; 32], JpegMarkerError> {
     let segments = parse_marker_stream_strict(stripped_jpeg)?;
-    let header = parse_frame_header(stripped_jpeg)?;
+    let header = parse_frame_header_from_segments(&segments)?;
     if header.is_progressive {
         return Err(JpegMarkerError::UnsupportedProgressive);
     }
@@ -302,10 +310,11 @@ pub fn compute_jpeg_header_root(stripped_jpeg: &[u8]) -> Result<[u8; 32], JpegMa
     Ok(hasher.finalize().into())
 }
 
-/// Parse the SOF frame header (SOF0 or SOF2) from JPEG bytes.
-pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerError> {
-    let segments = parse_marker_stream(data)?;
-    for seg in &segments {
+/// Parse the SOF frame header (SOF0 or SOF2) from already-parsed JPEG marker segments.
+pub fn parse_frame_header_from_segments(
+    segments: &[MarkerSegment<'_>],
+) -> Result<JpegFrameHeader, JpegMarkerError> {
+    for seg in segments {
         if seg.marker == MARKER_SOF0 || seg.marker == MARKER_SOF2 {
             let p = seg.payload;
             if p.len() < 6 {
@@ -320,10 +329,12 @@ pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerErro
             if width == 0 || height == 0 {
                 return Err(JpegMarkerError::InvalidDimensions { width, height });
             }
-            if num_components == 0 {
-                return Err(JpegMarkerError::InvalidComponentCount { count: 0 });
+            if num_components == 0 || num_components > 4 {
+                return Err(JpegMarkerError::InvalidComponentCount {
+                    count: num_components,
+                });
             }
-            if p.len() < 6 + num_components * 3 {
+            if p.len() != 6 + num_components * 3 {
                 return Err(JpegMarkerError::TruncatedSegment { offset: seg.offset });
             }
 
@@ -339,6 +350,14 @@ pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerErro
                 let v_samp = samp & 0x0F;
                 let quant_table_id = p[base + 2];
 
+                if components.iter().any(|c: &JpegComponent| c.id == id) {
+                    return Err(JpegMarkerError::DuplicateComponentId { component_id: id });
+                }
+                if quant_table_id > 3 {
+                    return Err(JpegMarkerError::InvalidQuantTableId {
+                        table_id: quant_table_id,
+                    });
+                }
                 if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) {
                     return Err(JpegMarkerError::InvalidSamplingFactor {
                         component_id: id,
@@ -380,6 +399,59 @@ pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerErro
     }
 
     Err(JpegMarkerError::MissingFrameHeader)
+}
+
+/// Validates all `DQT` segments strictly per ITU-T T.81 Table B.5 and ensures every
+/// quantization table referenced by `header.components` is defined.
+pub fn validate_dqt_segments(
+    segments: &[MarkerSegment<'_>],
+    header: &JpegFrameHeader,
+) -> Result<(), JpegMarkerError> {
+    let mut defined_tables = [false; 4];
+
+    for seg in segments {
+        if seg.marker != MARKER_DQT {
+            continue;
+        }
+        let p = seg.payload;
+        if p.is_empty() {
+            return Err(JpegMarkerError::InvalidDqt { offset: seg.offset });
+        }
+        let mut cursor = 0usize;
+        while cursor < p.len() {
+            let pq_tq = p[cursor];
+            cursor += 1;
+            let pq = pq_tq >> 4;
+            let tq = pq_tq & 0x0F;
+            if pq > 1 || (header.precision == 8 && pq != 0) || tq > 3 {
+                return Err(JpegMarkerError::InvalidDqt { offset: seg.offset });
+            }
+            let table_bytes = if pq == 0 { 64usize } else { 128usize };
+            cursor = cursor
+                .checked_add(table_bytes)
+                .ok_or(JpegMarkerError::InvalidDqt { offset: seg.offset })?;
+            if cursor > p.len() {
+                return Err(JpegMarkerError::InvalidDqt { offset: seg.offset });
+            }
+            defined_tables[tq as usize] = true;
+        }
+    }
+
+    for comp in &header.components {
+        if !defined_tables[comp.quant_table_id as usize] {
+            return Err(JpegMarkerError::MissingQuantTable {
+                table_id: comp.quant_table_id,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse the SOF frame header (SOF0 or SOF2) from JPEG bytes.
+pub fn parse_frame_header(data: &[u8]) -> Result<JpegFrameHeader, JpegMarkerError> {
+    let segments = parse_marker_stream(data)?;
+    parse_frame_header_from_segments(&segments)
 }
 
 #[cfg(test)]

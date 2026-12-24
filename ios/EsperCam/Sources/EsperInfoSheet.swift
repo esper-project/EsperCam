@@ -3,13 +3,19 @@ import SwiftUI
 /// Simple user-facing guide to Esper, the Seal, and sharing.
 public struct EsperInfoSheet: View {
     @Binding public var isDeveloperMode: Bool
+    public let attestationStatusLabel: String
+    public let onReenrollAppAttest: (() -> Void)?
     public let onDismiss: () -> Void
 
     public init(
         isDeveloperMode: Binding<Bool> = .constant(false),
+        attestationStatusLabel: String = "Unknown",
+        onReenrollAppAttest: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self._isDeveloperMode = isDeveloperMode
+        self.attestationStatusLabel = attestationStatusLabel
+        self.onReenrollAppAttest = onReenrollAppAttest
         self.onDismiss = onDismiss
     }
 
@@ -64,6 +70,23 @@ public struct EsperInfoSheet: View {
                             title: "Sharing & Verification",
                             description: "Captures are saved to your Esper album in Photos. Share via AirDrop, Files, or Messages (original file) to preserve the Esper manifest, or tap Import / Verify on the viewfinder to inspect any file."
                         )
+
+                        Divider()
+
+                        InfoGuideRow(
+                            icon: "cpu.fill",
+                            color: .teal,
+                            title: "Hardware Attestation",
+                            description: attestationStatusLabel
+                        )
+
+                        if isDeveloperMode, let onReenrollAppAttest {
+                            Button(action: onReenrollAppAttest) {
+                                Label("Re-enroll App Attest", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                        }
 
                         Divider()
 

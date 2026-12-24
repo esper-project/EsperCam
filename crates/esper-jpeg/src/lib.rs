@@ -31,4 +31,4 @@ pub use marker::{
     MARKER_SOI, MARKER_SOS,
 };
 pub use mcu::{compute_disjoint_grid_mcus, find_tile_for_mcu, TileMcuBounds};
-pub use wipe::{wipe_tiles_lossless, BitWriter, WipeError};
+pub use wipe::{encode_canonical_baseline_jpeg, wipe_tiles_lossless, BitWriter, WipeError};

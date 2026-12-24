@@ -7,7 +7,7 @@ import init, {
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const CLICK_DRAG_THRESHOLD_PX = 6;
-const LAPTOP_SCREEN_BOX = { x0: 0.25, y0: 0.18, x1: 0.86, y1: 0.48 };
+const LAPTOP_SCREEN_BOX = { x0: 0.10, y0: 0.085, x1: 0.79, y1: 0.42 };
 
 // Reveal timing for verifier results. The WASM run itself finishes before the
 // first frame; this stagger only paces how the real result is shown.
@@ -131,7 +131,6 @@ function evaluateReportData(report, options = {}) {
   const tel = report.telemetry_evaluation ? report.telemetry_evaluation.overall_verdict : null;
   const failure = report.failure_reason || "";
   const isStrictDevKeyRejection =
-    options.isCustomFile &&
     !options.allowTestRoots &&
     auth === "TAMPERED_INVALID" &&
     failure.includes("--allow-test-roots");
@@ -145,8 +144,8 @@ function evaluateReportData(report, options = {}) {
   if (isStrictDevKeyRejection) {
     verdictClass = "warning";
     code = "DEV KEY";
-    badge = "Beta Signing Key (Strict Mode)";
-    headline = "Signed with a beta key. Tick “Accept pre-release beta signing keys” to inspect it.";
+    badge = "Dev / Test Signing Key Rejected";
+    headline = "Signed with a dev or test key. Tick “Accept dev / sandbox signing keys” to inspect it.";
   } else if (isSpoofFlagged) {
     verdictClass = "warning";
     code = "2D PLANE";
@@ -221,7 +220,9 @@ function evaluateReportData(report, options = {}) {
     const algLabel = isPq ? "P-256 + ML-DSA-65" : "Classical signature";
     const root = report.hardware_trust_root;
     if (root === "APPLE_SEP_ATTESTED") {
-      crypto = ["ok", `Apple SEP · ${algLabel}`];
+      crypto = ["ok", `Apple SEP (App Attest) · ${algLabel}`];
+    } else if (root === "APPLE_SEP_DEV_ATTESTED") {
+      crypto = ["warn", `Apple Sandbox Dev · ${algLabel}`];
     } else if (root === "SOFTWARE_MOCK_ROOT" || root === "UNKNOWN_UNTRUSTED") {
       crypto = ["ok", `${algLabel} (dev\u00A0key)`];
     } else {
@@ -332,7 +333,7 @@ function setEditMark(visible) {
   }
 }
 
-function verifyIntoCard(reportKey, bytes, allowTestRoots = true, options = {}) {
+function verifyIntoCard(reportKey, bytes, allowTestRoots = false, options = {}) {
   const card = document.querySelector(`[data-report="${reportKey}"]`);
   if (!card || !state.wasmReady || !bytes) {
     return;
@@ -378,7 +379,7 @@ function bytesForCard(reportKey) {
 function observeReportCards() {
   const cards = document.querySelectorAll("[data-report]");
   if (!("IntersectionObserver" in window)) {
-    cards.forEach((card) => verifyIntoCard(card.dataset.report, bytesForCard(card.dataset.report), true));
+    cards.forEach((card) => verifyIntoCard(card.dataset.report, bytesForCard(card.dataset.report), false));
     return;
   }
   const io = new IntersectionObserver(
@@ -390,7 +391,7 @@ function observeReportCards() {
         const key = entry.target.dataset.report;
         io.unobserve(entry.target);
         if (!state.verifiedCards.has(key)) {
-          verifyIntoCard(key, bytesForCard(key), true);
+          verifyIntoCard(key, bytesForCard(key), false);
         }
       }
     },
@@ -502,7 +503,7 @@ function executeRedaction(tiles) {
 
     setRedactImageBytes(redactedBytes);
     syncRedactStudio();
-    verifyIntoCard("redact", redactedBytes, true);
+    verifyIntoCard("redact", redactedBytes, false);
   } catch (err) {
     el.redactSelectionInfo.textContent = `Redaction error: ${err}`;
   }
@@ -600,7 +601,7 @@ function bindEvents() {
   for (const btn of document.querySelectorAll("[data-rerun]")) {
     btn.addEventListener("click", () => {
       const key = btn.dataset.rerun;
-      verifyIntoCard(key, bytesForCard(key), true);
+      verifyIntoCard(key, bytesForCard(key), false);
     });
   }
 
@@ -662,7 +663,7 @@ function bindEvents() {
     el.chkShowGrid.checked = false;
     setRedactImageBytes(state.redactCurrentBytes);
     syncRedactStudio();
-    verifyIntoCard("redact", state.redactCurrentBytes, true);
+    verifyIntoCard("redact", state.redactCurrentBytes, false);
   });
 
   el.redactStage.addEventListener("pointermove", (ev) => {

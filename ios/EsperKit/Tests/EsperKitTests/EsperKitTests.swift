@@ -1003,4 +1003,104 @@ final class EsperKitTests: XCTestCase {
             }
         }
     }
+
+    func testAppAttestEnvelopeSelfVerificationAndPhotoRoundtrip() async throws {
+        let signer = EsperHardwareSigner(testMode: true, ephemeral: true)
+        let pubkeys = signer.publicKeys()
+        let mldsa = try XCTUnwrap(pubkeys.mldsa65)
+        XCTAssertEqual(pubkeys.p256Compressed.count, 33)
+        XCTAssertEqual(mldsa.count, 1952)
+
+        let appId = "TESTTEAM00.org.esper.app"
+        let notBeforeMs: UInt64 = 1_700_000_000_000
+        let notAfterMs: UInt64 = 1_700_259_200_000
+
+        let prodEnvelope = try EsperCore.buildTestAppAttestEnvelope(
+            dskP256Compressed: pubkeys.p256Compressed,
+            dskMldsa65: mldsa,
+            appId: appId,
+            productionAaguid: true,
+            notBeforeMs: notBeforeMs,
+            notAfterMs: notAfterMs
+        )
+        let verified = try EsperCore.verifyAppAttestEnrollment(
+            attestationCbor: prodEnvelope,
+            dskP256Compressed: pubkeys.p256Compressed,
+            dskMldsa65: mldsa,
+            expectedAppId: appId,
+            allowDevEnv: false,
+            allowTestRoots: true
+        )
+        XCTAssertTrue(verified.isProductionEnv)
+        XCTAssertTrue(verified.usedTestRoot)
+
+        // Strict verification without test roots must reject test PKI root
+        XCTAssertThrowsError(
+            try EsperCore.verifyAppAttestEnrollment(
+                attestationCbor: prodEnvelope,
+                dskP256Compressed: pubkeys.p256Compressed,
+                dskMldsa65: mldsa,
+                expectedAppId: appId,
+                allowDevEnv: false,
+                allowTestRoots: false
+            )
+        )
+
+        // Sandbox dev AAGUID must fail when allowDevEnv is false
+        let devEnvelope = try EsperCore.buildTestAppAttestEnvelope(
+            dskP256Compressed: pubkeys.p256Compressed,
+            dskMldsa65: mldsa,
+            appId: appId,
+            productionAaguid: false,
+            notBeforeMs: notBeforeMs,
+            notAfterMs: notAfterMs
+        )
+        XCTAssertThrowsError(
+            try EsperCore.verifyAppAttestEnrollment(
+                attestationCbor: devEnvelope,
+                dskP256Compressed: pubkeys.p256Compressed,
+                dskMldsa65: mldsa,
+                expectedAppId: appId,
+                allowDevEnv: false,
+                allowTestRoots: true
+            )
+        )
+
+        // Swapped public key must fail nonce binding
+        let otherSigner = EsperHardwareSigner(testMode: true, ephemeral: true)
+        let otherMldsa = try XCTUnwrap(otherSigner.publicKeys().mldsa65)
+        XCTAssertThrowsError(
+            try EsperCore.verifyAppAttestEnrollment(
+                attestationCbor: prodEnvelope,
+                dskP256Compressed: otherSigner.publicKeys().p256Compressed,
+                dskMldsa65: otherMldsa,
+                expectedAppId: appId,
+                allowDevEnv: true,
+                allowTestRoots: true
+            )
+        )
+
+        // Full photo capture + verify roundtrip with real X.509 App Attest test chain
+        signer.setCertificate(SignerCertificate(certType: 0x01, bytes: prodEnvelope))
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 128, height: 128)
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EsperAppAttestPhoto-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        let tMin = TimeToken(tokenType: 0x00, bytes: Data("ESPER-TEST-TSA-TOKEN".utf8))
+        let engine = EsperCaptureEngine()
+        _ = try engine.capturePhoto(
+            signer: signer,
+            tMin: tMin,
+            outputURL: tmpURL,
+            rawJpegBytes: rawJpeg,
+            cryptoSuiteId: signer.cryptoSuiteId
+        )
+
+        let devReport = await EsperCore.verify(at: tmpURL, allowTestRoots: true, verifyRedacted: false)
+        XCTAssertEqual(devReport.authenticityStatus, "VERIFIED_EXACT")
+        XCTAssertEqual(devReport.hardwareTrustRoot, "SOFTWARE_MOCK_ROOT")
+
+        let strictReport = await EsperCore.verify(at: tmpURL, allowTestRoots: false, verifyRedacted: false)
+        XCTAssertEqual(strictReport.authenticityStatus, "TAMPERED_INVALID")
+    }
 }

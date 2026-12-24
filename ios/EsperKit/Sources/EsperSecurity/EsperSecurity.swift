@@ -16,12 +16,42 @@ private struct CachedTsaToken: Codable {
     let genTimeUnixMs: UInt64
 }
 
+/// Status of hardware-backed Apple App Attest enrollment for a signer instance.
+public enum EsperAttestationStatus: Equatable, Sendable {
+    case mockTestMode
+    case enrolledProduction(rpIdHashHex: String)
+    case enrolledDevelopment(rpIdHashHex: String)
+    case notEnrolled
+    case unsupported
+
+    public var displayLabel: String {
+        switch self {
+        case .mockTestMode:
+            return "Simulator / Test Mock Key"
+        case .enrolledProduction:
+            return "Apple App Attest (Production)"
+        case .enrolledDevelopment:
+            return "Apple App Attest (Sandbox Debug)"
+        case .notEnrolled:
+            return "Not Enrolled (Online Setup Needed)"
+        case .unsupported:
+            return "Unsupported on This Device"
+        }
+    }
+}
+
 #if !targetEnvironment(simulator) && !os(macOS) && canImport(Security)
 private enum AppAttestKeychainStore {
     private static let service = "org.esper.security.attestation"
-    private static let certKey = "dsk_app_attest_certificate"
-    private static let keyIdKey = "dsk_app_attest_key_id"
-    private static let boundPubkeysHashKey = "dsk_bound_pubkeys_hash"
+    private static let legacyCertKey = "dsk_app_attest_certificate"
+    private static let legacyKeyIdKey = "dsk_app_attest_key_id"
+    private static let legacyBoundPubkeysHashKey = "dsk_bound_pubkeys_hash"
+    private static let certProdKey = "dsk_app_attest_certificate_prod"
+    private static let keyIdProdKey = "dsk_app_attest_key_id_prod"
+    private static let boundPubkeysHashProdKey = "dsk_bound_pubkeys_hash_prod"
+    private static let certDevKey = "dsk_app_attest_certificate_dev"
+    private static let keyIdDevKey = "dsk_app_attest_key_id_dev"
+    private static let boundPubkeysHashDevKey = "dsk_bound_pubkeys_hash_dev"
     private static let p256SeKey = "dsk_p256_se_data"
     private static let mldsaSeKey = "dsk_mldsa65_se_data"
     private static let mldsaSwKey = "dsk_mldsa65_sw_icr"
@@ -77,21 +107,38 @@ private enum AppAttestKeychainStore {
         return data
     }
 
-    static func saveCertificate(_ data: Data) {
-        saveData(data, account: certKey)
+    static func saveCertificate(_ data: Data, isProduction: Bool) {
+        saveData(data, account: isProduction ? certProdKey : certDevKey)
     }
 
-    static func loadCertificate(matchingPubkeysHash pubkeysHash: Data) -> Data? {
-        guard let cert = loadData(account: certKey),
-              let storedHash = loadData(account: boundPubkeysHashKey),
+    static func loadCertificate(matchingPubkeysHash pubkeysHash: Data, isProduction: Bool) -> Data? {
+        let cKey = isProduction ? certProdKey : certDevKey
+        let hKey = isProduction ? boundPubkeysHashProdKey : boundPubkeysHashDevKey
+        guard let cert = loadData(account: cKey),
+              let storedHash = loadData(account: hKey),
               storedHash == pubkeysHash else {
             return nil
         }
         return cert
     }
 
-    static func saveBoundPubkeysHash(_ data: Data) {
-        saveData(data, account: boundPubkeysHashKey)
+    static func saveBoundPubkeysHash(_ data: Data, isProduction: Bool) {
+        saveData(data, account: isProduction ? boundPubkeysHashProdKey : boundPubkeysHashDevKey)
+    }
+
+    static func clearAppAttestCertificates() {
+        for account in [
+            legacyCertKey, legacyKeyIdKey, legacyBoundPubkeysHashKey,
+            certProdKey, keyIdProdKey, boundPubkeysHashProdKey,
+            certDevKey, keyIdDevKey, boundPubkeysHashDevKey
+        ] {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account
+            ]
+            SecItemDelete(query as CFDictionary)
+        }
     }
 
     static func saveP256SeData(_ data: Data) {
@@ -126,13 +173,13 @@ private enum AppAttestKeychainStore {
         loadData(account: mldsaSeedKey)
     }
 
-    static func saveKeyId(_ keyId: String) {
+    static func saveKeyId(_ keyId: String, isProduction: Bool) {
         guard let data = keyId.data(using: .utf8) else { return }
-        saveData(data, account: keyIdKey)
+        saveData(data, account: isProduction ? keyIdProdKey : keyIdDevKey)
     }
 
-    static func loadKeyId() -> String? {
-        guard let data = loadData(account: keyIdKey),
+    static func loadKeyId(isProduction: Bool) -> String? {
+        guard let data = loadData(account: isProduction ? keyIdProdKey : keyIdDevKey),
               let str = String(data: data, encoding: .utf8) else {
             return nil
         }
@@ -200,6 +247,8 @@ private enum AppAttestKeychainStore {
             inMemoryTsaToken = nil
         }
     }
+
+    static func clearAppAttestCertificates() {}
 }
 #endif
 
@@ -258,10 +307,20 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
     private var mldsaRustSeedBox: ZeroizingSeedBox?
 
     public let isTestMode: Bool
+    public let isEphemeral: Bool
+    public let allowDevAttestation: Bool
     public let cryptoSuiteId: UInt16
     private var isDestroyed: Bool = false
     private let cachedPublicKeys: HardwarePublicKeys
     private var cachedCertificate: SignerCertificate?
+
+    public static var defaultAllowDevAttestation: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
 
     private static func zeroizeData(_ data: inout Data) {
         let count = data.count
@@ -300,8 +359,14 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         return Data(SHA256.hash(data: combined))
     }
 
-    public init(testMode: Bool = false, ephemeral: Bool = false) {
+    public init(
+        testMode: Bool = false,
+        ephemeral: Bool = false,
+        allowDevAttestation: Bool = EsperHardwareSigner.defaultAllowDevAttestation
+    ) {
         self.isTestMode = testMode
+        self.isEphemeral = ephemeral
+        self.allowDevAttestation = allowDevAttestation
 
         let p256Compressed: Data
         #if !targetEnvironment(simulator) && !os(macOS)
@@ -479,8 +544,23 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
             p256: cachedPublicKeys.p256Compressed,
             mldsa65: cachedPublicKeys.mldsa65
         )
-        // Retrieve persistent App Attest attestation object bound to the active DSK pair
-        if !isTestMode, let storedData = AppAttestKeychainStore.loadCertificate(matchingPubkeysHash: expectedDigest) {
+        // Retrieve and locally verify persistent App Attest attestation bound to active DSK pair.
+        // Profile 2 ephemeral signers never read or overwrite persistent Keychain certificates.
+        if !isTestMode,
+           !isEphemeral,
+           let mldsa = cachedPublicKeys.mldsa65,
+           let storedData = AppAttestKeychainStore.loadCertificate(
+               matchingPubkeysHash: expectedDigest,
+               isProduction: !allowDevAttestation
+           ),
+           let _ = try? EsperCore.verifyAppAttestEnrollment(
+               attestationCbor: storedData,
+               dskP256Compressed: cachedPublicKeys.p256Compressed,
+               dskMldsa65: mldsa,
+               expectedAppId: nil,
+               allowDevEnv: allowDevAttestation,
+               allowTestRoots: false
+           ) {
             let cert = SignerCertificate(certType: 0x01, bytes: storedData)
             stateLock.lock()
             self.cachedCertificate = cert
@@ -509,10 +589,64 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
         return mockCert
     }
 
+    /// Returns the verified App Attest enrollment status for this signer.
+    public func attestationStatus(allowDevEnv: Bool? = nil) -> EsperAttestationStatus {
+        if isTestMode {
+            return .mockTestMode
+        }
+        #if !targetEnvironment(simulator) && !os(macOS) && canImport(DeviceCheck)
+        guard DCAppAttestService.shared.isSupported else {
+            return .unsupported
+        }
+        let cert = signerCertificate()
+        guard !cert.bytes.isEmpty, let mldsa = cachedPublicKeys.mldsa65 else {
+            return .notEnrolled
+        }
+        let effectiveAllowDev = allowDevEnv ?? allowDevAttestation
+        if let info = try? EsperCore.verifyAppAttestEnrollment(
+            attestationCbor: cert.bytes,
+            dskP256Compressed: cachedPublicKeys.p256Compressed,
+            dskMldsa65: mldsa,
+            expectedAppId: nil,
+            allowDevEnv: effectiveAllowDev,
+            allowTestRoots: false
+        ) {
+            return info.isProductionEnv
+                ? .enrolledProduction(rpIdHashHex: info.rpIdHashHex)
+                : .enrolledDevelopment(rpIdHashHex: info.rpIdHashHex)
+        }
+        return .notEnrolled
+        #else
+        return .unsupported
+        #endif
+    }
+
+    /// Ensures the signer holds a locally verified App Attest certificate matching the active
+    /// environment, triggering online enrollment only if missing or invalid.
+    public func ensureEnrolledWithAppAttest(allowDevEnv: Bool? = nil) async throws -> SignerCertificate {
+        if isTestMode {
+            return signerCertificate()
+        }
+        let existing = signerCertificate()
+        if !existing.bytes.isEmpty {
+            return existing
+        }
+        return try await enrollWithAppAttest(allowDevEnv: allowDevEnv)
+    }
+
+    /// Clears cached App Attest certificates from Keychain and memory.
+    public func clearAppAttestEnrollment() {
+        stateLock.lock()
+        cachedCertificate = nil
+        stateLock.unlock()
+        AppAttestKeychainStore.clearAppAttestCertificates()
+    }
+
     /// Performs physical hardware App Attest enrollment (see `docs/format/cddl/esper-v1.cddl`).
     /// Binds Secure Enclave Device Signing Key (DSK) public keys into Apple App Attest attestation:
-    /// `clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256_pub [|| dsk_mldsa_pub])`
-    public func enrollWithAppAttest() async throws -> SignerCertificate {
+    /// `clientDataHash = SHA256("ESPER-v1-DSK-BIND" || dsk_p256_pub || dsk_mldsa_pub)`
+    /// and verifies the returned Apple X.509 chain, nonce, and `rpIdHash` before caching.
+    public func enrollWithAppAttest(allowDevEnv: Bool? = nil) async throws -> SignerCertificate {
         #if !targetEnvironment(simulator) && !os(macOS) && canImport(DeviceCheck) && canImport(Security)
         if isTestMode {
             return signerCertificate()
@@ -521,32 +655,45 @@ public final class EsperHardwareSigner: HardwareSigner, @unchecked Sendable {
             throw EsperError.SecurityError(reason: "Apple App Attest is not supported on this platform or device")
         }
 
-        guard !cachedPublicKeys.p256Compressed.isEmpty else {
+        guard cachedPublicKeys.p256Compressed.count == 33 else {
             throw EsperError.SecurityError(reason: "Secure Enclave P-256 key unavailable")
         }
+        guard let mldsa = cachedPublicKeys.mldsa65, mldsa.count == 1952 else {
+            throw EsperError.SecurityError(reason: "ML-DSA-65 public key unavailable (1,952 bytes required)")
+        }
 
+        let effectiveAllowDev = allowDevEnv ?? allowDevAttestation
         let service = DCAppAttestService.shared
-        // Always generate a fresh App Attest keyId when attesting a new or rotated public-key bundle.
         let keyId = try await service.generateKey()
 
         var clientData = Data("ESPER-v1-DSK-BIND".utf8)
         clientData.append(cachedPublicKeys.p256Compressed)
-        if let mldsa = cachedPublicKeys.mldsa65 {
-            clientData.append(mldsa)
-        }
+        clientData.append(mldsa)
         let clientDataHash = Data(SHA256.hash(data: clientData))
 
         let attestationObject = try await service.attestKey(keyId, clientDataHash: clientDataHash)
-        let cert = SignerCertificate(certType: 0x01, bytes: attestationObject)
-        let pubkeysHash = Self.pubkeysDigest(
-            p256: cachedPublicKeys.p256Compressed,
-            mldsa65: cachedPublicKeys.mldsa65
+        let verified = try EsperCore.verifyAppAttestEnrollment(
+            attestationCbor: attestationObject,
+            dskP256Compressed: cachedPublicKeys.p256Compressed,
+            dskMldsa65: mldsa,
+            expectedAppId: nil,
+            allowDevEnv: effectiveAllowDev,
+            allowTestRoots: false
         )
 
+        let cert = SignerCertificate(certType: 0x01, bytes: attestationObject)
         setCertificate(cert)
-        AppAttestKeychainStore.saveKeyId(keyId)
-        AppAttestKeychainStore.saveCertificate(attestationObject)
-        AppAttestKeychainStore.saveBoundPubkeysHash(pubkeysHash)
+
+        if !isEphemeral {
+            let pubkeysHash = Self.pubkeysDigest(
+                p256: cachedPublicKeys.p256Compressed,
+                mldsa65: mldsa
+            )
+            let isProdSlot = verified.isProductionEnv
+            AppAttestKeychainStore.saveKeyId(keyId, isProduction: isProdSlot)
+            AppAttestKeychainStore.saveCertificate(attestationObject, isProduction: isProdSlot)
+            AppAttestKeychainStore.saveBoundPubkeysHash(pubkeysHash, isProduction: isProdSlot)
+        }
         return cert
         #else
         if isTestMode {
@@ -673,8 +820,16 @@ public final class EsperSecurityManager {
     public init() {}
 
     /// Instantiates a hardware or software-fallback signer (`0x0002` SEP or `0x0001` hybrid ML-DSA-65).
-    public func createSigner(testMode: Bool = false, ephemeral: Bool = false) -> EsperHardwareSigner {
-        EsperHardwareSigner(testMode: testMode, ephemeral: ephemeral)
+    public func createSigner(
+        testMode: Bool = false,
+        ephemeral: Bool = false,
+        allowDevAttestation: Bool = EsperHardwareSigner.defaultAllowDevAttestation
+    ) -> EsperHardwareSigner {
+        EsperHardwareSigner(
+            testMode: testMode,
+            ephemeral: ephemeral,
+            allowDevAttestation: allowDevAttestation
+        )
     }
 
     public static let defaultTSAURL = URL(string: "https://timestamp.acs.microsoft.com")!
@@ -697,13 +852,28 @@ public final class EsperSecurityManager {
     }
 
     /// Performs hardware App Attest enrollment using a production hardware signer.
-    public func enrollWithAppAttest() async throws -> SignerCertificate {
-        try await createSigner(testMode: false).enrollWithAppAttest()
+    public func enrollWithAppAttest(allowDevEnv: Bool = EsperHardwareSigner.defaultAllowDevAttestation) async throws -> SignerCertificate {
+        try await createSigner(testMode: false, allowDevAttestation: allowDevEnv)
+            .enrollWithAppAttest(allowDevEnv: allowDevEnv)
     }
 
     /// Performs hardware App Attest enrollment for the given signer.
-    public func enrollWithAppAttest(signer: EsperHardwareSigner) async throws -> SignerCertificate {
-        try await signer.enrollWithAppAttest()
+    public func enrollWithAppAttest(signer: EsperHardwareSigner, allowDevEnv: Bool? = nil) async throws -> SignerCertificate {
+        try await signer.enrollWithAppAttest(allowDevEnv: allowDevEnv)
+    }
+
+    /// Silently pre-enrolls the device with Apple App Attest on launch if needed (no-op on Simulator).
+    @discardableResult
+    public func prefetchAppAttestIfNeeded(
+        allowDevEnv: Bool = EsperHardwareSigner.defaultAllowDevAttestation
+    ) async -> EsperAttestationStatus {
+        #if !targetEnvironment(simulator) && !os(macOS)
+        let signer = createSigner(testMode: false, ephemeral: false, allowDevAttestation: allowDevEnv)
+        _ = try? await signer.ensureEnrolledWithAppAttest(allowDevEnv: allowDevEnv)
+        return signer.attestationStatus(allowDevEnv: allowDevEnv)
+        #else
+        return .mockTestMode
+        #endif
     }
 
     /// Fetches a `T_min` time-bound `TimeStampToken` from an RFC 3161 TSA server.

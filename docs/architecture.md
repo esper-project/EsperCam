@@ -31,7 +31,7 @@ EsperCam structures media provenance into four layered commitments (`Esper v1`),
 To redact specific spatial regions on signed `.jpg` photos in `0.1.0` without breaking provenance of untouched regions:
 1. **Information-theoretic removal:** Redacted JPEG MCU blocks have their DCT coefficients zeroed (`esper-jpeg/src/wipe.rs`). Video and audio fragment redaction (`esper-redact/src/video.rs`) is left as a fail-closed future placeholder in this MVP release.
 2. **GGM seed-tree puncturing (`esper-redact/src/puncture.rs`):** Instead of publishing the segment root seed, the manifest publishes only the minimal GGM covering nodes needed to re-derive salts for **unredacted** leaves. Salts for redacted leaves cannot be derived, preventing dictionary/rainbow guessing over low-entropy content.
-3. **Verification after redaction (`esper-verify`):** For redacted JPEG photos, the verifier checks unredacted DCT coefficients against disclosed `DkTable` tile digests within JPEG tolerance bounds, and reports `VERIFIED_REDACTED_EXACT` along with `redaction_map`. (The verifier's `FrameDecoder` trait remains available for future video redaction verification.)
+3. **Verification after redaction (`esper-verify`):** For redacted JPEG photos, the verifier checks unredacted tiles against **exact SHA-256 `D_k` digests**, confirms all redacted tile DCT coefficients are zeroed (`DC=0, AC=0`), enforces byte-for-byte canonical Annex K baseline re-encoding (`encode_canonical_baseline_jpeg`), and reports `VERIFIED_REDACTED_EXACT` along with `redaction_map`. (The verifier's `FrameDecoder` trait and perceptual tolerance bounds apply to future video redaction verification.)
 
 ---
 

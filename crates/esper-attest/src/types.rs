@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub enum HardwareTrustRoot {
     #[serde(rename = "APPLE_SEP_ATTESTED")]
     AppleSepAttested,
+    #[serde(rename = "APPLE_SEP_DEV_ATTESTED")]
+    AppleSepDevAttested,
     #[serde(rename = "ANDROID_STRONGBOX_ATTESTED")]
     AndroidStrongboxAttested,
     #[serde(rename = "ANDROID_TEE_ATTESTED")]

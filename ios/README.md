@@ -48,7 +48,7 @@ swift test --package-path ios/EsperKit
    Or select your team in Xcode under **Signing & Capabilities** without committing personal Team IDs to `project.pbxproj`. Adjust `PRODUCT_BUNDLE_IDENTIFIER` if needed.
 3. Build and run on a physical iPhone (`iOS 17.0+`).
 
-> **Note on Physical-Device App Attest Enrollment (`0.1.0`):** `EsperHardwareSigner.enrollWithAppAttest()` requires Apple's `App Attest` capability (a paid Apple Developer Program membership) and is not yet wired into the `EsperCam` app UI. `Debug` builds (physical device and iOS Simulator) use `testMode: true` (`SOFTWARE_MOCK_ROOT`) with `allowDevTestRoots = true` so you can test locally with a free Apple Personal Team. `Release` physical-device builds use `testMode: false` and attach an empty certificate envelope that `esper-verify` rejects fail-closed without prior App Attest enrollment.
+> **Physical-Device App Attest (`ADR-014`):** Both `Debug` (`Config/EsperCam.Debug.entitlements`, `development` environment) and `Release` (`Config/EsperCam.Release.entitlements`, `production` environment) builds on physical iPhones use genuine Secure Enclave keys and genuine Apple App Attest enrollment (`DCAppAttestService`), storing verified attestations in separate Keychain slots (`prod` vs. `dev`). The iOS Simulator continues to use `testMode: true` (`SOFTWARE_MOCK_ROOT`) for local UI/pipeline testing. To deploy on a physical iPhone, enable the **App Attest** capability on your explicit App ID and set `DEVELOPMENT_TEAM` in gitignored `ios/EsperCam/Config/LocalSigning.xcconfig`.
 
 ### Runtime Post-Quantum Key Selection (`ADR-013`)
 

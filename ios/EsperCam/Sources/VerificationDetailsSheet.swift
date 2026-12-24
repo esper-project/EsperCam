@@ -341,6 +341,11 @@ public struct VerificationDetailsSheet: View {
     }
 
     private var headerSubtitle: String {
+        if report.mediaClassification == .authentic && report.hardwareTrustRoot == "APPLE_SEP_DEV_ATTESTED" {
+            return summary.isRedacted
+                ? "Verified Apple App Attest chain (Sandbox Debug environment) with authorized privacy redactions."
+                : "Verified Apple App Attest chain (Sandbox Debug environment); production verifiers require Release/TestFlight builds."
+        }
         if report.mediaClassification == .authentic && summary.isTestRoot {
             return summary.isRedacted
                 ? "Signed with an unverified or development key; integrity checked locally with authorized privacy redactions without production hardware attestation."

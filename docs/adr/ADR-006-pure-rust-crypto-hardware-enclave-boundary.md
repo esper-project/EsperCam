@@ -1,11 +1,11 @@
 # ADR-006: Pure-Rust Cryptographic Libraries, Explicit Secure Enclave Hardware Boundary
 
-- **Status:** Accepted (Partial)
+- **Status:** Accepted
 - **Date:** 2026-11-05
 - **Applies to:** `crates/esper-crypto`, `crates/esper-l2`, `ios/EsperKit/Sources/EsperSecurity`
 
 > [!NOTE]
-> **Implementation Status:** Core pure-Rust crates (`sha2`, `hmac`, `ed25519-dalek`, `p256`, `p384`, `rsa`, `ml-dsa`, `der`, `x509-cert`, `zeroize`) and the `HardwareSigner` boundary are implemented (RFC 3161 CMS `SignedData` is parsed directly over `der` without a separate `cms` crate). `blind-rsa-signatures` (Profile 2 Blind CA — requiring constant-time `rsa >= 0.10` or PKCS#11 HSM `CKM_RSA_X_509` on the server per `ADR-007`) and Apple App Attest X.509 chain verification remain planned.
+> **Implementation Status:** Core pure-Rust crates (`sha2`, `hmac`, `ed25519-dalek`, `p256`, `p384`, `rsa`, `ml-dsa`, `der`, `x509-cert`, `zeroize`), the `HardwareSigner` boundary, offline RFC 3161 CMS/X.509 verification, and Apple App Attest X.509/ASN.1/COSE chain verification (`ADR-014`) are implemented (RFC 3161 CMS `SignedData` is parsed directly over `der` without a separate `cms` crate). `blind-rsa-signatures` (Profile 2 Blind CA — requiring constant-time `rsa >= 0.10` or PKCS#11 HSM `CKM_RSA_X_509` on the server per `ADR-007`) remains planned.
 
 ---
 
@@ -58,7 +58,7 @@ Adopt **Option 3: RustCrypto Suite with Explicit Hardware Boundary Trait**.
 | **RSA (PKCS#1 v1.5 / PSS)** | `rsa` | Classical RFC 3161 TSA CMS signature and X.509 chain verification |
 | **ML-DSA-44 / 65 / 87** | `ml-dsa` | FIPS 204 post-quantum DSK verification (ML-DSA-65) and RFC 9881/9882 TSA verification (`ML-DSA-44`/`65`/`87`) |
 | **Blind RSA** | `blind-rsa-signatures` *(planned)* | IETF RFC 9474 `RSABSSA-SHA384-PSS-Randomized` blinding & unblinding (server blind signing must use constant-time `rsa >= 0.10` or PKCS#11 HSM `CKM_RSA_X_509` per `ADR-007`; `deny.toml`'s `RUSTSEC-2023-0071` ignore applies only to client-side `rsa 0.9.x` verification) |
-| **X.509 / DER / CMS** | `der`, `x509-cert` | Implemented for RFC 3161 CMS `SignedData` and TSA X.509 chains (direct `der` parser); Apple App Attest X.509 verification planned |
+| **X.509 / DER / CMS** | `der`, `x509-cert` | Implemented for RFC 3161 CMS `SignedData`/TSA X.509 chains and Apple App Attest (`ADR-014`) |
 | **Secret Zeroization** | `zeroize` | Secure RAM wiping for ephemeral keys upon session close |
 | **Entropy** | `rand_core` (`OsRng`) | OS-backed CSPRNG for seed trees and ephemeral keys |
 

@@ -13,7 +13,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 
 > **Status: Experimental / Pre-Audit (`0.1.0`, wire format `Esper v1`)**
 >
-> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, offline RFC 3161 CMS timestamp verification, redaction, and Layer 1 telemetry are implemented and tested, while Apple App Attest X.509 chain verification remains incomplete in `crates/esper-attest`. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
+> EsperCam has not undergone an independent cryptographic or security audit. Core commitment trees, hybrid `P-256 + ML-DSA-65` signatures, Apple App Attest X.509 chain and nonce-binding verification, offline RFC 3161 CMS timestamp verification, redaction, and Layer 1 telemetry are implemented and tested; live Debug and Release Apple App Attest captures were manually verified on a physical `iPhone 15` (`iPhone15,4`, `iOS 26+`), while automated CI runs offline with deterministic test PKI. Do not rely on this codebase for legal proceedings or high-risk operational use yet. See [docs/threat-model.md](./docs/threat-model.md) and [SECURITY.md](./SECURITY.md).
 
 ---
 
@@ -29,7 +29,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 26 negative tamper vectors (`test-vectors/v1/`) |
 | Browser showcase & WASM verifier (`esper-wasm`, `web/`) | Implemented | Static GitHub Pages showcase & client-side WebAssembly verifier/redactor ([live demo](https://esper-project.github.io/EsperCam/)) |
 | iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
-| Apple App Attest root chain & nonce binding (`esper-attest`) | Partial | Parses CBOR envelope & `authData`; fails closed without `--allow-test-roots` (reports `UNKNOWN_UNTRUSTED` when allowed); X.509 root chain & pubkey binding pending |
+| Apple App Attest root chain & nonce binding (`esper-attest`) | Implemented | Pure-Rust 9-step X.509 chain check against pinned Apple App Attestation Root CA (`secp384r1`), strict DER OID `1.2.840.113635.100.8.2` nonce + `ESPER-v1-DSK-BIND` binding, `credentialId`/COSE P-256 check, `signCount == 0`, `AT` flag, archival `credCert.notBefore` validity, and hashed `rpIdHash` pinning ([ADR-014](./docs/adr/ADR-014-apple-app-attest-chain-and-appid-pinning.md)); verified on physical `iPhone 15` (`iOS 26+`) Debug & Release; automated CI runs offline test PKI |
 | RFC 3161 TSA verification (`esper-attest`) | Implemented | Pure-Rust offline CMS `SignedData`, RFC 5816 `ESSCertIDv2`, X.509 chain verification against bundled public TSA roots (`--tsa-root` for custom anchors), `Final_Chain_Hash` `MessageImprint` binding, and RFC 9881/9882 `ML-DSA-44`/`65`/`87` support (`verified_offline`, `tsa_pq_protected`); Profile 2 Roughtime remains unimplemented |
 | Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |
 | Android capture client | Planned | See Planned Work below; embedded Linux clients are deferred beyond `v1.0` |
@@ -40,7 +40,6 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 
 | Area | Scope |
 |---|---|
-| Apple App Attest completion (`esper-attest`, `EsperCam`) | Apple App Attestation Root CA X.509 chain verification, `clientDataHash` nonce binding, and in-app enrollment UI (see [ios/README.md](./ios/README.md) for current `Debug` mock / `Release` fail-closed behavior). |
 | Video & audio selective redaction (`esper-redact`, `EsperEditing`) | fMP4 spatial video tile redaction and 50 ms audio-slice muting (replacing current fail-closed placeholders). |
 | 3D physical telemetry for Video Mode (iOS MVP) | To be added for video capture on iOS (currently photo-only in `0.1.0`). |
 | Container & manifest hardening (`SECURITY.md` gaps) | Add parser `cargo-fuzz` targets, automated `c2pa-rs` interop tests, and optional selective `APP1`/EXIF redaction if needed. |
@@ -96,7 +95,7 @@ See [docs/verification.md](./docs/verification.md) for all subcommands (`verify`
 | [docs/threat-model.md](./docs/threat-model.md) | Trust assumptions, what EsperCam proves vs. non-goals, and open verification gaps |
 | [docs/verification.md](./docs/verification.md) | `esper` CLI reference, verdicts, exit codes, and JSON output guide |
 | [docs/format/](./docs/format/README.md) | Normative RFC 8610 CDDL schemas and verification report JSON Schema |
-| [docs/adr/](./docs/adr/README.md) | Architecture Decision Records (`ADR-001` through `ADR-013`) |
+| [docs/adr/](./docs/adr/README.md) | Architecture Decision Records (`ADR-001` through `ADR-014`) |
 | [ios/README.md](./ios/README.md) | Building `EsperCore.xcframework`, running `EsperKit` tests, and deploying `EsperCam` |
 | [tools/lab/README.md](./tools/lab/README.md) | Offline Python telemetry replay and evaluation harness |
 | [SECURITY.md](./SECURITY.md) | Vulnerability reporting policy and pre-audit disclosure |
@@ -119,7 +118,7 @@ EsperCam/
 │   ├── esper-jpeg/             # Pure-Rust JPEG marker parser, APP11 JUMBF, DCT/MCU wipe
 │   ├── esper-jumbf/            # Minimal ISO/IEC 19566-5 JUMBF reader/writer
 │   ├── esper-manifest/         # Layer 3 manifest model, sidecar journal, compact/full export
-│   ├── esper-attest/           # App Attest CBOR parser, offline RFC 3161 CMS/X.509/ML-DSA TSA verifier, trust stores
+│   ├── esper-attest/           # App Attest X.509/ASN.1/COSE verifier, offline RFC 3161 CMS/X.509/ML-DSA TSA verifier, trust stores
 │   ├── esper-redact/           # Seed-tree puncturing, lossless JPEG wipe, future video redaction placeholder
 │   ├── esper-verify/           # Verification state machine and JSON report builder
 │   ├── esper-net/              # Network client scaffold (TSA request re-export; OHTTP/Roughtime pending)

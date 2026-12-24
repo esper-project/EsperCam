@@ -38,6 +38,7 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var segmentCount: Int = 0
     @Published public var isSecureEnclave: Bool = false
     @Published public var hasMultiCam: Bool = false
+    @Published public var attestationStatus: EsperAttestationStatus = .notEnrolled
 
     @Published public var showGallery: Bool = false
     @Published public var showMediaPicker: Bool = false
@@ -263,9 +264,38 @@ public final class CaptureViewModel: ObservableObject {
         #if !targetEnvironment(simulator) && !os(macOS)
         self.isSecureEnclave = SecureEnclave.isAvailable
         self.hasMultiCam = AVCaptureMultiCamSession.isMultiCamSupported
+        #if DEBUG
+        let allowDevAttest = true
+        #else
+        let allowDevAttest = false
+        #endif
+        let signer = securityManager.createSigner(testMode: false, ephemeral: false, allowDevAttestation: allowDevAttest)
+        self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
         #else
         self.isSecureEnclave = false
         self.hasMultiCam = false
+        self.attestationStatus = .mockTestMode
+        #endif
+    }
+
+    public func reenrollAppAttest() async {
+        #if !targetEnvironment(simulator) && !os(macOS)
+        #if DEBUG
+        let allowDevAttest = true
+        #else
+        let allowDevAttest = false
+        #endif
+        let signer = securityManager.createSigner(testMode: false, ephemeral: false, allowDevAttestation: allowDevAttest)
+        signer.clearAppAttestEnrollment()
+        do {
+            _ = try await signer.enrollWithAppAttest(allowDevEnv: allowDevAttest)
+            self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
+        } catch {
+            self.errorMessage = "Hardware attestation failed: \(error.localizedDescription)"
+            self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
+        }
+        #else
+        self.attestationStatus = .mockTestMode
         #endif
     }
 
@@ -388,15 +418,30 @@ public final class CaptureViewModel: ObservableObject {
 
             captureController.engine.latestClockSkewNs = sensorManager.currentClockSkewNs
 
+            let useTestSigner = isSimulator
             #if DEBUG
             let isDev = true
-            let useTestSigner = true
+            let allowDevAttest = true
             #else
             let isDev = isSimulator || allowDevTestRoots
-            let useTestSigner = isSimulator
+            let allowDevAttest = false
             #endif
 
-            let signer = securityManager.createSigner(testMode: useTestSigner, ephemeral: isAnonymousMode)
+            let signer = securityManager.createSigner(
+                testMode: useTestSigner,
+                ephemeral: isAnonymousMode,
+                allowDevAttestation: allowDevAttest
+            )
+            if !useTestSigner && !isAnonymousMode {
+                do {
+                    _ = try await signer.ensureEnrolledWithAppAttest(allowDevEnv: allowDevAttest)
+                    self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
+                } catch {
+                    throw EsperError.SecurityError(
+                        reason: "Hardware attestation required. Connect to the internet once to register this iPhone with Apple App Attest."
+                    )
+                }
+            }
             self.activeSigner = signer
 
             let tMin: TimeToken
@@ -590,15 +635,30 @@ public final class CaptureViewModel: ObservableObject {
             self.currentPaths = paths
             let photoURL = paths.sessionDirectory.appendingPathComponent("capture.jpg")
 
+            let useTestSigner = isSimulator
             #if DEBUG
             let isDev = true
-            let useTestSigner = true
+            let allowDevAttest = true
             #else
             let isDev = isSimulator || allowDevTestRoots
-            let useTestSigner = isSimulator
+            let allowDevAttest = false
             #endif
 
-            let signer = securityManager.createSigner(testMode: useTestSigner, ephemeral: isAnonymousMode)
+            let signer = securityManager.createSigner(
+                testMode: useTestSigner,
+                ephemeral: isAnonymousMode,
+                allowDevAttestation: allowDevAttest
+            )
+            if !useTestSigner && !isAnonymousMode {
+                do {
+                    _ = try await signer.ensureEnrolledWithAppAttest(allowDevEnv: allowDevAttest)
+                    self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
+                } catch {
+                    throw EsperError.SecurityError(
+                        reason: "Hardware attestation required. Connect to the internet once to register this iPhone with Apple App Attest."
+                    )
+                }
+            }
             defer {
                 if isAnonymousMode {
                     try? signer.destroy()
@@ -1173,7 +1233,11 @@ struct ContentView: View {
         }
         .sheet(isPresented: $viewModel.showInfoSheet) {
             EsperInfoSheet(
-                isDeveloperMode: $viewModel.isDeveloperMode
+                isDeveloperMode: $viewModel.isDeveloperMode,
+                attestationStatusLabel: viewModel.attestationStatus.displayLabel,
+                onReenrollAppAttest: viewModel.isSimulator ? nil : {
+                    Task { await viewModel.reenrollAppAttest() }
+                }
             ) {
                 viewModel.showInfoSheet = false
             }

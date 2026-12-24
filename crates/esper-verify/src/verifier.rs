@@ -51,6 +51,19 @@ pub fn verify_session(media_bytes: &[u8], allow_test_roots: bool) -> Verificatio
     verify_session_with_decoder(media_bytes, allow_test_roots, None)
 }
 
+/// Verifies an `.mp4` or `.jpg` capture with additional allowed Apple App Attest App IDs.
+pub fn verify_session_with_app_ids(
+    media_bytes: &[u8],
+    allow_test_roots: bool,
+    allowed_app_ids: &[String],
+) -> VerificationReport {
+    let mut trust_store = TrustStore::new(allow_test_roots);
+    for app_id in allowed_app_ids {
+        trust_store = trust_store.with_allowed_app_id(app_id);
+    }
+    verify_session_with_trust_store(media_bytes, &trust_store, None)
+}
+
 pub fn verify_session_with_decoder(
     media_bytes: &[u8],
     allow_test_roots: bool,
@@ -152,12 +165,13 @@ fn verify_manifest_core(
 
     // 1. Validate signer certificate with TrustStore
     let trust_ver = trust_store
-        .validate_signer_cert(
+        .validate_signer_cert_at_time(
             anchor.profile_id,
             anchor.crypto_suite_id,
             anchor.signer_certificate_type,
             &anchor.signer_certificate,
             &anchor.hardware_pubkeys,
+            Some(anchor.capture_start_unix_ms),
         )
         .map_err(|e| format!("Certificate validation failed: {e}"))?;
 
@@ -1496,6 +1510,25 @@ pub fn verify_jpeg_session_with_trust_store(
             return failure_report(
                 AuthenticityStatus::TamperedInvalid,
                 "Missing seed and punctured nodes in salt disclosure".into(),
+            );
+        }
+
+        // Security check 4: Layer 2 bijective canonical Annex K baseline re-encoding check
+        // Eliminates the entire class of JPEG DHT/DRI/RSTn/SOS/bitstream parser differentials.
+        let canonical_jpeg =
+            match esper_jpeg::encode_canonical_baseline_jpeg(&stripped_jpeg, &dct_image) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return failure_report(
+                        AuthenticityStatus::TamperedInvalid,
+                        format!("Failed to canonicalize redacted JPEG: {e}"),
+                    );
+                }
+            };
+        if canonical_jpeg != stripped_jpeg {
+            return failure_report(
+                AuthenticityStatus::TamperedInvalid,
+                "Redacted JPEG violates canonical Annex K baseline encoding (non-canonical DHT/DRI/SOS/bitstream)".into(),
             );
         }
 

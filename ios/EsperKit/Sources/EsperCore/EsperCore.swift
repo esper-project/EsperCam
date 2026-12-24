@@ -17,9 +17,14 @@ public enum EsperCore {
         at url: URL,
         allowTestRoots: Bool = false,
         verifyRedacted: Bool = true,
-        decoder: FrameDecoder? = nil
+        decoder: FrameDecoder? = nil,
+        allowedAppIds: [String] = []
     ) async -> VerificationReport {
-        let options = VerifyOptions(allowTestRoots: allowTestRoots, verifyRedacted: verifyRedacted)
+        let options = VerifyOptions(
+            allowTestRoots: allowTestRoots,
+            verifyRedacted: verifyRedacted,
+            allowedAppIds: allowedAppIds
+        )
         let path = url.path
         let boxedDecoder = SendableBox(decoder)
         return await Task.detached(priority: .userInitiated) {
@@ -32,9 +37,14 @@ public enum EsperCore {
         _ data: Data,
         allowTestRoots: Bool = false,
         verifyRedacted: Bool = true,
-        decoder: FrameDecoder? = nil
+        decoder: FrameDecoder? = nil,
+        allowedAppIds: [String] = []
     ) async -> VerificationReport {
-        let options = VerifyOptions(allowTestRoots: allowTestRoots, verifyRedacted: verifyRedacted)
+        let options = VerifyOptions(
+            allowTestRoots: allowTestRoots,
+            verifyRedacted: verifyRedacted,
+            allowedAppIds: allowedAppIds
+        )
         let boxedDecoder = SendableBox(decoder)
         return await Task.detached(priority: .userInitiated) {
             verifyMediaBytes(bytes: data, options: options, decoder: boxedDecoder.value)
@@ -119,6 +129,47 @@ public enum EsperCore {
         try _extractFinalChainHashCore(mediaBytes: data)
     }
 
+    /// Verifies an Apple App Attest CBOR attestation envelope against the pinned Apple App
+    /// Attestation Root CA (or Esper's test PKI root when `allowTestRoots = true`) and the
+    /// caller's hybrid DSK public keys.
+    public static func verifyAppAttestEnrollment(
+        attestationCbor: Data,
+        dskP256Compressed: Data,
+        dskMldsa65: Data,
+        expectedAppId: String? = nil,
+        allowDevEnv: Bool = false,
+        allowTestRoots: Bool = false
+    ) throws -> VerifiedAppAttestInfo {
+        try _verifyAppAttestEnrollmentCore(
+            attestationCbor: attestationCbor,
+            dskP256Compressed: dskP256Compressed,
+            dskMldsa65: dskMldsa65,
+            expectedAppId: expectedAppId,
+            allowDevEnv: allowDevEnv,
+            allowTestRoots: allowTestRoots
+        )
+    }
+
+    /// Builds a deterministic X.509 App Attest CBOR attestation envelope signed by the
+    /// Esper Test App Attestation PKI (permitted only under `allowTestRoots = true`).
+    public static func buildTestAppAttestEnvelope(
+        dskP256Compressed: Data,
+        dskMldsa65: Data,
+        appId: String,
+        productionAaguid: Bool = true,
+        notBeforeMs: UInt64 = 1_700_000_000_000,
+        notAfterMs: UInt64 = 1_700_259_200_000
+    ) throws -> Data {
+        try _buildTestAppAttestEnvelopeCore(
+            dskP256Compressed: dskP256Compressed,
+            dskMldsa65: dskMldsa65,
+            appId: appId,
+            productionAaguid: productionAaguid,
+            notBeforeMs: notBeforeMs,
+            notAfterMs: notAfterMs
+        )
+    }
+
     /// Derives a 1,952-byte FIPS 204 ML-DSA-65 public key from a 32-byte seed.
     public static func mldsa65Pubkey(fromSeed seed: Data) throws -> Data {
         try _mldsa65PubkeyFromSeedCore(seed)
@@ -176,6 +227,42 @@ private func _extractFinalChainHashCore(mediaBytes: Data) throws -> Data {
 
 private func _mldsa65PubkeyFromSeedCore(_ seed: Data) throws -> Data {
     try mldsa65PubkeyFromSeed(seed: seed)
+}
+
+private func _verifyAppAttestEnrollmentCore(
+    attestationCbor: Data,
+    dskP256Compressed: Data,
+    dskMldsa65: Data,
+    expectedAppId: String?,
+    allowDevEnv: Bool,
+    allowTestRoots: Bool
+) throws -> VerifiedAppAttestInfo {
+    try verifyAppAttestEnrollment(
+        attestationCbor: attestationCbor,
+        dskP256Compressed: dskP256Compressed,
+        dskMldsa65: dskMldsa65,
+        expectedAppId: expectedAppId,
+        allowDevEnv: allowDevEnv,
+        allowTestRoots: allowTestRoots
+    )
+}
+
+private func _buildTestAppAttestEnvelopeCore(
+    dskP256Compressed: Data,
+    dskMldsa65: Data,
+    appId: String,
+    productionAaguid: Bool,
+    notBeforeMs: UInt64,
+    notAfterMs: UInt64
+) throws -> Data {
+    try buildTestAppAttestEnvelope(
+        dskP256Compressed: dskP256Compressed,
+        dskMldsa65: dskMldsa65,
+        appId: appId,
+        productionAaguid: productionAaguid,
+        notBeforeMs: notBeforeMs,
+        notAfterMs: notAfterMs
+    )
 }
 
 private func _mldsa65SignWithSeedCore(_ seed: Data, message: Data) throws -> Data {
@@ -380,6 +467,7 @@ private func esper_ffiFFI_buildTsaRequest(digest: Data) throws -> Data {
 
 extension TimeBoundsInfo: @unchecked Sendable {}
 extension VerifiedTsaToken: @unchecked Sendable {}
+extension VerifiedAppAttestInfo: @unchecked Sendable {}
 
 extension Leaf0EvalReport: @unchecked Sendable {}
 extension DecodedLeaf0Report: @unchecked Sendable {}

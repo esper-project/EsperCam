@@ -39,20 +39,16 @@ fn test_restricted_32kb_stack_execution() {
         .spawn(|| {
             let width = 64u32;
             let height = 64u32;
-            let mut acc = VideoTileAccumulator::new(width, height).expect("new failed on 32KB stack");
+            let mut acc =
+                VideoTileAccumulator::new(width, height).expect("new failed on 32KB stack");
 
             let y_plane = vec![128u8; (width * height) as usize];
             let cb_plane = vec![64u8; ((width / 2) * (height / 2)) as usize];
             let cr_plane = vec![64u8; ((width / 2) * (height / 2)) as usize];
 
-            let frame = Yuv420PlanarFrame::new_contiguous(
-                width,
-                height,
-                &y_plane,
-                &cb_plane,
-                &cr_plane,
-            )
-            .unwrap();
+            let frame =
+                Yuv420PlanarFrame::new_contiguous(width, height, &y_plane, &cb_plane, &cr_plane)
+                    .unwrap();
 
             for _ in 0..10 {
                 acc.add_frame(&frame).unwrap();

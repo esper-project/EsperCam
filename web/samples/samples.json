@@ -5,26 +5,26 @@
       "path": "./samples/original.jpg",
       "title": "Shot in EsperCam (Unedited)",
       "caption": "Captured directly in the EsperCam iPhone app. At the shutter click, the app sealed the pixels, dual-camera 3D depth, and an offline timestamp inside this JPEG.",
-      "allow_test_roots": true,
+      "allow_test_roots": false,
       "preset_redact_box": {
-        "label": "Wipe Connections Answers",
-        "x0": 0.43,
-        "y0": 0.295,
-        "x1": 0.70,
-        "y1": 0.415
+        "label": "Wipe Crossword Answers",
+        "x0": 0.18,
+        "y0": 0.215,
+        "x1": 0.37,
+        "y1": 0.35
       }
     },
     "altered": {
       "path": "./samples/altered.jpg",
       "title": "Edited Outside EsperCam (Forgery Caught)",
-      "caption": "Drag the slider across the laptop screen. Someone opened the EsperCam photo in an external editor, swapped the NYT Connections answers, and copied the original Esper seal back onto the file—verification rejects it immediately.",
-      "allow_test_roots": true
+      "caption": "Drag the slider across the laptop screen. Someone opened the EsperCam photo in an external editor, swapped the crossword answers, and copied the original Esper seal back onto the file—verification rejects it immediately.",
+      "allow_test_roots": false
     },
     "screen_spoof": {
       "path": "./samples/screen_spoof.jpg",
       "title": "Aimed EsperCam at a Monitor (Screen Spoof)",
       "caption": "Someone opened the EsperCam app on an iPhone and photographed a monitor showing two astronauts aboard the ISS close-up so no screen borders show. The app signed the photo, yet its 3D depth check caught that the entire scene is a flat screen.",
-      "allow_test_roots": true
+      "allow_test_roots": false
     }
   }
 }
