@@ -9,7 +9,7 @@
     name="description"
     content="Open-source iOS camera app that seals hardware signatures, 3D scene depth, and offline timestamps inside standard JPEG and MP4 files—even after selective redaction."
   />
-  <link rel="stylesheet" href="./styles.css?v=6" />
+  <link rel="stylesheet" href="./styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -254,7 +254,7 @@
                   </div>
                 </div>
                 <p class="report-note">
-                  Beta device key &middot; RFC 3161 timestamp.
+                  Apple App Attest (Secure Enclave) &middot; RFC 3161 timestamp.
                 </p>
               </div>
             </div>
@@ -267,13 +267,13 @@
                 <p class="exhibit-kicker">02 &middot; Redaction &middot; Try It</p>
                 <h3>Wipe private details. Keep the original seal.</h3>
                 <p>
-                  Click the Connections answers on the laptop, or drag over any area. Those blocks get zeroed. The seal still covers everything else.
+                  Click the crossword answers on the laptop, or drag over any area. Those blocks get zeroed. The seal still covers everything else.
                 </p>
               </div>
 
               <div class="exhibit-actions">
                 <button type="button" id="btn-preset-redact" class="btn btn-primary btn-sm">
-                  Wipe Connections Answers
+                  Wipe Crossword Answers
                 </button>
                 <button type="button" id="btn-preset-screen" class="btn btn-secondary btn-sm">
                   Wipe Laptop Screen
@@ -301,12 +301,12 @@
                   <div id="tile-grid-overlay" class="tile-grid-overlay" aria-hidden="true"></div>
                   <div id="drag-selection" class="drag-selection hidden" aria-hidden="true"></div>
 
-                  <!-- Clean Optical Reticle Callout Over Connections Answers -->
+                  <!-- Clean Optical Reticle Callout Over Crossword Answers -->
                   <button
                     type="button"
                     id="onphoto-redact-target"
                     class="onphoto-target"
-                    aria-label="Click to wipe the Connections answers on the laptop screen"
+                    aria-label="Click to wipe the crossword answers on the laptop screen"
                   >
                     <span class="target-action">Click to wipe answers</span>
                   </button>
@@ -381,7 +381,7 @@
                 <p class="exhibit-kicker">03 &middot; External Edit</p>
                 <h3>Edited outside the app. Caught immediately.</h3>
                 <p>
-                  The Connections answers on the laptop were swapped in an external editor. Then the original seal was pasted back in. Drag to compare.
+                  The crossword answers on the laptop were swapped in an external editor. Then the original seal was pasted back in. Drag to compare.
                 </p>
               </div>
               <div class="exhibit-actions">
@@ -395,12 +395,12 @@
             <div class="exhibit-body">
               <div class="exhibit-stage">
                 <div id="compare-stage" class="media-box portrait compare-box">
-                  <img id="compare-after-img" src="./samples/altered.jpg" alt="Edited photo with swapped Connections answers on the laptop screen" draggable="false" />
+                  <img id="compare-after-img" src="./samples/altered.jpg" alt="Edited photo with swapped crossword answers on the laptop screen" draggable="false" />
                   <div id="edit-mark" class="edit-mark edit-mark-after" aria-hidden="true">
                     <span class="edit-mark-tag">edited</span>
                   </div>
                   <div id="compare-before-wrap" class="compare-before-wrap">
-                    <img id="compare-before-img" src="./samples/original.jpg" alt="Original photo showing authentic Connections answers on the laptop screen" draggable="false" />
+                    <img id="compare-before-img" src="./samples/original.jpg" alt="Original photo showing authentic crossword answers on the laptop screen" draggable="false" />
                     <div class="edit-mark edit-mark-before" aria-hidden="true"></div>
                   </div>
                   <div id="compare-divider" class="compare-divider" aria-hidden="true">
@@ -412,7 +412,7 @@
                     type="range"
                     min="0"
                     max="100"
-                    value="55"
+                    value="26"
                     aria-label="Drag slider to compare original capture and edited laptop screen"
                   />
                 </div>
@@ -581,8 +581,8 @@
             </div>
 
             <label class="dev-toggle">
-              <input type="checkbox" id="chk-allow-test-roots" checked />
-              <span>Accept pre-release beta signing keys</span>
+              <input type="checkbox" id="chk-allow-test-roots" />
+              <span>Accept dev / sandbox signing keys</span>
             </label>
           </div>
 
@@ -761,6 +761,7 @@
             <h3>Working Today</h3>
             <ul class="track-list shipped">
               <li>Native iOS camera &amp; live 3D guidance</li>
+              <li>Apple App Attest X.509 &amp; Secure Enclave seals</li>
               <li>Hybrid <code>P-256 + ML-DSA-65</code> seals</li>
               <li>Lossless JPEG block &amp; seed-tree wiping</li>
               <li>Dual-camera 3D flat-screen detection</li>
@@ -772,7 +773,6 @@
             <h3>Next Before Release</h3>
             <ul class="track-list upcoming">
               <li>Public iOS TestFlight distribution</li>
-              <li>Apple App Attest X.509 chain validation</li>
               <li>Independent cryptographic audit</li>
               <li>Selective <code>.mp4</code> video redaction</li>
             </ul>
@@ -809,6 +809,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js?v=6"></script>
+  <script type="module" src="./app.js?v=7"></script>
 </body>
 </html>

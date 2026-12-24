@@ -123,9 +123,13 @@ def transplant_app11(original_jpeg: bytes, altered_jpeg: bytes) -> bytes:
     return bytes(out)
 
 
-def run_verify(path: Path) -> dict:
+def run_verify(path: Path, allow_test_roots: bool = False) -> dict:
+    cmd = ["cargo", "run", "--quiet", "-p", "esper-cli", "--", "verify", "--json"]
+    if allow_test_roots:
+        cmd.append("--allow-test-roots")
+    cmd.append(str(path))
     proc = subprocess.run(
-        ["cargo", "run", "--quiet", "-p", "esper-cli", "--", "verify", "--json", "--allow-test-roots", str(path)],
+        cmd,
         cwd=REPO_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -141,6 +145,11 @@ def main() -> int:
     parser.add_argument("--original", required=True, type=Path, help="Original signed EsperCam JPEG")
     parser.add_argument("--altered", required=True, type=Path, help="Edited/AI-altered JPEG derived from original")
     parser.add_argument("--spoof", required=True, type=Path, help="EsperCam JPEG captured of a flat screen")
+    parser.add_argument(
+        "--allow-test-roots",
+        action="store_true",
+        help="Pass --allow-test-roots when verifying prepared samples (default: strict production mode)",
+    )
     args = parser.parse_args()
 
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
@@ -157,9 +166,10 @@ def main() -> int:
     (SAMPLES_DIR / "altered.jpg").write_bytes(transplant_app11(orig_bytes, alt_bytes))
 
     for name in ("original.jpg", "altered.jpg", "screen_spoof.jpg"):
-        report = run_verify(SAMPLES_DIR / name)
+        report = run_verify(SAMPLES_DIR / name, allow_test_roots=args.allow_test_roots)
         tel = (report.get("telemetry_evaluation") or {}).get("overall_verdict", "N/A")
-        print(f"{name:18s} -> status={report['authenticity_status']}, telemetry={tel}")
+        trust = report.get("hardware_trust_root", "UNKNOWN")
+        print(f"{name:18s} -> status={report['authenticity_status']}, trust={trust}, telemetry={tel}")
 
     return 0
 
