@@ -5,7 +5,7 @@
 EsperCam is currently **experimental (`0.1.0`)** and has **not** undergone an independent cryptographic or security audit.
 
 In particular, one verification and hardening limitation applies in `0.1.0`:
-1. **Unimplemented hardware attestation formats (`crates/esper-attest/src/trust_store.rs`):** `validate_signer_cert_at_time` implements full 9-step pure-Rust Apple App Attest (`cert_type = 1`) verification against the pinned official Apple App Attestation Root CA and hashed `rpIdHash` pins, while failing closed on `cert_type` `2` (Android KeyAttest), `3` (TPM/ATECC), and `16` (RFC 9474 Blind Certificate). Live on-device validation of Apple-issued `credCert` chains on physical iPhones must be run separately from automated CI.
+1. **Unimplemented hardware attestation formats (`crates/esper-attest/src/trust_store.rs`):** `validate_signer_cert_at_time` implements full 9-step pure-Rust Apple App Attest (`cert_type = 1`) verification against the pinned official Apple App Attestation Root CA and hashed `rpIdHash` pins, while failing closed on `cert_type` `2` (Android KeyAttest), `3` (TPM/ATECC), and `16` (RFC 9474 Blind Certificate). Physical `iPhone 15` (`iPhone15,4`, `iOS 26+`) Debug and Release Apple-issued `credCert` chains were verified manually, while automated CI tests offline using the deterministic ECDSA test PKI.
 
 See [docs/threat-model.md](./docs/threat-model.md) for the complete trust boundary and non-goals.
 

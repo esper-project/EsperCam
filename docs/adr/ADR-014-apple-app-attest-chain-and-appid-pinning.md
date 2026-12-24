@@ -1,6 +1,6 @@
 # ADR-014: Apple App Attest X.509 Root Chain, Nonce Binding & App ID Pinning
 
-- **Status:** Accepted (Implemented; live on-device Apple App Attest capture validation pending)
+- **Status:** Accepted (Implemented; verified on physical iPhone 15 Debug & Release)
 - **Date:** 2026-12-24
 - **Applies to:** `crates/esper-attest`, `crates/esper-verify`, `crates/esper-cli`, `crates/esper-ffi`, `crates/esper-wasm`, `ios/EsperKit/Sources/EsperSecurity`, `ios/EsperCam`
 
@@ -33,6 +33,6 @@ Implement all **9 official Apple App Attest validation steps** offline in pure R
 
 ## Residual Constraints
 
-- Live on-device testing of Apple-issued sandbox (`Debug`) and production (`Release`/TestFlight/Ad Hoc) attestation objects on physical iPhones must be executed separately after code review and deployment.
+- Live Apple-issued sandbox (`Debug`) and production (`Release`) attestation objects were verified on physical `iPhone 15` (`iPhone15,4`, `iOS 26+`), while automated CI remains offline with the deterministic ECDSA test PKI; other iPhone hardware revisions and `iOS 17–18` fallback behavior remain to be tested separately.
 - Offline verifiers do not query Apple's online fraud/risk receipt metrics (`attStmt.receipt`) or online revocation endpoints.
 - Profile 1 enrollment binds `SecureEnclave` keys once per device/environment; cross-capture compromise of an unlocked jailbroken kernel remains outside the threat model.

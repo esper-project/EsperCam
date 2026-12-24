@@ -61,7 +61,7 @@ Adopt **Option 3: Software Mock Signer and Esper Test Root CA with Explicit Veri
    - Generates deterministic test keys using `ed25519-dalek`, `p256`, and `ml-dsa`.
    - Synthesizes deterministic test certificates (`ESPER-MOCK-*`) and valid P-256 / ML-DSA-65 signatures.
 3. **Verifier Policy Enforcement (`crates/esper-verify`):**
-   - Default behavior (`allow_test_roots = false`): The verifier fails closed on mock certificates (`ESPER-MOCK` / `MOCK` / `cert_type = 0` or `255`) and on any unverified production certificate type until full X.509 root-chain verification is implemented.
+   - Default behavior (`allow_test_roots = false`): The verifier fails closed on mock certificates (`ESPER-MOCK` / `MOCK` / `cert_type = 0` or `255`) and on unimplemented hardware certificate types (`2`, `3`, and `16`); Apple App Attest (`cert_type = 1`) is verified per [ADR-014](./ADR-014-apple-app-attest-chain-and-appid-pinning.md).
    - When running with `--allow-test-roots` (CLI) or `allow_test_roots: true`, the verifier accepts mock certificates and reports `hardware_trust_root: SOFTWARE_MOCK_ROOT`, preventing any test file from claiming genuine hardware provenance.
 
 ---
@@ -71,7 +71,7 @@ Adopt **Option 3: Software Mock Signer and Esper Test Root CA with Explicit Veri
 ### Positive
 - 100% automated test coverage in Linux and macOS CI without physical hardware dependencies.
 - Swift engineers can develop and debug the full capture-to-verification pipeline in the iOS Simulator.
-- Identical Layer 1 Merkle, Layer 2 signature, and container parsing code paths execute for mock and hardware-signed captures; only the X.509 root-chain validator remains separate and pending full implementation.
+- Identical Layer 1 Merkle, Layer 2 signature, and container parsing code paths execute for mock and hardware-signed captures, while production Apple App Attest chains are validated separately by the pinned X.509 root-chain verifier ([ADR-014](./ADR-014-apple-app-attest-chain-and-appid-pinning.md)).
 - Zero risk of mock attestations verifying in production environments.
 
 ### Negative & Mitigations
