@@ -494,6 +494,64 @@ public final class EsperStorageManager: @unchecked Sendable {
         return false
     }
 
+    /// Removes indexed master entries and pending `T_max` queue items associated with `assetLocalId`,
+    /// and deletes matching master files inside `baseURL` (fail-closed path containment).
+    public func deleteMaster(forAssetLocalId assetLocalId: String) {
+        guard !assetLocalId.isEmpty else { return }
+
+        let matchingRecords: [AssetMasterRecord]
+        let remainingPaths: Set<String>
+        let remainingParentPrefixes: [String]
+
+        queueLock.lock()
+        let records = loadMasterIndexUnlocked()
+        matchingRecords = records.filter { $0.assetLocalId == assetLocalId }
+        let remainingRecords = records.filter { $0.assetLocalId != assetLocalId }
+        if !matchingRecords.isEmpty {
+            saveMasterIndexUnlocked(remainingRecords)
+        }
+
+        let queueItems = loadQueueUnlocked()
+        let filteredQueue = queueItems.filter { $0.assetLocalId != assetLocalId }
+        if filteredQueue.count != queueItems.count {
+            saveQueueUnlocked(filteredQueue)
+        }
+
+        remainingPaths = Set(remainingRecords.map {
+            rebasedURLIfMoved($0.masterURL).resolvingSymlinksInPath().standardizedFileURL.path
+        })
+        remainingParentPrefixes = remainingRecords.map {
+            rebasedURLIfMoved($0.masterURL)
+                .deletingLastPathComponent()
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path + "/"
+        }
+        queueLock.unlock()
+
+        let baseStd = baseURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let fm = FileManager.default
+        for record in matchingRecords {
+            let resolvedURL = rebasedURLIfMoved(record.masterURL)
+            let fileStd = resolvedURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard fileStd.hasPrefix(baseStd + "/") else { continue }
+            guard !remainingPaths.contains(fileStd) else { continue }
+
+            try? fm.removeItem(at: resolvedURL)
+
+            let parentURL = resolvedURL.deletingLastPathComponent()
+            let parentName = parentURL.lastPathComponent
+            guard UUID(uuidString: parentName) != nil else { continue }
+            let parentStd = parentURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard parentStd == baseStd + "/" + parentName else { continue }
+
+            let hasRemainingInParent = remainingParentPrefixes.contains { $0 == parentStd + "/" }
+            if !hasRemainingInParent {
+                try? fm.removeItem(at: parentURL)
+            }
+        }
+    }
+
     /// Stores a signed still-photo master in `EsperStorage` when `T_max` is not yet available
     /// so delayed `T_max` receipts can be attached to the `EsperStorage` copy without mutating Photos assets.
     public func storePhotoMaster(data: Data, id: UUID = UUID()) throws -> URL {

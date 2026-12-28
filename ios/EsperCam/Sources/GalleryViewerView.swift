@@ -2,25 +2,180 @@ import SwiftUI
 import Photos
 import AVFoundation
 import AVKit
+import UIKit
 import EsperCore
 import EsperStorage
 import EsperEditing
 
-/// In-app gallery grid backed by the `Esper` Photos album + `EsperStorage` masters,
-/// with a full-screen viewer featuring the top-right Seal Badge, Redaction markers, and Two-Mode Editor.
+// MARK: - Shared Helpers
+
+private struct PreparedSharePackage {
+    let rawURL: URL
+    let zipURL: URL
+    let stagingDir: URL
+    let isPhoto: Bool
+    let thumbnail: UIImage?
+}
+
+private enum GalleryMediaHelpers {
+    static let gridThumbnailTargetSize = CGSize(width: 360, height: 360)
+    static let displayPreviewTargetSize = CGSize(width: 1440, height: 1920)
+
+    static func decodeImageOffMainThread(at url: URL) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let img = UIImage(contentsOfFile: url.path) else { return nil }
+            if let prepared = img.preparingForDisplay() {
+                return prepared
+            }
+            return img
+        }.value
+    }
+
+    static func prepareSharePackage(sourceURL: URL, isPhoto: Bool, baseDir: URL) async throws -> PreparedSharePackage {
+        try await Task.detached(priority: .userInitiated) { () -> PreparedSharePackage in
+            let stagingDir = baseDir.appendingPathComponent("share_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            EsperStorageManager.applySensitiveStorageAttributes(to: stagingDir)
+
+            let displayName = EsperShareArchive.makeDisplayName(for: sourceURL)
+            let rawURL = stagingDir.appendingPathComponent(displayName)
+            try FileManager.default.copyItem(at: sourceURL, to: rawURL)
+            EsperStorageManager.applySensitiveStorageAttributes(to: rawURL)
+
+            let baseName = (displayName as NSString).deletingPathExtension
+            let zipURL = stagingDir.appendingPathComponent("\(baseName).zip")
+            try EsperShareArchive.createArchive(
+                for: rawURL,
+                archiveEntryName: displayName,
+                to: zipURL
+            )
+
+            let thumbnail: UIImage?
+            if isPhoto {
+                thumbnail = UIImage(contentsOfFile: rawURL.path)
+            } else {
+                let asset = AVURLAsset(url: rawURL)
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 512, height: 512)
+                if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+                    thumbnail = UIImage(cgImage: cgImage)
+                } else {
+                    thumbnail = nil
+                }
+            }
+
+            return PreparedSharePackage(
+                rawURL: rawURL,
+                zipURL: zipURL,
+                stagingDir: stagingDir,
+                isPhoto: isPhoto,
+                thumbnail: thumbnail
+            )
+        }.value
+    }
+
+    static func formattedHeaderDateTime(for asset: PHAsset?) -> (title: String, subtitle: String?) {
+        guard let date = asset?.creationDate else {
+            return ("Esper Capture", nil)
+        }
+        let calendar = Calendar.current
+        let title: String
+        if calendar.isDateInToday(date) {
+            title = "Today"
+        } else if calendar.isDateInYesterday(date) {
+            title = "Yesterday"
+        } else {
+            let df = DateFormatter()
+            df.dateStyle = .medium
+            df.timeStyle = .none
+            title = df.string(from: date)
+        }
+        let tf = DateFormatter()
+        tf.dateStyle = .none
+        tf.timeStyle = .short
+        return (title, tf.string(from: date))
+    }
+
+    static func formattedStandaloneTitle(for url: URL?) -> (title: String, subtitle: String?) {
+        guard let url else { return ("Shared Media", nil) }
+        let name = EsperShareArchive.makeDisplayName(for: url)
+        return (name, "Imported")
+    }
+
+    static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    static func computeNextAssetId(afterDeleting deletedId: String, in assets: [PHAsset]) -> String? {
+        guard let idx = assets.firstIndex(where: { $0.localIdentifier == deletedId }) else {
+            return assets.first?.localIdentifier
+        }
+        if idx + 1 < assets.count {
+            return assets[idx + 1].localIdentifier
+        }
+        if idx - 1 >= 0 {
+            return assets[idx - 1].localIdentifier
+        }
+        return nil
+    }
+
+    @MainActor
+    static func resolveExistingAssetURL(
+        for asset: PHAsset,
+        storageManager: EsperStorageManager,
+        albumService: EsperAlbumService
+    ) async throws -> URL {
+        // Fast path: prefer indexed local master on disk without copying megabytes from PhotoKit.
+        if let localMaster = storageManager.resolveMasterURL(for: nil, assetLocalId: asset.localIdentifier),
+           FileManager.default.fileExists(atPath: localMaster.path) {
+            return localMaster
+        }
+        let exported = try await albumService.exportRawBytes(for: asset)
+        if let master = storageManager.resolveMasterURL(for: exported, assetLocalId: asset.localIdentifier),
+           FileManager.default.fileExists(atPath: master.path) {
+            return master
+        }
+        return exported
+    }
+
+    static func dismissDragProgress(for offset: CGSize) -> CGFloat {
+        min(1.0, max(0.0, max(0, offset.height) / 280.0))
+    }
+
+    static func shouldCommitDismiss(offset: CGSize, velocityY: CGFloat) -> Bool {
+        offset.height > 110 || (offset.height > 40 && velocityY > 700)
+    }
+}
+
+// MARK: - GalleryViewerView (Apple Photos Dark Grid + Inline ZStack Pager)
+
+/// In-app Apple Photos-style dark gallery backed by the `Esper` Photos album + `EsperStorage` masters,
+/// hosting an inline horizontally paged full-screen viewer so dragging down reveals the live grid.
 public struct GalleryViewerView: View {
     @ObservedObject public var albumService: EsperAlbumService
     public let storageManager: EsperStorageManager
     public let allowDevTestRoots: Bool
     public let isDeveloperMode: Bool
+    public let externalImportNonce: UInt64
+    public let isOccludedByExternalViewer: Bool
     public let onDismiss: () -> Void
 
-    @State private var selectedAsset: PHAsset?
+    @State private var selectedAssetId: String?
+    @State private var isSelecting: Bool = false
+    @State private var selectedIds: Set<String> = []
+    @State private var isDeleting: Bool = false
+    @State private var gridSharePackage: PreparedSharePackage?
+    @State private var showGridShareSheet: Bool = false
+    @State private var isPreparingGridShare: Bool = false
+    @State private var edgeSwipeOffset: CGFloat = 0
+    @State private var alertMessage: String?
 
     private let columns = [
-        GridItem(.flexible(), spacing: 3),
-        GridItem(.flexible(), spacing: 3),
-        GridItem(.flexible(), spacing: 3)
+        GridItem(.flexible(), spacing: 2),
+        GridItem(.flexible(), spacing: 2),
+        GridItem(.flexible(), spacing: 2)
     ]
 
     public init(
@@ -28,71 +183,389 @@ public struct GalleryViewerView: View {
         storageManager: EsperStorageManager,
         allowDevTestRoots: Bool,
         isDeveloperMode: Bool = false,
+        externalImportNonce: UInt64 = 0,
+        isOccludedByExternalViewer: Bool = false,
         onDismiss: @escaping () -> Void
     ) {
         self.albumService = albumService
         self.storageManager = storageManager
         self.allowDevTestRoots = allowDevTestRoots
         self.isDeveloperMode = isDeveloperMode
+        self.externalImportNonce = externalImportNonce
+        self.isOccludedByExternalViewer = isOccludedByExternalViewer
         self.onDismiss = onDismiss
     }
 
+    private var itemCountLabel: String {
+        let count = albumService.albumAssets.count
+        return count == 1 ? "1 Item" : "\(count) Items"
+    }
+
     public var body: some View {
-        NavigationStack {
-            Group {
-                if albumService.albumAssets.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 48))
-                            .foregroundStyle(.secondary)
-                        Text("No Esper Captures Yet")
-                            .font(.headline)
-                        Text("Photos and videos you capture in Esper are automatically saved to the Esper album in Photos.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 3) {
-                            ForEach(albumService.albumAssets, id: \.localIdentifier) { asset in
-                                Button {
-                                    selectedAsset = asset
-                                } label: {
-                                    GalleryGridCell(asset: asset, albumService: albumService)
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            // Layer 0: Grid
+            VStack(spacing: 0) {
+                gridHeader
+
+                Group {
+                    if albumService.albumAssets.isEmpty {
+                        VStack(spacing: 14) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.system(size: 46))
+                                .foregroundStyle(.white.opacity(0.45))
+                            Text("No Esper Captures Yet")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                            Text("Photos and videos you capture in Esper are saved to the Esper album in Photos.")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.6))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 36)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: 2) {
+                                ForEach(albumService.albumAssets, id: \.localIdentifier) { asset in
+                                    let isSelected = selectedIds.contains(asset.localIdentifier)
+                                    gridCellButton(for: asset, isSelected: isSelected)
                                 }
-                                .buttonStyle(.plain)
+                            }
+                            .padding(.top, 2)
+                            .padding(.bottom, isSelecting ? 84 : 16)
+                        }
+                    }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if isSelecting {
+                    selectionToolbar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .overlay {
+                if isPreparingGridShare {
+                    ZStack {
+                        Color.black.opacity(0.35).ignoresSafeArea()
+                        ProgressView("Preparing share…")
+                            .tint(.white)
+                            .foregroundColor(.white)
+                            .padding(20)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                }
+            }
+            .offset(x: edgeSwipeOffset)
+            .opacity(Double(max(0.25, 1.0 - edgeSwipeOffset / 480.0)))
+            .background(
+                LeftEdgeDismissPanInstaller(
+                    isEnabled: selectedAssetId == nil && !isSelecting && !isPreparingGridShare && !isOccludedByExternalViewer,
+                    onDragChanged: { tx in
+                        edgeSwipeOffset = tx
+                    },
+                    onDragEnded: { tx, vx in
+                        if tx > 110 || (tx > 40 && vx > 600) {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                edgeSwipeOffset = 420
+                            }
+                            onDismiss()
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                edgeSwipeOffset = 0
                             }
                         }
-                        .padding(.top, 2)
                     }
-                }
-            }
-            .navigationTitle("Esper Gallery")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", action: onDismiss)
-                        .fontWeight(.semibold)
-                }
-            }
-            .task {
-                _ = await albumService.ensureAuthorization()
-                await albumService.refreshAlbum()
-            }
-            .fullScreenCover(item: $selectedAsset) { asset in
-                AssetFullScreenViewer(
-                    asset: asset,
+                )
+            )
+            .allowsHitTesting(selectedAssetId == nil)
+
+            // Layer 1: Inline Paged Full-Screen Viewer (drag-down reveals Layer 0 live)
+            if selectedAssetId != nil {
+                GalleryPagedViewer(
+                    selectedAssetId: $selectedAssetId,
                     albumService: albumService,
                     storageManager: storageManager,
                     allowDevTestRoots: allowDevTestRoots,
                     isDeveloperMode: isDeveloperMode,
-                    onDismiss: { selectedAsset = nil }
+                    externalImportNonce: externalImportNonce,
+                    isOccludedByExternalViewer: isOccludedByExternalViewer,
+                    onClose: {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            selectedAssetId = nil
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(10)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            _ = await albumService.ensureAuthorization()
+            await albumService.refreshAlbum()
+        }
+        .onChange(of: externalImportNonce) { _, _ in
+            edgeSwipeOffset = 0
+            if showGridShareSheet {
+                showGridShareSheet = false
+                cleanupGridSharePackage()
+            }
+        }
+        .onChange(of: selectedAssetId) { _, newValue in
+            if newValue != nil {
+                edgeSwipeOffset = 0
+            }
+        }
+        .onChange(of: albumService.albumAssets.map(\.localIdentifier)) { _, newIds in
+            let validSet = Set(newIds)
+            selectedIds = selectedIds.intersection(validSet)
+            if newIds.isEmpty {
+                isSelecting = false
+            }
+        }
+        .sheet(isPresented: $showGridShareSheet, onDismiss: {
+            cleanupGridSharePackage()
+        }) {
+            if let pkg = gridSharePackage {
+                ShareSheet(
+                    items: [
+                        EsperMediaActivityItemSource(
+                            rawURL: pkg.rawURL,
+                            zipURL: pkg.zipURL,
+                            isPhoto: pkg.isPhoto,
+                            thumbnail: pkg.thumbnail
+                        )
+                    ],
+                    onComplete: {
+                        cleanupGridSharePackage()
+                    }
                 )
             }
         }
+        .alert(
+            "Gallery Action Failed",
+            isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    // MARK: - Grid Chrome
+
+    private var gridHeader: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Esper")
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(.white)
+                Text(itemCountLabel)
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.6))
+                    .monospacedDigit()
+            }
+
+            Spacer()
+
+            if !albumService.albumAssets.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        if isSelecting {
+                            isSelecting = false
+                            selectedIds.removeAll()
+                        } else {
+                            isSelecting = true
+                        }
+                    }
+                } label: {
+                    Text(isSelecting ? "Cancel" : "Select")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if !isSelecting {
+                Button(action: onDismiss) {
+                    Text("Done")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.white, in: Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.92))
+    }
+
+    private var selectionToolbar: some View {
+        HStack {
+            Text(selectedIds.isEmpty ? "Select Items" : "\(selectedIds.count) Selected")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.white)
+                .monospacedDigit()
+
+            Spacer()
+
+            Button(role: .destructive) {
+                deleteSelectedAssets()
+            } label: {
+                if isDeleting {
+                    ProgressView()
+                        .tint(.white)
+                } else {
+                    Image(systemName: "trash")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(selectedIds.isEmpty ? .white.opacity(0.35) : .red)
+                        .padding(10)
+                }
+            }
+            .disabled(selectedIds.isEmpty || isDeleting)
+            .accessibilityLabel("Delete Selected")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .padding(.horizontal, 18)
+        .padding(.bottom, 16)
+    }
+
+    @ViewBuilder
+    private func gridCellButton(for asset: PHAsset, isSelected: Bool) -> some View {
+        let cell = Button {
+            if isSelecting {
+                if isSelected {
+                    selectedIds.remove(asset.localIdentifier)
+                } else {
+                    selectedIds.insert(asset.localIdentifier)
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.20)) {
+                    selectedAssetId = asset.localIdentifier
+                }
+            }
+        } label: {
+            GalleryGridCell(
+                asset: asset,
+                albumService: albumService,
+                isSelecting: isSelecting,
+                isSelected: isSelected
+            )
+        }
+        .buttonStyle(.plain)
+
+        if isSelecting {
+            cell
+        } else {
+            cell.contextMenu {
+                Button {
+                    prepareGridShare(for: asset)
+                } label: {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+
+                Button(role: .destructive) {
+                    deleteSingleAssetFromGrid(asset)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    // MARK: - Grid Actions
+
+    private func deleteSelectedAssets() {
+        let targets = albumService.albumAssets.filter { selectedIds.contains($0.localIdentifier) }
+        guard !targets.isEmpty, !isDeleting else { return }
+        isDeleting = true
+        let deletedIds = targets.map(\.localIdentifier)
+        let storage = storageManager
+
+        Task { @MainActor in
+            do {
+                let confirmed = try await albumService.deleteAssets(targets)
+                if confirmed {
+                    for aid in deletedIds {
+                        storage.deleteMaster(forAssetLocalId: aid)
+                    }
+                    selectedIds.removeAll()
+                    isSelecting = false
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+            isDeleting = false
+        }
+    }
+
+    private func deleteSingleAssetFromGrid(_ asset: PHAsset) {
+        let assetId = asset.localIdentifier
+        let storage = storageManager
+        Task { @MainActor in
+            do {
+                let confirmed = try await albumService.deleteAssets([asset])
+                if confirmed {
+                    storage.deleteMaster(forAssetLocalId: assetId)
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func prepareGridShare(for asset: PHAsset) {
+        guard !isPreparingGridShare else { return }
+        isPreparingGridShare = true
+        cleanupGridSharePackage()
+        let storage = storageManager
+        let album = albumService
+
+        Task { @MainActor in
+            do {
+                let baseDir = try EsperAlbumService.prepareProtectedImportDirectory()
+                let sourceURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                    for: asset,
+                    storageManager: storage,
+                    albumService: album
+                )
+                let pkg = try await GalleryMediaHelpers.prepareSharePackage(
+                    sourceURL: sourceURL,
+                    isPhoto: asset.mediaType == .image,
+                    baseDir: baseDir
+                )
+                self.gridSharePackage = pkg
+                self.isPreparingGridShare = false
+                self.showGridShareSheet = true
+            } catch {
+                self.isPreparingGridShare = false
+                self.alertMessage = "Failed to prepare share package: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cleanupGridSharePackage() {
+        if let dir = gridSharePackage?.stagingDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        gridSharePackage = nil
     }
 }
 
@@ -103,49 +576,852 @@ extension PHAsset: @retroactive Identifiable {
 private struct GalleryGridCell: View {
     let asset: PHAsset
     let albumService: EsperAlbumService
+    let isSelecting: Bool
+    let isSelected: Bool
     @State private var thumbnail: UIImage?
 
     var body: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let thumbnail = thumbnail {
-                    Image(uiImage: thumbnail)
+                if let image = thumbnail ?? albumService.cachedThumbnail(for: asset, targetSize: GalleryMediaHelpers.gridThumbnailTargetSize) {
+                    Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
                 } else {
-                    Color(.secondarySystemBackground)
+                    Color.white.opacity(0.08)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
                 if asset.mediaType == .video {
-                    HStack(spacing: 3) {
-                        Image(systemName: "video.fill")
-                        Text(formatDuration(asset.duration))
+                    ZStack(alignment: .bottomTrailing) {
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.55)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 28)
+
+                        Text(GalleryMediaHelpers.formatDuration(asset.duration))
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundColor(.white)
+                            .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(.black.opacity(0.65), in: Capsule())
-                    .padding(5)
+                }
+            }
+            .overlay {
+                if isSelecting {
+                    Color.black.opacity(isSelected ? 0.28 : 0.0)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if isSelecting {
+                    ZStack {
+                        Circle()
+                            .fill(isSelected ? Color.accentColor : Color.black.opacity(0.32))
+                            .frame(width: 24, height: 24)
+                        Circle()
+                            .strokeBorder(Color.white, lineWidth: 1.5)
+                            .frame(width: 24, height: 24)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .padding(6)
                 }
             }
             .clipped()
             .contentShape(Rectangle())
             .task(id: asset.localIdentifier) {
-                thumbnail = await albumService.loadThumbnail(for: asset, targetSize: CGSize(width: 240, height: 240))
+                if let cached = albumService.cachedThumbnail(for: asset, targetSize: GalleryMediaHelpers.gridThumbnailTargetSize) {
+                    thumbnail = cached
+                    return
+                }
+                thumbnail = await albumService.loadThumbnail(
+                    for: asset,
+                    targetSize: GalleryMediaHelpers.gridThumbnailTargetSize
+                )
             }
-    }
-
-    private func formatDuration(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
 
-/// Full-screen viewer for an Esper asset, displaying the top-right Seal Badge,
-/// aspect-fitted media with interactive controls, redaction markers, Details sheet, Share sheet, and Two-Mode Editor.
+// MARK: - GalleryPagedViewer (Horizontal Swipe Pager + Shared Drag-Down Dismiss)
+
+private struct GalleryPagedViewer: View {
+    @Binding var selectedAssetId: String?
+    @ObservedObject var albumService: EsperAlbumService
+    let storageManager: EsperStorageManager
+    let allowDevTestRoots: Bool
+    let isDeveloperMode: Bool
+    let externalImportNonce: UInt64
+    let isOccludedByExternalViewer: Bool
+    let onClose: () -> Void
+
+    @State private var currentAssetId: String = ""
+    @State private var isChromeVisible: Bool = true
+    @State private var activePageZoomScale: CGFloat = 1.0
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDraggingDown: Bool = false
+
+    @State private var activeReport: VerificationReport?
+    @State private var activeMediaURL: URL?
+    @State private var activeIsPhoto: Bool = true
+    @State private var activeShowRedactionOverlay: Bool = true
+    @State private var activeHasRedactions: Bool = false
+    @State private var showDetailsSheet: Bool = false
+    @State private var showEditorSheet: Bool = false
+    @State private var showShareSheet: Bool = false
+    @State private var sharePackage: PreparedSharePackage?
+    @State private var isPreparingShare: Bool = false
+    @State private var isDeleting: Bool = false
+    @State private var alertMessage: String?
+
+    @State private var pageRefreshTokens: [String: UInt64] = [:]
+
+    private var currentAsset: PHAsset? {
+        albumService.albumAssets.first { $0.localIdentifier == currentAssetId }
+    }
+
+    private var dragProgress: CGFloat {
+        GalleryMediaHelpers.dismissDragProgress(for: dragOffset)
+    }
+
+    private var backdropOpacity: Double {
+        Double(max(0.0, 1.0 - dragProgress * 1.15))
+    }
+
+    private var contentScale: CGFloat {
+        max(0.72, 1.0 - dragProgress * 0.28)
+    }
+
+    private var shouldShowChrome: Bool {
+        isChromeVisible && !isDraggingDown && activePageZoomScale <= 1.02
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .opacity(backdropOpacity)
+                .ignoresSafeArea()
+
+            TabView(selection: $currentAssetId) {
+                ForEach(albumService.albumAssets, id: \.localIdentifier) { asset in
+                    GalleryMediaPage(
+                        asset: asset,
+                        isActive: asset.localIdentifier == currentAssetId,
+                        refreshToken: pageRefreshTokens[asset.localIdentifier] ?? 0,
+                        albumService: albumService,
+                        storageManager: storageManager,
+                        allowDevTestRoots: allowDevTestRoots,
+                        isDeveloperMode: isDeveloperMode,
+                        showRedactionOverlay: activeShowRedactionOverlay,
+                        shouldShowDeveloperPanel: isDeveloperMode && shouldShowChrome,
+                        externalImportNonce: externalImportNonce,
+                        isOccludedByExternalViewer: isOccludedByExternalViewer,
+                        onSingleTap: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isChromeVisible.toggle()
+                            }
+                        },
+                        onZoomChanged: { scale in
+                            if asset.localIdentifier == currentAssetId {
+                                activePageZoomScale = scale
+                            }
+                        },
+                        onDismissDragChanged: { translation in
+                            guard asset.localIdentifier == currentAssetId else { return }
+                            isDraggingDown = true
+                            dragOffset = CGSize(
+                                width: translation.width * 0.55,
+                                height: max(0, translation.height)
+                            )
+                        },
+                        onDismissDragEnded: { translation, velocityY in
+                            guard asset.localIdentifier == currentAssetId else { return }
+                            if GalleryMediaHelpers.shouldCommitDismiss(offset: translation, velocityY: velocityY) {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    dragOffset = CGSize(width: translation.width * 0.55, height: 680)
+                                }
+                                onClose()
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    dragOffset = .zero
+                                    isDraggingDown = false
+                                }
+                            }
+                        },
+                        onActiveMetadataUpdated: { url, report, isPhoto, hasRedactions in
+                            guard asset.localIdentifier == currentAssetId else { return }
+                            activeMediaURL = url
+                            activeReport = report
+                            activeIsPhoto = isPhoto
+                            activeHasRedactions = hasRedactions
+                        }
+                    )
+                    .tag(asset.localIdentifier)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .scaleEffect(contentScale)
+            .offset(dragOffset)
+            .ignoresSafeArea()
+
+            // Top & Bottom Apple Photos Chrome
+            if shouldShowChrome {
+                VStack(spacing: 0) {
+                    topChromeBar
+                    Spacer()
+                    bottomChromeBar
+                }
+                .transition(.opacity)
+            }
+        }
+        .onAppear {
+            if let initial = selectedAssetId {
+                currentAssetId = initial
+            } else if let first = albumService.albumAssets.first?.localIdentifier {
+                currentAssetId = first
+            }
+        }
+        .onChange(of: currentAssetId) { _, newId in
+            selectedAssetId = newId
+            activePageZoomScale = 1.0
+            activeReport = nil
+            activeMediaURL = nil
+            activeHasRedactions = false
+            activeIsPhoto = (albumService.albumAssets.first { $0.localIdentifier == newId }?.mediaType == .image)
+            activeShowRedactionOverlay = true
+        }
+        .onChange(of: albumService.albumAssets.map(\.localIdentifier)) { _, ids in
+            guard !ids.isEmpty else {
+                onClose()
+                return
+            }
+            if !ids.contains(currentAssetId), let fallback = ids.first {
+                currentAssetId = fallback
+            }
+        }
+        .onChange(of: externalImportNonce) { _, _ in
+            showDetailsSheet = false
+            showEditorSheet = false
+            if showShareSheet {
+                showShareSheet = false
+                cleanupSharePackage()
+            }
+        }
+        .onDisappear {
+            cleanupSharePackage()
+        }
+        .sheet(isPresented: $showDetailsSheet) {
+            if let report = activeReport, let url = activeMediaURL {
+                VerificationDetailsSheet(
+                    report: report,
+                    mediaURL: url,
+                    isDeveloperMode: isDeveloperMode,
+                    captureLeaf0s: [],
+                    onShare: {
+                        showDetailsSheet = false
+                        prepareAndPresentShare()
+                    },
+                    onDismiss: { showDetailsSheet = false }
+                )
+            }
+        }
+        .sheet(isPresented: $showEditorSheet) {
+            if activeIsPhoto, let url = activeMediaURL {
+                MediaEditorView(
+                    sourceURL: url,
+                    albumService: albumService,
+                    storageManager: storageManager,
+                    sourceAssetLocalId: currentAssetId,
+                    allowDevTestRoots: allowDevTestRoots,
+                    onComplete: { _, newAssetId, _ in
+                        showEditorSheet = false
+                        if let newAssetId = newAssetId {
+                            pageRefreshTokens[newAssetId] = (pageRefreshTokens[newAssetId] ?? 0) &+ 1
+                            currentAssetId = newAssetId
+                        } else {
+                            pageRefreshTokens[currentAssetId] = (pageRefreshTokens[currentAssetId] ?? 0) &+ 1
+                        }
+                    },
+                    onCancel: { showEditorSheet = false }
+                )
+            }
+        }
+        .sheet(isPresented: $showShareSheet, onDismiss: {
+            cleanupSharePackage()
+        }) {
+            if let pkg = sharePackage {
+                ShareSheet(
+                    items: [
+                        EsperMediaActivityItemSource(
+                            rawURL: pkg.rawURL,
+                            zipURL: pkg.zipURL,
+                            isPhoto: pkg.isPhoto,
+                            thumbnail: pkg.thumbnail
+                        )
+                    ],
+                    onComplete: {
+                        cleanupSharePackage()
+                    }
+                )
+            }
+        }
+        .alert(
+            "Action Failed",
+            isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private var topChromeBar: some View {
+        let header = GalleryMediaHelpers.formattedHeaderDateTime(for: currentAsset)
+        return ZStack(alignment: .top) {
+            LinearGradient(
+                colors: [.black.opacity(0.65), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 110)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 10) {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .accessibilityLabel("Back to Gallery")
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(header.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if let subtitle = header.subtitle {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if let report = activeReport {
+                    SealBadgeView(report: report, compact: true) {
+                        showDetailsSheet = true
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                            .tint(.white)
+                        Text("Verifying")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+        }
+    }
+
+    private var bottomChromeBar: some View {
+        ZStack(alignment: .bottom) {
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.65)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 100)
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 0) {
+                // Share
+                Button {
+                    prepareAndPresentShare()
+                } label: {
+                    Group {
+                        if isPreparingShare {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 19, weight: .medium))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(currentAsset == nil || isPreparingShare)
+                .accessibilityLabel("Share")
+
+                // Edit
+                if activeIsPhoto {
+                    Button {
+                        ensureFileAvailableThen {
+                            showEditorSheet = true
+                        }
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 19, weight: .medium))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(currentAsset == nil)
+                    .accessibilityLabel("Edit")
+                }
+
+                // Markers
+                if activeIsPhoto && activeHasRedactions {
+                    Button {
+                        activeShowRedactionOverlay.toggle()
+                    } label: {
+                        Image(systemName: activeShowRedactionOverlay ? "eye.slash.fill" : "eye.slash")
+                            .font(.system(size: 19, weight: .medium))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Toggle Redaction Markers")
+                }
+
+                // Info
+                Button {
+                    showDetailsSheet = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .disabled(activeReport == nil)
+                .accessibilityLabel("Verification Details")
+
+                // Delete
+                Button(role: .destructive) {
+                    deleteCurrentAsset()
+                } label: {
+                    Group {
+                        if isDeleting {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "trash")
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(currentAsset == nil || isDeleting)
+                .accessibilityLabel("Delete")
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func ensureFileAvailableThen(_ action: @escaping () -> Void) {
+        if let url = activeMediaURL, FileManager.default.fileExists(atPath: url.path) {
+            action()
+            return
+        }
+        guard let asset = currentAsset else { return }
+        let storage = storageManager
+        let album = albumService
+        Task { @MainActor in
+            do {
+                let resolved = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                    for: asset,
+                    storageManager: storage,
+                    albumService: album
+                )
+                activeMediaURL = resolved
+                action()
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func prepareAndPresentShare() {
+        guard !isPreparingShare, let asset = currentAsset else { return }
+        isPreparingShare = true
+        cleanupSharePackage()
+        let storage = storageManager
+        let album = albumService
+        let photoFlag = asset.mediaType == .image
+
+        Task { @MainActor in
+            do {
+                let baseDir = try EsperAlbumService.prepareProtectedImportDirectory()
+                let sourceURL: URL
+                if let existing = activeMediaURL, FileManager.default.fileExists(atPath: existing.path) {
+                    sourceURL = existing
+                } else {
+                    sourceURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                        for: asset,
+                        storageManager: storage,
+                        albumService: album
+                    )
+                    activeMediaURL = sourceURL
+                }
+                let pkg = try await GalleryMediaHelpers.prepareSharePackage(
+                    sourceURL: sourceURL,
+                    isPhoto: photoFlag,
+                    baseDir: baseDir
+                )
+                self.sharePackage = pkg
+                self.isPreparingShare = false
+                self.showShareSheet = true
+            } catch {
+                self.isPreparingShare = false
+                self.alertMessage = "Failed to prepare share package: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func deleteCurrentAsset() {
+        guard !isDeleting, let asset = currentAsset else { return }
+        let deletedId = asset.localIdentifier
+        let nextId = GalleryMediaHelpers.computeNextAssetId(afterDeleting: deletedId, in: albumService.albumAssets)
+        let storage = storageManager
+        isDeleting = true
+
+        Task { @MainActor in
+            do {
+                let confirmed = try await albumService.deleteAssets([asset])
+                if confirmed {
+                    storage.deleteMaster(forAssetLocalId: deletedId)
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    if let nextId = nextId {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            currentAssetId = nextId
+                        }
+                    } else {
+                        onClose()
+                    }
+                }
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+            isDeleting = false
+        }
+    }
+
+    private func cleanupSharePackage() {
+        if let dir = sharePackage?.stagingDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        sharePackage = nil
+    }
+}
+
+// MARK: - GalleryMediaPage (Individual Paged Item)
+
+private struct GalleryMediaPage: View {
+    let asset: PHAsset
+    let isActive: Bool
+    let refreshToken: UInt64
+    let albumService: EsperAlbumService
+    let storageManager: EsperStorageManager
+    let allowDevTestRoots: Bool
+    let isDeveloperMode: Bool
+    let showRedactionOverlay: Bool
+    let shouldShowDeveloperPanel: Bool
+    let externalImportNonce: UInt64
+    let isOccludedByExternalViewer: Bool
+    let onSingleTap: () -> Void
+    let onZoomChanged: (CGFloat) -> Void
+    let onDismissDragChanged: (CGSize) -> Void
+    let onDismissDragEnded: (CGSize, CGFloat) -> Void
+    let onActiveMetadataUpdated: (URL?, VerificationReport?, Bool, Bool) -> Void
+
+    @State private var mediaURL: URL?
+    @State private var displayImage: UIImage?
+    @State private var report: VerificationReport?
+    @State private var player: AVPlayer?
+    @State private var timeObserverToken: Any?
+    @State private var observedPlayer: AVPlayer?
+    @State private var currentSegment: Int = 1
+    @State private var bufferTransform: CGAffineTransform = .identity
+    @State private var bufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
+    @State private var photoExifOrientation: UInt32 = 1
+    @State private var errorMessage: String?
+
+    private var isPhoto: Bool {
+        asset.mediaType == .image
+    }
+
+    private var summary: EsperVerificationSummary? {
+        report.map { EsperVerificationSummary(report: $0) }
+    }
+
+    private var activeRedactedUiTiles: Set<Int> {
+        guard isPhoto, let summary = summary else { return [] }
+        let bufTiles = summary.redactionMap.flatMap { $0.redactedTiles.map { Int($0) - 1 } }
+        return Set(bufTiles.map {
+            EsperTileOrientationMapper.bufferToUiIndex(bufIndex: $0, exifOrientation: photoExifOrientation)
+        })
+    }
+
+    private var videoDisplayAspectRatio: CGFloat {
+        let transformed = CGRect(origin: .zero, size: bufferNaturalSize).applying(bufferTransform)
+        let w = abs(transformed.width)
+        let h = abs(transformed.height)
+        guard w > 1, h > 1 else { return 9.0 / 16.0 }
+        return w / h
+    }
+
+    var body: some View {
+        ZStack {
+            if isPhoto {
+                if let image = displayImage {
+                    ZoomablePhotoScrollView(
+                        image: image,
+                        redactedTiles: activeRedactedUiTiles,
+                        showRedactionOverlay: showRedactionOverlay && !activeRedactedUiTiles.isEmpty,
+                        isActive: isActive,
+                        onSingleTap: onSingleTap,
+                        onZoomChanged: onZoomChanged,
+                        onDismissDragChanged: onDismissDragChanged,
+                        onDismissDragEnded: onDismissDragEnded
+                    )
+                    .ignoresSafeArea()
+                } else if let errorMessage = errorMessage {
+                    errorPlaceholder(errorMessage)
+                } else {
+                    ProgressView()
+                        .tint(.white)
+                }
+            } else {
+                if let player = player {
+                    ZStack {
+                        VideoPlayer(player: player)
+                            .aspectRatio(videoDisplayAspectRatio, contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        VideoDismissPanInstaller(
+                            onDismissDragChanged: onDismissDragChanged,
+                            onDismissDragEnded: onDismissDragEnded
+                        )
+                    }
+                    .contentShape(Rectangle())
+                } else if let errorMessage = errorMessage {
+                    errorPlaceholder(errorMessage)
+                } else {
+                    ZStack {
+                        if let preview = displayImage {
+                            Image(uiImage: preview)
+                                .resizable()
+                                .scaledToFit()
+                                .opacity(0.65)
+                        }
+                        ProgressView()
+                            .tint(.white)
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if shouldShowDeveloperPanel, isActive, let report = report, let summary = summary {
+                DeveloperViewerTelemetryPanel(
+                    report: report,
+                    summary: summary,
+                    captureLeaf0s: [],
+                    currentSegment: currentSegment,
+                    isPhoto: isPhoto,
+                    onSelectSegment: { seg in
+                        guard !isPhoto else { return }
+                        currentSegment = seg
+                        player?.seek(
+                            to: CMTime(seconds: Double(max(0, seg - 1)), preferredTimescale: 600),
+                            toleranceBefore: .zero,
+                            toleranceAfter: .zero
+                        )
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 76)
+            }
+        }
+        .task(id: "\(asset.localIdentifier)_\(refreshToken)") {
+            await loadPage()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .esperTMaxQueueUpgraded)) { _ in
+            guard isActive, let url = mediaURL, FileManager.default.fileExists(atPath: url.path) else { return }
+            Task {
+                let updated = await EsperCore.verify(at: url, allowTestRoots: allowDevTestRoots, verifyRedacted: true)
+                guard !Task.isCancelled else { return }
+                self.report = updated
+                publishMetadataIfActive()
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                publishMetadataIfActive()
+            } else {
+                player?.pause()
+            }
+        }
+        .onChange(of: isOccludedByExternalViewer) { _, occluded in
+            if occluded {
+                player?.pause()
+            }
+        }
+        .onChange(of: externalImportNonce) { _, _ in
+            player?.pause()
+        }
+        .onDisappear {
+            detachPlayerObserver()
+            player?.pause()
+        }
+    }
+
+    private func errorPlaceholder(_ message: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle)
+                .foregroundColor(.yellow)
+            Text(message)
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+    }
+
+    private func publishMetadataIfActive() {
+        guard isActive else { return }
+        let hasRedactions = !(summary?.redactionMap.isEmpty ?? true)
+        onActiveMetadataUpdated(mediaURL, report, isPhoto, hasRedactions)
+    }
+
+    private func loadPage() async {
+        // 1. Seed display image immediately from thumbnail cache (0 ms perceived latency).
+        if displayImage == nil,
+           let cached = albumService.cachedThumbnail(for: asset, targetSize: GalleryMediaHelpers.gridThumbnailTargetSize) {
+            displayImage = cached
+        }
+
+        // 2. Fetch fast display preview in parallel with master resolution & full decode.
+        if isPhoto {
+            Task { @MainActor in
+                if let preview = await albumService.loadDisplayPreview(
+                    for: asset,
+                    targetSize: GalleryMediaHelpers.displayPreviewTargetSize
+                ) {
+                    // Only apply preview if full master decode hasn't already populated a sharper image.
+                    if mediaURL == nil || displayImage == nil {
+                        displayImage = preview
+                    }
+                }
+            }
+        } else if displayImage == nil {
+            Task { @MainActor in
+                displayImage = await albumService.loadDisplayPreview(
+                    for: asset,
+                    targetSize: GalleryMediaHelpers.displayPreviewTargetSize
+                )
+            }
+        }
+
+        do {
+            // 3. Resolve local EsperStorage master FIRST to avoid redundant PhotoKit byte copies.
+            let resolvedURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                for: asset,
+                storageManager: storageManager,
+                albumService: albumService
+            )
+            guard !Task.isCancelled else { return }
+            self.mediaURL = resolvedURL
+
+            if isPhoto {
+                self.photoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: resolvedURL)
+                if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: resolvedURL), !Task.isCancelled {
+                    self.displayImage = decoded
+                }
+            } else {
+                let geom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: resolvedURL)
+                guard !Task.isCancelled else { return }
+                self.bufferTransform = geom.transform
+                self.bufferNaturalSize = geom.naturalSize
+                self.configurePlayer(for: resolvedURL)
+            }
+
+            publishMetadataIfActive()
+
+            let verifiedReport = await EsperCore.verify(
+                at: resolvedURL,
+                allowTestRoots: allowDevTestRoots,
+                verifyRedacted: true
+            )
+            guard !Task.isCancelled else { return }
+            self.report = verifiedReport
+            publishMetadataIfActive()
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func configurePlayer(for url: URL) {
+        detachPlayerObserver()
+        let newPlayer = AVPlayer(url: url)
+        let token = newPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main
+        ) { time in
+            let secs = time.seconds
+            guard secs.isFinite, secs >= 0 else { return }
+            let seg = max(1, Int(floor(secs)) + 1)
+            if seg != currentSegment {
+                currentSegment = seg
+            }
+        }
+        self.timeObserverToken = token
+        self.observedPlayer = newPlayer
+        self.player = newPlayer
+    }
+
+    private func detachPlayerObserver() {
+        if let token = timeObserverToken, let p = observedPlayer {
+            p.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        observedPlayer = nil
+    }
+}
+
+// MARK: - AssetFullScreenViewer (Standalone Imported Media & Direct Viewer)
+
+/// Full-screen Apple Photos-style viewer for standalone media opened from Files,
+/// Share Sheet ("Share → Esper"), Photo Library Upload, or the Dev Mode toast.
 public struct AssetFullScreenViewer: View {
     public let asset: PHAsset?
     public let initialURL: URL?
@@ -156,10 +1432,12 @@ public struct AssetFullScreenViewer: View {
     public let allowDevTestRoots: Bool
     public let isDeveloperMode: Bool
     public let captureLeaf0s: [DecodedLeaf0Report]
+    public let externalImportNonce: UInt64
     public let onDismiss: () -> Void
 
     @State private var mediaURL: URL?
     @State private var resolvedAssetLocalId: String?
+    @State private var loadedImage: UIImage?
     @State private var report: VerificationReport?
     @State private var player: AVPlayer?
     @State private var timeObserverToken: Any?
@@ -171,22 +1449,19 @@ public struct AssetFullScreenViewer: View {
     @State private var showRedactionOverlay: Bool = true
     @State private var showDetailsSheet: Bool = false
     @State private var showEditorSheet: Bool = false
-    private struct PreparedSharePackage {
-        let rawURL: URL
-        let zipURL: URL
-        let stagingDir: URL
-        let isPhoto: Bool
-        let thumbnail: UIImage?
-    }
-
     @State private var showShareSheet: Bool = false
-    @State private var sharePackage: PreparedSharePackage? = nil
+    @State private var sharePackage: PreparedSharePackage?
     @State private var isPreparingShare: Bool = false
     @State private var isSavingToPhotos: Bool = false
     @State private var hasSavedToPhotos: Bool = false
-    @State private var saveErrorAlertMessage: String? = nil
+    @State private var saveErrorAlertMessage: String?
     @State private var showPhotosPermissionAlert: Bool = false
     @State private var errorMessage: String?
+
+    @State private var isChromeVisible: Bool = true
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDraggingDown: Bool = false
 
     public init(
         asset: PHAsset? = nil,
@@ -198,6 +1473,7 @@ public struct AssetFullScreenViewer: View {
         allowDevTestRoots: Bool,
         isDeveloperMode: Bool = false,
         captureLeaf0s: [DecodedLeaf0Report] = [],
+        externalImportNonce: UInt64 = 0,
         onDismiss: @escaping () -> Void
     ) {
         self.asset = asset
@@ -209,6 +1485,7 @@ public struct AssetFullScreenViewer: View {
         self.allowDevTestRoots = allowDevTestRoots
         self.isDeveloperMode = isDeveloperMode
         self.captureLeaf0s = captureLeaf0s
+        self.externalImportNonce = externalImportNonce
         self.onDismiss = onDismiss
     }
 
@@ -244,190 +1521,169 @@ public struct AssetFullScreenViewer: View {
         return w / h
     }
 
+    private var dragProgress: CGFloat {
+        GalleryMediaHelpers.dismissDragProgress(for: dragOffset)
+    }
+
+    private var backdropOpacity: Double {
+        Double(max(0.0, 1.0 - dragProgress * 1.15))
+    }
+
+    private var contentScale: CGFloat {
+        max(0.72, 1.0 - dragProgress * 0.28)
+    }
+
+    private var shouldShowChrome: Bool {
+        isChromeVisible && !isDraggingDown && zoomScale <= 1.02
+    }
+
     public var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black
+                .opacity(backdropOpacity)
+                .ignoresSafeArea()
 
-            VStack(spacing: 10) {
-                // Top Bar (Close + Seal Badge)
-                HStack(alignment: .center) {
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark")
-                            .font(.headline.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(10)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-
-                    Spacer()
-
-                    if let report = report {
-                        SealBadgeView(report: report) {
-                            showDetailsSheet = true
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-
-                // Structured Aspect-Fitted Media Viewport (never zoomed/covered by HUD)
-                Group {
-                    if let url = mediaURL {
-                        if isPhoto, let uiImage = UIImage(contentsOfFile: url.path) {
-                            Image(uiImage: uiImage)
-                                .resizable()
-                                .scaledToFit()
-                                .overlay {
-                                    if showRedactionOverlay && !activeRedactedUiTiles.isEmpty {
-                                        RedactionTileOverlayView(redactedTileIndices: activeRedactedUiTiles, oneBased: false)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if let player = player {
-                            VideoPlayer(player: player)
-                                .aspectRatio(videoDisplayAspectRatio, contentMode: .fit)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    } else if let errorMessage = errorMessage {
-                        VStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.largeTitle)
-                                .foregroundColor(.yellow)
-                            Text(errorMessage)
-                                .foregroundColor(.white)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ProgressView("Verifying raw Esper media...")
-                            .tint(.white)
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-
-                // Inline Zero-Click Developer Telemetry Panel (Layer 1 Leaf 0 Metrics & Per-Segment)
-                if isDeveloperMode, let report = report, let summary = summary {
-                    DeveloperViewerTelemetryPanel(
-                        report: report,
-                        summary: summary,
-                        captureLeaf0s: captureLeaf0s,
-                        currentSegment: currentSegment,
-                        isPhoto: isPhoto,
-                        onSelectSegment: { seg in
-                            guard !isPhoto else { return }
-                            currentSegment = seg
-                            player?.seek(
-                                to: CMTime(seconds: Double(max(0, seg - 1)), preferredTimescale: 600),
-                                toleranceBefore: .zero,
-                                toleranceAfter: .zero
+            // Media Layer
+            Group {
+                if isPhoto, let uiImage = loadedImage {
+                    ZoomablePhotoScrollView(
+                        image: uiImage,
+                        redactedTiles: activeRedactedUiTiles,
+                        showRedactionOverlay: showRedactionOverlay && !activeRedactedUiTiles.isEmpty,
+                        isActive: true,
+                        onSingleTap: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isChromeVisible.toggle()
+                            }
+                        },
+                        onZoomChanged: { scale in
+                            zoomScale = scale
+                        },
+                        onDismissDragChanged: { translation in
+                            isDraggingDown = true
+                            dragOffset = CGSize(
+                                width: translation.width * 0.55,
+                                height: max(0, translation.height)
                             )
+                        },
+                        onDismissDragEnded: { translation, velocityY in
+                            if GalleryMediaHelpers.shouldCommitDismiss(offset: translation, velocityY: velocityY) {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    dragOffset = CGSize(width: translation.width * 0.55, height: 680)
+                                }
+                                onDismiss()
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    dragOffset = .zero
+                                    isDraggingDown = false
+                                }
+                            }
                         }
                     )
-                    .padding(.horizontal, 12)
-                }
-
-                // Bottom Action Bar
-                HStack(spacing: 22) {
-                    Button {
-                        prepareAndPresentShare()
-                    } label: {
-                        VStack(spacing: 4) {
-                            if isPreparingShare {
-                                ProgressView()
-                                    .tint(.white)
-                                    .frame(height: 22)
-                            } else {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.title3)
-                            }
-                            Text("Share")
-                                .font(.caption2)
-                        }
-                    }
-                    .disabled(mediaURL == nil || isPreparingShare)
-
-                    if showSaveButton {
-                        Button {
-                            saveImportedMediaToPhotos()
-                        } label: {
-                            VStack(spacing: 4) {
-                                if isSavingToPhotos {
-                                    ProgressView()
-                                        .tint(.white)
-                                        .frame(height: 22)
+                    .ignoresSafeArea()
+                } else if let player = player {
+                    ZStack {
+                        VideoPlayer(player: player)
+                            .aspectRatio(videoDisplayAspectRatio, contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        VideoDismissPanInstaller(
+                            onDismissDragChanged: { translation in
+                                isDraggingDown = true
+                                dragOffset = CGSize(
+                                    width: translation.width * 0.55,
+                                    height: max(0, translation.height)
+                                )
+                            },
+                            onDismissDragEnded: { translation, velocityY in
+                                if GalleryMediaHelpers.shouldCommitDismiss(offset: translation, velocityY: velocityY) {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        dragOffset = CGSize(width: translation.width * 0.55, height: 680)
+                                    }
+                                    onDismiss()
                                 } else {
-                                    Image(systemName: hasSavedToPhotos ? "checkmark.circle.fill" : "square.and.arrow.down")
-                                        .font(.title3)
-                                        .foregroundColor(hasSavedToPhotos ? .green : .white)
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        dragOffset = .zero
+                                        isDraggingDown = false
+                                    }
                                 }
-                                Text(hasSavedToPhotos ? "Saved" : (isSavingToPhotos ? "Saving" : "Save"))
-                                    .font(.caption2)
-                                    .foregroundColor(hasSavedToPhotos ? .green : .white)
                             }
-                        }
-                        .disabled(mediaURL == nil || isSavingToPhotos || hasSavedToPhotos)
-                        .accessibilityLabel(hasSavedToPhotos ? "Saved to Photos" : "Save to Photos")
+                        )
                     }
-
-                    if isPhoto {
-                        Button {
-                            showEditorSheet = true
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.title3)
-                                Text("Edit")
-                                    .font(.caption2)
-                            }
-                        }
-                        .disabled(mediaURL == nil)
+                    .contentShape(Rectangle())
+                } else if let errorMessage = errorMessage {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.largeTitle)
+                            .foregroundColor(.yellow)
+                        Text(errorMessage)
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
                     }
-
-                    if isPhoto, let summary = summary, !summary.redactionMap.isEmpty {
-                        Button {
-                            showRedactionOverlay.toggle()
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: showRedactionOverlay ? "eye.slash.fill" : "eye.slash")
-                                    .font(.title3)
-                                Text("Markers")
-                                    .font(.caption2)
-                            }
-                        }
-                    }
-
-                    Button {
-                        showDetailsSheet = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "info.circle")
-                                .font(.title3)
-                            Text("Details")
-                                .font(.caption2)
-                        }
-                    }
-                    .disabled(report == nil)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView("Verifying raw Esper media...")
+                        .tint(.white)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.bottom, 12)
+            }
+            .scaleEffect(contentScale)
+            .offset(dragOffset)
+
+            // Chrome Overlay
+            if shouldShowChrome {
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+
+                    if isDeveloperMode, let report = report, let summary = summary {
+                        DeveloperViewerTelemetryPanel(
+                            report: report,
+                            summary: summary,
+                            captureLeaf0s: captureLeaf0s,
+                            currentSegment: currentSegment,
+                            isPhoto: isPhoto,
+                            onSelectSegment: { seg in
+                                guard !isPhoto else { return }
+                                currentSegment = seg
+                                player?.seek(
+                                    to: CMTime(seconds: Double(max(0, seg - 1)), preferredTimescale: 600),
+                                    toleranceBefore: .zero,
+                                    toleranceAfter: .zero
+                                )
+                            }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 10)
+                    }
+
+                    bottomBar
+                }
+                .transition(.opacity)
             }
         }
+        .preferredColorScheme(.dark)
         .task {
             await loadAndVerify()
         }
         .onReceive(NotificationCenter.default.publisher(for: .esperTMaxQueueUpgraded)) { _ in
-            guard let url = mediaURL else { return }
+            guard let url = mediaURL, FileManager.default.fileExists(atPath: url.path) else { return }
             Task {
                 self.report = await EsperCore.verify(
                     at: url,
                     allowTestRoots: allowDevTestRoots,
                     verifyRedacted: true
                 )
+            }
+        }
+        .onChange(of: externalImportNonce) { _, _ in
+            player?.pause()
+            showDetailsSheet = false
+            showEditorSheet = false
+            if showShareSheet {
+                showShareSheet = false
+                cleanupSharePackage()
             }
         }
         .onDisappear {
@@ -467,6 +1723,9 @@ public struct AssetFullScreenViewer: View {
                         self.currentSegment = 1
                         Task {
                             await self.refreshOrientationMetadata(for: newURL)
+                            if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: newURL) {
+                                self.loadedImage = decoded
+                            }
                         }
                         self.showEditorSheet = false
                     },
@@ -520,6 +1779,173 @@ public struct AssetFullScreenViewer: View {
         }
     }
 
+    private var topBar: some View {
+        let header = asset != nil
+            ? GalleryMediaHelpers.formattedHeaderDateTime(for: asset)
+            : GalleryMediaHelpers.formattedStandaloneTitle(for: mediaURL ?? initialURL)
+
+        return ZStack(alignment: .top) {
+            LinearGradient(
+                colors: [.black.opacity(0.65), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 110)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 10) {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .accessibilityLabel("Close")
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(header.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitle = header.subtitle {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if let report = report {
+                    SealBadgeView(report: report, compact: true) {
+                        showDetailsSheet = true
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+        }
+    }
+
+    private var bottomBar: some View {
+        ZStack(alignment: .bottom) {
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.65)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 100)
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 0) {
+                Button {
+                    prepareAndPresentShare()
+                } label: {
+                    VStack(spacing: 4) {
+                        if isPreparingShare {
+                            ProgressView()
+                                .tint(.white)
+                                .frame(height: 22)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.title3)
+                        }
+                        Text("Share")
+                            .font(.caption2)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(mediaURL == nil || isPreparingShare)
+
+                if showSaveButton {
+                    Button {
+                        saveImportedMediaToPhotos()
+                    } label: {
+                        VStack(spacing: 4) {
+                            if isSavingToPhotos {
+                                ProgressView()
+                                    .tint(.white)
+                                    .frame(height: 22)
+                            } else {
+                                Image(systemName: hasSavedToPhotos ? "checkmark.circle.fill" : "square.and.arrow.down")
+                                    .font(.title3)
+                                    .foregroundColor(hasSavedToPhotos ? .green : .white)
+                            }
+                            Text(hasSavedToPhotos ? "Saved" : (isSavingToPhotos ? "Saving" : "Save"))
+                                .font(.caption2)
+                                .foregroundColor(hasSavedToPhotos ? .green : .white)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(mediaURL == nil || isSavingToPhotos || hasSavedToPhotos)
+                    .accessibilityLabel(hasSavedToPhotos ? "Saved to Photos" : "Save to Photos")
+                }
+
+                if isPhoto {
+                    Button {
+                        showEditorSheet = true
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.title3)
+                            Text("Edit")
+                                .font(.caption2)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(mediaURL == nil)
+                }
+
+                if isPhoto, let summary = summary, !summary.redactionMap.isEmpty {
+                    Button {
+                        showRedactionOverlay.toggle()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: showRedactionOverlay ? "eye.slash.fill" : "eye.slash")
+                                .font(.title3)
+                            Text("Markers")
+                                .font(.caption2)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                }
+
+                Button {
+                    showDetailsSheet = true
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "info.circle")
+                            .font(.title3)
+                        Text("Details")
+                            .font(.caption2)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(report == nil)
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+        }
+    }
+
     private func saveImportedMediaToPhotos() {
         guard !isSavingToPhotos, !hasSavedToPhotos, let sourceURL = mediaURL else { return }
         isSavingToPhotos = true
@@ -542,8 +1968,7 @@ public struct AssetFullScreenViewer: View {
                 resolvedAssetLocalId = savedId
                 hasSavedToPhotos = true
                 isSavingToPhotos = false
-                let feedback = UINotificationFeedbackGenerator()
-                feedback.notificationOccurred(.success)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
             } catch EsperAlbumError.permissionDenied {
                 isSavingToPhotos = false
                 showPhotosPermissionAlert = true
@@ -563,47 +1988,25 @@ public struct AssetFullScreenViewer: View {
         Task { @MainActor in
             do {
                 let baseDir = try EsperAlbumService.prepareProtectedImportDirectory()
-                let pkg = try await Task.detached(priority: .userInitiated) { () -> PreparedSharePackage in
-                    let stagingDir = baseDir.appendingPathComponent("share_\(UUID().uuidString)", isDirectory: true)
-                    try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-                    EsperStorageManager.applySensitiveStorageAttributes(to: stagingDir)
-
-                    let displayName = EsperShareArchive.makeDisplayName(for: sourceURL)
-                    let rawURL = stagingDir.appendingPathComponent(displayName)
-                    try FileManager.default.copyItem(at: sourceURL, to: rawURL)
-                    EsperStorageManager.applySensitiveStorageAttributes(to: rawURL)
-
-                    let baseName = (displayName as NSString).deletingPathExtension
-                    let zipURL = stagingDir.appendingPathComponent("\(baseName).zip")
-                    try EsperShareArchive.createArchive(
-                        for: rawURL,
-                        archiveEntryName: displayName,
-                        to: zipURL
+                let effectiveURL: URL
+                if FileManager.default.fileExists(atPath: sourceURL.path) {
+                    effectiveURL = sourceURL
+                } else if let asset = asset {
+                    effectiveURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                        for: asset,
+                        storageManager: storageManager,
+                        albumService: albumService
                     )
+                    self.mediaURL = effectiveURL
+                } else {
+                    throw EsperAlbumError.assetNotFound
+                }
 
-                    let thumbnail: UIImage?
-                    if photoFlag {
-                        thumbnail = UIImage(contentsOfFile: rawURL.path)
-                    } else {
-                        let asset = AVURLAsset(url: rawURL)
-                        let generator = AVAssetImageGenerator(asset: asset)
-                        generator.appliesPreferredTrackTransform = true
-                        generator.maximumSize = CGSize(width: 512, height: 512)
-                        if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
-                            thumbnail = UIImage(cgImage: cgImage)
-                        } else {
-                            thumbnail = nil
-                        }
-                    }
-
-                    return PreparedSharePackage(
-                        rawURL: rawURL,
-                        zipURL: zipURL,
-                        stagingDir: stagingDir,
-                        isPhoto: photoFlag,
-                        thumbnail: thumbnail
-                    )
-                }.value
+                let pkg = try await GalleryMediaHelpers.prepareSharePackage(
+                    sourceURL: effectiveURL,
+                    isPhoto: photoFlag,
+                    baseDir: baseDir
+                )
 
                 self.sharePackage = pkg
                 self.isPreparingShare = false
@@ -668,21 +2071,22 @@ public struct AssetFullScreenViewer: View {
                 self.resolvedAssetLocalId = initialAssetLocalId
             } else if let asset = asset {
                 self.resolvedAssetLocalId = asset.localIdentifier
-                let rawExport = try? await albumService.exportRawBytes(for: asset)
-                if let master = storageManager.resolveMasterURL(for: rawExport, assetLocalId: asset.localIdentifier) {
-                    resolvedURL = master
-                } else if let exported = rawExport {
-                    resolvedURL = exported
-                } else {
-                    resolvedURL = try await albumService.exportRawBytes(for: asset)
-                }
+                resolvedURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                    for: asset,
+                    storageManager: storageManager,
+                    albumService: albumService
+                )
             } else {
                 return
             }
 
             self.mediaURL = resolvedURL
             await self.refreshOrientationMetadata(for: resolvedURL)
-            if !isPhoto {
+            if isPhoto {
+                if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: resolvedURL) {
+                    self.loadedImage = decoded
+                }
+            } else {
                 self.configurePlayer(for: resolvedURL)
             }
 
@@ -701,6 +2105,8 @@ public struct AssetFullScreenViewer: View {
     }
 }
 
+// MARK: - Developer Telemetry Panel (Unchanged)
+
 private struct DeveloperViewerTelemetryPanel: View {
     let report: VerificationReport
     let summary: EsperVerificationSummary
@@ -717,7 +2123,6 @@ private struct DeveloperViewerTelemetryPanel: View {
             ?? captureLeaf0s.last
 
         return VStack(alignment: .leading, spacing: 6) {
-            // Row 1: Layer 1 Verdict + Rule Set + Leaf 0 Size + Status Chip
             HStack(spacing: 6) {
                 Text(badgeTitle)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -743,7 +2148,6 @@ private struct DeveloperViewerTelemetryPanel: View {
                 }
             }
 
-            // Row 2: Layer 1 Raw Telemetry Summary + Compact 6x4 Tile Grid
             if let l0 = activeLeaf0 {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -771,7 +2175,6 @@ private struct DeveloperViewerTelemetryPanel: View {
                 }
             }
 
-            // Row 3: Model, Rule Set, Window Skew
             HStack(spacing: 6) {
                 Text(summary.deviceModel)
                 Text(summary.ruleSetId)
@@ -785,7 +2188,6 @@ private struct DeveloperViewerTelemetryPanel: View {
             .foregroundColor(.white.opacity(0.85))
             .lineLimit(1)
 
-            // Per-Segment Leaf 0 Breakdown
             let segments: [EsperSegmentLeaf0Info] = !summary.segmentLeaf0s.isEmpty
                 ? summary.segmentLeaf0s
                 : captureLeaf0s.enumerated().map { EsperSegmentLeaf0Info(segmentIndex: UInt64($0.offset + 1), leaf0: $0.element) }

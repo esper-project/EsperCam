@@ -314,62 +314,132 @@ public struct EsperVerificationSummary {
 /// Top-right Seal Badge displayed on the full-screen media viewer.
 public struct SealBadgeView: View {
     public let report: VerificationReport
+    public let compact: Bool
     public let onTap: () -> Void
 
     private var summary: EsperVerificationSummary {
         EsperVerificationSummary(report: report)
     }
 
-    public init(report: VerificationReport, onTap: @escaping () -> Void) {
+    public init(report: VerificationReport, compact: Bool = false, onTap: @escaping () -> Void) {
         self.report = report
+        self.compact = compact
         self.onTap = onTap
     }
 
     public var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 8) {
-                Image(systemName: iconName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(badgeColor)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(summary.primaryLabel)
+            if compact {
+                HStack(spacing: 5) {
+                    Image(systemName: iconName)
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
+                        .foregroundColor(badgeColor)
 
-                    if summary.isRedacted && summary.isTestRoot && summary.sealState != .unverified {
-                        Text("Redacted • \(summary.trustRootBadgeLabel)")
-                            .font(.caption2)
-                            .foregroundColor(.orange.opacity(0.95))
-                    } else if summary.isTestRoot && summary.sealState != .unverified {
-                        Text("\(summary.trustRootBadgeLabel) • Tap for Layer 1/2 proof")
-                            .font(.caption2)
-                            .foregroundColor(.orange.opacity(0.95))
-                    } else if summary.isRedacted && summary.sealState != .unverified {
-                        Text("Redacted • \(summary.ruleSetId)")
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.85))
-                    } else {
-                        Text("Tap for Layer 1 / Layer 2 proof details")
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.75))
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(compactLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+
+                        if let compactSubtitle = compactSubtitle {
+                            Text(compactSubtitle)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundColor(summary.isTestRoot ? .orange.opacity(0.95) : .white.opacity(0.75))
+                                .lineLimit(1)
+                        }
                     }
-                }
 
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(.white.opacity(0.7))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white.opacity(0.65))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(badgeColor.opacity(0.6), lineWidth: 1)
+                )
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: iconName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(badgeColor)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(summary.primaryLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+
+                        if summary.isRedacted && summary.isTestRoot && summary.sealState != .unverified {
+                            Text("Redacted • \(summary.trustRootBadgeLabel)")
+                                .font(.caption2)
+                                .foregroundColor(.orange.opacity(0.95))
+                        } else if summary.isTestRoot && summary.sealState != .unverified {
+                            Text("\(summary.trustRootBadgeLabel) • Tap for Layer 1/2 proof")
+                                .font(.caption2)
+                                .foregroundColor(.orange.opacity(0.95))
+                        } else if summary.isRedacted && summary.sealState != .unverified {
+                            Text("Redacted • \(summary.ruleSetId)")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.85))
+                        } else {
+                            Text("Tap for Layer 1 / Layer 2 proof details")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.75))
+                        }
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(badgeColor.opacity(0.65), lineWidth: 1)
+                )
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(badgeColor.opacity(0.65), lineWidth: 1)
-            )
         }
         .buttonStyle(.plain)
+    }
+
+    private var compactLabel: String {
+        switch report.mediaClassification {
+        case .authentic:
+            if report.isVerifiedIncomplete {
+                return "Truncated"
+            }
+            switch summary.overallVerdict {
+            case "3D_VERIFIED":
+                return "3D Verified"
+            case "TELEMETRY_ABSENT":
+                return "Verified"
+            case "PLANAR_CONSISTENT":
+                return "Planar"
+            default:
+                return "Inconclusive"
+            }
+        case .altered, .incompatible:
+            return "No Proof"
+        }
+    }
+
+    private var compactSubtitle: String? {
+        guard summary.sealState != .unverified else { return nil }
+        if summary.isRedacted && summary.isTestRoot {
+            return "Redacted • Dev"
+        }
+        if summary.isTestRoot {
+            return "Dev Build"
+        }
+        if summary.isRedacted {
+            return "Redacted"
+        }
+        return nil
     }
 
     private var iconName: String {

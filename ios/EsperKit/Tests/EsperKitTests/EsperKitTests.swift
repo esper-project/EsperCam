@@ -1103,4 +1103,55 @@ final class EsperKitTests: XCTestCase {
         let strictReport = await EsperCore.verify(at: tmpURL, allowTestRoots: false, verifyRedacted: false)
         XCTAssertEqual(strictReport.authenticityStatus, "TAMPERED_INVALID")
     }
+
+    func testDeleteMasterRemovesIndexedFilesPendingTMaxAndProtectsExternalPaths() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("EsperDeleteMasterTest-\(UUID().uuidString)", isDirectory: true)
+        let sessionsBase = tempRoot.appendingPathComponent("Sessions", isDirectory: true)
+        let externalFile = tempRoot.appendingPathComponent("external_keep.jpg")
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let storage = EsperStorageManager(baseURL: sessionsBase)
+
+        // 1. Photo master inside Sessions/Photos/
+        let photoURL = try storage.storePhotoMaster(data: Data("photo-bytes".utf8), id: UUID())
+        storage.registerMaster(masterURL: photoURL, sessionId: "photo-sess", assetLocalId: "asset-photo-1")
+        storage.enqueuePendingTMax(assetLocalId: "asset-photo-1", masterURL: photoURL, manifestDigest: Data([0x01, 0x02]))
+
+        // 2. Video master inside Sessions/<UUID>/finalized.mp4
+        let videoPaths = try storage.createSessionPaths(sessionId: UUID(), isProfile2: false)
+        try Data("video-bytes".utf8).write(to: videoPaths.finalizedURL)
+        storage.registerMaster(masterURL: videoPaths.finalizedURL, sessionId: videoPaths.sessionId.uuidString, assetLocalId: "asset-video-1")
+        storage.enqueuePendingTMax(assetLocalId: "asset-video-1", masterURL: videoPaths.finalizedURL, manifestDigest: Data([0x03, 0x04]))
+
+        // 3. Unrelated asset that must remain untouched
+        let keepPhotoURL = try storage.storePhotoMaster(data: Data("keep-bytes".utf8), id: UUID())
+        storage.registerMaster(masterURL: keepPhotoURL, sessionId: "keep-sess", assetLocalId: "asset-keep-1")
+        storage.enqueuePendingTMax(assetLocalId: "asset-keep-1", masterURL: keepPhotoURL, manifestDigest: Data([0x05, 0x06]))
+
+        // 4. External file outside baseURL must NEVER be deleted
+        try Data("external-bytes".utf8).write(to: externalFile)
+        storage.registerMaster(masterURL: externalFile, sessionId: nil, assetLocalId: "asset-external-1")
+
+        // Delete photo, video, and external index records
+        storage.deleteMaster(forAssetLocalId: "asset-photo-1")
+        storage.deleteMaster(forAssetLocalId: "asset-video-1")
+        storage.deleteMaster(forAssetLocalId: "asset-external-1")
+
+        XCTAssertFalse(fm.fileExists(atPath: photoURL.path), "Deleted photo master must be removed from disk")
+        XCTAssertFalse(fm.fileExists(atPath: videoPaths.finalizedURL.path), "Deleted video master must be removed from disk")
+        XCTAssertFalse(fm.fileExists(atPath: videoPaths.sessionDirectory.path), "Empty UUID session folder must be removed")
+        XCTAssertTrue(fm.fileExists(atPath: keepPhotoURL.path), "Unrelated photo master must remain intact")
+        XCTAssertTrue(fm.fileExists(atPath: externalFile.path), "External file outside baseURL must never be deleted")
+
+        let remainingQueue = storage.pendingTMaxItems()
+        XCTAssertEqual(remainingQueue.count, 1)
+        XCTAssertEqual(remainingQueue.first?.assetLocalId, "asset-keep-1")
+
+        XCTAssertNil(storage.resolveMasterURL(for: nil, assetLocalId: "asset-photo-1"))
+        XCTAssertNil(storage.resolveMasterURL(for: nil, assetLocalId: "asset-video-1"))
+        XCTAssertNil(storage.resolveMasterURL(for: nil, assetLocalId: "asset-external-1"))
+        XCTAssertEqual(storage.resolveMasterURL(for: nil, assetLocalId: "asset-keep-1")?.path, keepPhotoURL.path)
+    }
 }

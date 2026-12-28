@@ -169,10 +169,11 @@ public struct CameraViewfinderView: View {
                         fallbackLeaf0: viewModel.lastPhotoLeaf0,
                         onOpenViewer: {
                             if let url = viewModel.lastPhotoURL {
-                                viewModel.viewerMediaURL = url
-                                viewModel.viewerAssetLocalId = nil
-                                viewModel.viewerReport = photoReport
-                                viewModel.showViewer = true
+                                viewModel.openImportedViewer(
+                                    url: url,
+                                    assetLocalId: nil,
+                                    report: photoReport
+                                )
                             }
                         },
                         onDismiss: {

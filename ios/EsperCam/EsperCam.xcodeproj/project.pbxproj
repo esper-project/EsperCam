@@ -20,6 +20,7 @@
 		01000B /* SealBadgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000C /* SealBadgeView.swift */; };
 		01000C /* VerificationDetailsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000D /* VerificationDetailsSheet.swift */; };
 		01000D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 02000E /* Assets.xcassets */; };
+		01000E /* ZoomablePhotoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020012 /* ZoomablePhotoView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -41,6 +42,7 @@
 		02000F /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		020010 /* EsperCam.Debug.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EsperCam.Debug.entitlements; sourceTree = "<group>"; };
 		020011 /* EsperCam.Release.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EsperCam.Release.entitlements; sourceTree = "<group>"; };
+		020012 /* ZoomablePhotoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoomablePhotoView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -80,6 +82,7 @@
 				02000B /* RedactionTimelineView.swift */,
 				02000C /* SealBadgeView.swift */,
 				02000D /* VerificationDetailsSheet.swift */,
+				020012 /* ZoomablePhotoView.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -192,6 +195,7 @@
 				01000A /* RedactionTimelineView.swift in Sources */,
 				01000B /* SealBadgeView.swift in Sources */,
 				01000C /* VerificationDetailsSheet.swift in Sources */,
+				01000E /* ZoomablePhotoView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
