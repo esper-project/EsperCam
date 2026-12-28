@@ -17,9 +17,14 @@ public struct CameraViewfinderView: View {
     @ObservedObject public var captureController: EsperCaptureController
     @ObservedObject public var albumService: EsperAlbumService
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPressingShutter: Bool = false
     @State private var isQuickVideoHold: Bool = false
     @State private var shutterHoldTask: Task<Void, Never>?
+    @State private var shutterCurtainOpacity: Double = 0.0
+    @State private var shutterBlinkTask: Task<Void, Never>? = nil
+    @State private var thumbnailPopScale: CGFloat = 1.0
+    @State private var thumbnailPopTask: Task<Void, Never>? = nil
     @State private var focusReticlePoint: CGPoint? = nil
     @State private var focusReticleScale: CGFloat = 1.35
     @State private var focusReticleTask: Task<Void, Never>? = nil
@@ -91,6 +96,13 @@ public struct CameraViewfinderView: View {
                             cropRect: frameGeom.cropRect,
                             isCropped: frameGeom.isCropped
                         )
+
+                        Rectangle()
+                            .fill(Color.black)
+                            .opacity(shutterCurtainOpacity)
+                            .frame(width: max(0, frameGeom.cropRect.width), height: max(0, frameGeom.cropRect.height))
+                            .position(x: frameGeom.cropRect.midX, y: frameGeom.cropRect.midY)
+                            .allowsHitTesting(false)
 
                         if let pt = focusReticlePoint {
                             RoundedRectangle(cornerRadius: 4)
@@ -246,6 +258,22 @@ public struct CameraViewfinderView: View {
         }
         .animation(.easeInOut(duration: 0.16), value: captureController.isFlippingCamera)
         .animation(.easeInOut(duration: 0.1), value: captureController.screenFlashActive)
+        .onChange(of: captureController.shutterBlinkToken) { _, _ in
+            playShutterBlink()
+        }
+        .onChange(of: captureController.isFlippingCamera) { _, flipping in
+            if flipping {
+                cancelShutterBlink()
+            }
+        }
+        .onChange(of: albumService.savedPhotoPulseToken) { _, _ in
+            playThumbnailPop()
+        }
+        .onDisappear {
+            cancelShutterBlink()
+            thumbnailPopTask?.cancel()
+            thumbnailPopTask = nil
+        }
         .statusBarHidden(true)
         }
     }
@@ -253,90 +281,92 @@ public struct CameraViewfinderView: View {
     // MARK: - Top Bar
 
     private var topBar: some View {
-        HStack {
-            Button {
-                cycleFlashMode()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: flashIconName)
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(flashLabel)
-                        .font(.caption2.weight(.semibold))
-                }
-                .foregroundColor(captureController.flashMode == .on ? .yellow : .white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
-            }
-
-            Spacer()
-
-            if viewModel.captureState == .recording {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 8, height: 8)
-                    Text(formatElapsed(viewModel.recordingSeconds))
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
-                        .foregroundColor(.white)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.red.opacity(0.35), in: Capsule())
-            } else if captureController.captureMode == .photo {
+        ZStack {
+            HStack {
                 Button {
-                    cycleAspectRatio()
+                    cycleFlashMode()
                 } label: {
-                    Text(captureController.aspectRatio.rawValue)
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
+                    HStack(spacing: 4) {
+                        Image(systemName: flashIconName)
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(flashLabel)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundColor(captureController.flashMode == .on ? .yellow : .white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
                 }
-            } else if viewModel.isDeveloperMode && captureController.activePosition == .back {
-                Button {
-                    captureController.is4k60ModeEnabled.toggle()
-                } label: {
-                    Text(captureController.is4k60ModeEnabled ? "4K 60 (NO MULTICAM)" : "MultiCam 30")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(captureController.is4k60ModeEnabled ? .orange : .white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    Button {
+                        showSceneGuidanceDetail = false
+                        viewModel.isDeveloperMode.toggle()
+                    } label: {
+                        Text("DEV")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(viewModel.isDeveloperMode ? .black : .white.opacity(0.75))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                viewModel.isDeveloperMode ? Color.green : Color.black.opacity(0.45),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(viewModel.isDeveloperMode ? 0.0 : 0.25), lineWidth: 1)
+                            )
+                    }
+
+                    Button {
+                        viewModel.showInfoSheet = true
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(8)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
                 }
             }
 
-            Spacer()
-
-            HStack(spacing: 8) {
-                Button {
-                    showSceneGuidanceDetail = false
-                    viewModel.isDeveloperMode.toggle()
-                } label: {
-                    Text("DEV")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(viewModel.isDeveloperMode ? .black : .white.opacity(0.75))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(
-                            viewModel.isDeveloperMode ? Color.green : Color.black.opacity(0.45),
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(viewModel.isDeveloperMode ? 0.0 : 0.25), lineWidth: 1)
-                        )
-                }
-
-                Button {
-                    viewModel.showInfoSheet = true
-                } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(8)
-                        .background(.ultraThinMaterial, in: Circle())
+            Group {
+                if viewModel.captureState == .recording {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                        Text(formatElapsed(viewModel.recordingSeconds))
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.red.opacity(0.35), in: Capsule())
+                } else if captureController.captureMode == .photo {
+                    Button {
+                        cycleAspectRatio()
+                    } label: {
+                        Text(captureController.aspectRatio.rawValue)
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                } else if viewModel.isDeveloperMode && captureController.activePosition == .back {
+                    Button {
+                        captureController.is4k60ModeEnabled.toggle()
+                    } label: {
+                        Text(captureController.is4k60ModeEnabled ? "4K 60 (NO MULTICAM)" : "MultiCam 30")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(captureController.is4k60ModeEnabled ? .orange : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
                 }
             }
         }
@@ -450,6 +480,7 @@ public struct CameraViewfinderView: View {
                         RoundedRectangle(cornerRadius: 10)
                             .strokeBorder(Color.white.opacity(0.45), lineWidth: 1.5)
                     )
+                    .scaleEffect(thumbnailPopScale)
                 }
 
                 Button {
@@ -519,6 +550,7 @@ public struct CameraViewfinderView: View {
                     .fill(Color.white)
                     .frame(width: 64, height: 64)
                     .scaleEffect(isPressingShutter ? 0.88 : 1.0)
+                    .animation(.spring(response: 0.2, dampingFraction: 0.72), value: isPressingShutter)
             }
 
             if isBusy {
@@ -711,6 +743,47 @@ public struct CameraViewfinderView: View {
         focusReticleTask?.cancel()
         focusReticleTask = nil
         focusReticlePoint = nil
+    }
+
+    private func playShutterBlink() {
+        guard !captureController.screenFlashActive else { return }
+        shutterBlinkTask?.cancel()
+        #if os(iOS)
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+        #endif
+        let peakOpacity = reduceMotion ? 0.55 : 0.94
+        shutterBlinkTask = Task { @MainActor in
+            withAnimation(.easeIn(duration: 0.045)) {
+                shutterCurtainOpacity = peakOpacity
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.19)) {
+                shutterCurtainOpacity = 0.0
+            }
+        }
+    }
+
+    private func cancelShutterBlink() {
+        shutterBlinkTask?.cancel()
+        shutterBlinkTask = nil
+        shutterCurtainOpacity = 0.0
+    }
+
+    private func playThumbnailPop() {
+        guard !reduceMotion else { return }
+        thumbnailPopTask?.cancel()
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.58)) {
+            thumbnailPopScale = 1.12
+        }
+        thumbnailPopTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                thumbnailPopScale = 1.0
+            }
+        }
     }
 }
 

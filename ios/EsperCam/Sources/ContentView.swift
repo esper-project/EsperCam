@@ -694,6 +694,7 @@ public final class CaptureViewModel: ObservableObject {
                     cryptoSuiteId: signer.cryptoSuiteId
                 )
             } else {
+                captureController.triggerShutterBlink()
                 let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
                 signedJpeg = try engine.capturePhoto(
                     signer: signer,
@@ -706,6 +707,7 @@ public final class CaptureViewModel: ObservableObject {
                 )
             }
             #else
+            captureController.triggerShutterBlink()
             let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
             signedJpeg = try engine.capturePhoto(
                 signer: signer,

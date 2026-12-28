@@ -32,6 +32,7 @@ public final class EsperAlbumService: ObservableObject {
 
     @Published public private(set) var albumAssets: [PHAsset] = []
     @Published public private(set) var latestThumbnail: UIImage?
+    @Published public private(set) var savedPhotoPulseToken: UInt64 = 0
     @Published public private(set) var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
 
     private let imageManager = PHCachingImageManager()
@@ -81,6 +82,7 @@ public final class EsperAlbumService: ObservableObject {
         }
 
         await refreshAlbum()
+        savedPhotoPulseToken &+= 1
         guard let localId = createdLocalId else {
             throw EsperAlbumError.assetNotFound
         }

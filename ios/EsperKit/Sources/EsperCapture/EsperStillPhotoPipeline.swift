@@ -120,7 +120,8 @@ public final class EsperStillPhotoPipeline: @unchecked Sendable {
         session: AVCaptureSession,
         flashMode: EsperFlashMode,
         sessionQueue: DispatchQueue,
-        isTransitioning: @escaping @Sendable () -> Bool
+        isTransitioning: @escaping @Sendable () -> Bool,
+        onWillCapture: (@Sendable () -> Void)? = nil
     ) async throws -> (data: Data, shutterPtsNs: UInt64, resolvedFlashEnabled: Bool) {
         let preCaptureHostNs = EsperCaptureController.currentHostTimeNs()
         let refs = CaptureRefsBox(output: output, session: session)
@@ -176,7 +177,7 @@ public final class EsperStillPhotoPipeline: @unchecked Sendable {
                     case .failure(let error):
                         continuation.resume(throwing: error)
                     }
-                })
+                }, onWillCapture: onWillCapture)
 
                 self.delegateLock.lock()
                 self.activeDelegates[delegateId] = delegate
@@ -195,29 +196,55 @@ public final class EsperPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDel
     private let completion: (Result<Data, Error>) -> Void
     private let timestampCompletion: ((Result<(Data, CMTime), Error>) -> Void)?
     private let metadataCompletion: ((Result<(data: Data, timestamp: CMTime, flashEnabled: Bool), Error>) -> Void)?
+    private let willCaptureHandler: (@Sendable () -> Void)?
     private let resumeLock = NSLock()
     public private(set) var capturedPhotoTimestamp: CMTime = .invalid
+    private var didNotifyWillCapture = false
     private var hasResumed = false
 
-    public init(completion: @escaping (Result<Data, Error>) -> Void) {
+    public init(
+        completion: @escaping (Result<Data, Error>) -> Void,
+        onWillCapture: (@Sendable () -> Void)? = nil
+    ) {
         self.completion = completion
         self.timestampCompletion = nil
         self.metadataCompletion = nil
+        self.willCaptureHandler = onWillCapture
         super.init()
     }
 
-    public init(withTimestampCompletion: @escaping (Result<(Data, CMTime), Error>) -> Void) {
+    public init(
+        withTimestampCompletion: @escaping (Result<(Data, CMTime), Error>) -> Void,
+        onWillCapture: (@Sendable () -> Void)? = nil
+    ) {
         self.completion = { _ in }
         self.timestampCompletion = withTimestampCompletion
         self.metadataCompletion = nil
+        self.willCaptureHandler = onWillCapture
         super.init()
     }
 
-    internal init(withMetadataCompletion: @escaping (Result<(data: Data, timestamp: CMTime, flashEnabled: Bool), Error>) -> Void) {
+    internal init(
+        withMetadataCompletion: @escaping (Result<(data: Data, timestamp: CMTime, flashEnabled: Bool), Error>) -> Void,
+        onWillCapture: (@Sendable () -> Void)? = nil
+    ) {
         self.completion = { _ in }
         self.timestampCompletion = nil
         self.metadataCompletion = withMetadataCompletion
+        self.willCaptureHandler = onWillCapture
         super.init()
+    }
+
+    private func notifyWillCaptureOnce() {
+        resumeLock.lock()
+        if didNotifyWillCapture || hasResumed {
+            resumeLock.unlock()
+            return
+        }
+        didNotifyWillCapture = true
+        let handler = willCaptureHandler
+        resumeLock.unlock()
+        handler?()
     }
 
     private func resumeOnce(_ result: Result<(Data, CMTime, Bool), Error>) {
@@ -254,6 +281,13 @@ public final class EsperPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDel
                 completion(.failure(error))
             }
         }
+    }
+
+    public func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
+    ) {
+        notifyWillCaptureOnce()
     }
 
     public func photoOutput(
@@ -299,6 +333,10 @@ public final class EsperPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDel
 
     internal func cancelWithError(_ error: Error) {
         resumeOnce(.failure(error))
+    }
+
+    internal func deliverWillCaptureForTesting() {
+        notifyWillCaptureOnce()
     }
 
     internal func deliverProcessedPhotoForTesting(

@@ -3118,6 +3118,63 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(flashOffValue, false)
     }
 
+    func testPhotoCaptureDelegateFiresWillCaptureOnceBeforePhotoDelivery() {
+        final class EventLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var willCaptureCount = 0
+            var completionCount = 0
+            var events: [String] = []
+            var flashEnabled: Bool?
+
+            func recordWillCapture() {
+                lock.lock()
+                willCaptureCount += 1
+                events.append("willCapture")
+                lock.unlock()
+            }
+
+            func recordCompletion(flashEnabled: Bool?) {
+                lock.lock()
+                completionCount += 1
+                events.append("completion")
+                self.flashEnabled = flashEnabled
+                lock.unlock()
+            }
+        }
+
+        let log = EventLog()
+        let delegate = EsperPhotoCaptureDelegate(
+            withMetadataCompletion: { result in
+                if case .success(let meta) = result {
+                    log.recordCompletion(flashEnabled: meta.flashEnabled)
+                } else {
+                    log.recordCompletion(flashEnabled: nil)
+                }
+            },
+            onWillCapture: {
+                log.recordWillCapture()
+            }
+        )
+
+        delegate.deliverWillCaptureForTesting()
+        delegate.deliverWillCaptureForTesting()
+        XCTAssertEqual(log.willCaptureCount, 1)
+        XCTAssertEqual(log.completionCount, 0)
+
+        delegate.deliverProcessedPhotoForTesting(
+            data: Data([0xFF, 0xD8]),
+            timestamp: CMTime(value: 1, timescale: 1),
+            flashEnabled: true
+        )
+        delegate.deliverWillCaptureForTesting()
+        delegate.deliverCaptureFinishedForTesting(error: NSError(domain: "org.esper.test", code: -3))
+
+        XCTAssertEqual(log.willCaptureCount, 1)
+        XCTAssertEqual(log.completionCount, 1)
+        XCTAssertEqual(log.flashEnabled, true)
+        XCTAssertEqual(log.events, ["willCapture", "completion"])
+    }
+
     func testLeaf0RingBufferRetainsPreFlashEntryAcrossSlowStrobeCapture() {
         let engine = EsperCaptureEngine()
         engine.activeCameraPosition = .back

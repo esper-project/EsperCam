@@ -854,6 +854,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     @Published public private(set) var isFlippingCamera: Bool = false
     @Published public private(set) var isSessionInterrupted: Bool = false
     @Published public private(set) var screenFlashActive: Bool = false
+    @Published public private(set) var shutterBlinkToken: UInt64 = 0
     @Published public private(set) var lastHardwareCost: Float = 0.0
     @Published public private(set) var isSessionRunning: Bool = false
     @Published public private(set) var lastFocusPointOfInterest: CGPoint? = nil
@@ -1732,6 +1733,12 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
     }
 
+    public func triggerShutterBlink() {
+        DispatchQueue.main.async {
+            self.shutterBlinkToken &+= 1
+        }
+    }
+
     public func stopRunning() {
         #if canImport(AVFoundation)
         sessionQueue.async { [weak self] in
@@ -2218,6 +2225,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             sessionQueue: sessionQueue,
             isTransitioning: { [weak self] in
                 self?.isTransitionActiveSnapshot() ?? true
+            },
+            onWillCapture: { [weak self] in
+                self?.triggerShutterBlink()
             }
         )
         let effectiveShutterNs = engine.currentPreFlashShutterTimestampNs() ?? captured.shutterPtsNs
