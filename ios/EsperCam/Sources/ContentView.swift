@@ -35,9 +35,6 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var permissionState: PermissionState = .checking
     @Published public var captureState: CaptureState = .idle
     @Published public var recordingSeconds: Int = 0
-    @Published public var segmentCount: Int = 0
-    @Published public var isSecureEnclave: Bool = false
-    @Published public var hasMultiCam: Bool = false
     @Published public var attestationStatus: EsperAttestationStatus = .notEnrolled
 
     @Published public var showGallery: Bool = false
@@ -126,14 +123,6 @@ public final class CaptureViewModel: ObservableObject {
         return useSimulatedFeedOverride
         #else
         return false
-        #endif
-    }
-
-    public var hasRearCamera: Bool {
-        #if targetEnvironment(simulator)
-        return false
-        #else
-        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
         #endif
     }
 
@@ -262,8 +251,6 @@ public final class CaptureViewModel: ObservableObject {
 
     private func checkHardwareSecurity() {
         #if !targetEnvironment(simulator) && !os(macOS)
-        self.isSecureEnclave = SecureEnclave.isAvailable
-        self.hasMultiCam = AVCaptureMultiCamSession.isMultiCamSupported
         #if DEBUG
         let allowDevAttest = true
         #else
@@ -272,8 +259,6 @@ public final class CaptureViewModel: ObservableObject {
         let signer = securityManager.createSigner(testMode: false, ephemeral: false, allowDevAttestation: allowDevAttest)
         self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
         #else
-        self.isSecureEnclave = false
-        self.hasMultiCam = false
         self.attestationStatus = .mockTestMode
         #endif
     }
@@ -410,7 +395,6 @@ public final class CaptureViewModel: ObservableObject {
         do {
             let paths = try storageManager.createSessionPaths(isProfile2: isAnonymousMode)
             self.currentPaths = paths
-            self.segmentCount = 0
             self.recordingSeconds = 0
             self.lastPhotoReport = nil
             self.lastPhotoLeaf0 = nil
@@ -475,12 +459,6 @@ public final class CaptureViewModel: ObservableObject {
                 analysisWidth: analysisWidth,
                 analysisHeight: analysisHeight,
                 fps: 30,
-                onSegmentSealed: { [weak self] count in
-                    Task { @MainActor [weak self] in
-                        guard let self = self, self.captureState == .recording else { return }
-                        self.segmentCount = count
-                    }
-                },
                 audioChannelCount: audioCfg.channels,
                 audioSampleRate: audioCfg.sampleRate,
                 sessionId: paths.sessionId
@@ -534,8 +512,7 @@ public final class CaptureViewModel: ObservableObject {
 
         do {
             if let writer = writer {
-                let total = await writer.finish()
-                self.segmentCount = max(self.segmentCount, total)
+                _ = await writer.finish()
                 if let captureErr = writer.captureError {
                     _ = try? session.stop()
                     self.activeSession = nil

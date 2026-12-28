@@ -3052,4 +3052,97 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(activeFrontMiss.captureStatusCode, EsperCaptureStatus.sensorBlockedOrDropped.rawValue)
         XCTAssertEqual(activeFrontMiss.eval.verdict, "INCONCLUSIVE")
     }
+
+    // MARK: - Unified Still Photo Pipeline & Pre-Flash Leaf 0 Retention Tests
+
+    func testStillPhotoShutterTimestampPrefersPreCaptureWhenFlashFired() {
+        let preCaptureNs: UInt64 = 10_000_000_000
+        let postStrobePhotoNs: UInt64 = 11_723_000_000
+        let fallbackNs: UInt64 = 11_750_000_000
+
+        // Flash fired: must bind to pre-capture timestamp even when photo timestamp is 1.723 s later.
+        let flashTs = EsperStillPhotoPipeline.resolveStillShutterTimestampNs(
+            preCaptureHostNs: preCaptureNs,
+            photoTimestampNs: postStrobePhotoNs,
+            resolvedFlashEnabled: true,
+            fallbackHostNs: fallbackNs
+        )
+        XCTAssertEqual(flashTs, preCaptureNs)
+
+        // Flash did not fire: prefer photo timestamp when valid, else fallback host time.
+        let noFlashTs = EsperStillPhotoPipeline.resolveStillShutterTimestampNs(
+            preCaptureHostNs: preCaptureNs,
+            photoTimestampNs: postStrobePhotoNs,
+            resolvedFlashEnabled: false,
+            fallbackHostNs: fallbackNs
+        )
+        XCTAssertEqual(noFlashTs, postStrobePhotoNs)
+
+        let noFlashFallbackTs = EsperStillPhotoPipeline.resolveStillShutterTimestampNs(
+            preCaptureHostNs: preCaptureNs,
+            photoTimestampNs: nil,
+            resolvedFlashEnabled: false,
+            fallbackHostNs: fallbackNs
+        )
+        XCTAssertEqual(noFlashFallbackTs, fallbackNs)
+    }
+
+    func testPhotoCaptureDelegateMetadataCompletionReportsFlashEnabledOnce() {
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let ts = CMTime(value: 2000, timescale: 1000)
+
+        var flashOnCount = 0
+        var flashOnValue: Bool?
+        let delegateOn = EsperPhotoCaptureDelegate(withMetadataCompletion: { result in
+            flashOnCount += 1
+            if case .success(let meta) = result {
+                flashOnValue = meta.flashEnabled
+            }
+        })
+        delegateOn.deliverProcessedPhotoForTesting(data: payload, timestamp: ts, flashEnabled: true)
+        delegateOn.deliverCaptureFinishedForTesting(error: NSError(domain: "org.esper.test", code: -1))
+        XCTAssertEqual(flashOnCount, 1)
+        XCTAssertEqual(flashOnValue, true)
+
+        var flashOffCount = 0
+        var flashOffValue: Bool?
+        let delegateOff = EsperPhotoCaptureDelegate(withMetadataCompletion: { result in
+            flashOffCount += 1
+            if case .success(let meta) = result {
+                flashOffValue = meta.flashEnabled
+            }
+        })
+        delegateOff.deliverProcessedPhotoForTesting(data: payload, timestamp: ts, flashEnabled: false)
+        delegateOff.deliverCaptureFinishedForTesting(error: NSError(domain: "org.esper.test", code: -2))
+        XCTAssertEqual(flashOffCount, 1)
+        XCTAssertEqual(flashOffValue, false)
+    }
+
+    func testLeaf0RingBufferRetainsPreFlashEntryAcrossSlowStrobeCapture() {
+        let engine = EsperCaptureEngine()
+        engine.activeCameraPosition = .back
+
+        let preFlashUs: UInt64 = 10_000_000
+        let preFlashLeaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: preFlashUs)
+        engine.pushFinalizedLeaf0(preFlashLeaf0, hostEndUs: preFlashUs)
+
+        // Simulate 3 post-shutter 1.0 s windows finalizing during a slow strobe capture.
+        for offsetUs: UInt64 in [1_000_000, 2_000_000, 3_000_000] {
+            let t = preFlashUs + offsetUs
+            engine.pushFinalizedLeaf0(
+                EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: t),
+                hostEndUs: t
+            )
+        }
+
+        // Pre-flash entry must still be retained and matched for a shutter pressed 0.9 s after preFlashUs.
+        let matched = engine.latestLeaf0Entry(beforeHostUs: 10_900_000, expectedFacing: .back)
+        XCTAssertEqual(matched?.hostEndUs, preFlashUs)
+
+        // Freshness bound (`leaf0MaxStaleUs = 2.5 s`) must still reject entries older than 2.5 s.
+        let isolated = EsperCaptureEngine()
+        isolated.activeCameraPosition = .back
+        isolated.pushFinalizedLeaf0(preFlashLeaf0, hostEndUs: preFlashUs)
+        XCTAssertNil(isolated.latestLeaf0Entry(beforeHostUs: 12_600_000, expectedFacing: .back))
+    }
 }

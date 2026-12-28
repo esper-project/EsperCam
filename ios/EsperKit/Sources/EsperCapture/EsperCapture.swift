@@ -1074,26 +1074,17 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    #if canImport(CoreImage)
-    private static let sharedCiContext = CIContext(options: [.cacheIntermediates: false])
-    #endif
-
-    public private(set) var activeSession: CaptureSession?
-    public private(set) var activeMediaURL: URL?
-    public private(set) var isRecording: Bool = false
-
-    public let syntheticDriver = SyntheticCaptureDriver()
-
     // MARK: - Rolling 1.0 s Pre-Shutter Leaf 0 Ring Buffer (Zero Raw Pixels)
-    public static let leaf0RetentionUs: UInt64 = 3_000_000
+    // Hardware strobe AF+flash capture takes up to ~2 s on iPhone; retain 6 s (6 entries <= 768 B)
+    // so the clean pre-flash Leaf 0 entry is not evicted before `capturePhoto` binds it, while
+    // `latestLeaf0Entry` still enforces the strict 2.5 s `leaf0MaxStaleUs` bound relative to `shutterPtsNs`.
+    public static let leaf0RetentionUs: UInt64 = 6_000_000
     public static let leaf0MaxStaleUs: UInt64 = 2_500_000
-    public static let photoBurstWindowDurationNs: UInt64 = 1_000_000_000
 
     private let ringBufferLock = NSLock()
     private var activeCameraPositionStorage: CameraPosition = .back
     private var photoFallbackContextStorage: PhotoFallbackTelemetryContext = .unavailable
     private var leaf0RingBuffer: [RollingLeaf0Entry] = []
-    private var audioBlockRingBuffer: [PcmBlock] = []
 
     /// Active physical camera position reported by the active session controller (`.back` or `.front`).
     public var activeCameraPosition: CameraPosition {
@@ -1108,14 +1099,8 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
             ringBufferLock.unlock()
         }
     }
-    private var lastFallbackPixelBuffer: CVPixelBuffer? = nil
     private var preFlashShutterPtsNs: UInt64? = nil
     private var internalLatestClockSkewNs: Int64 = 0
-    private let audioRingBufferDurationNs: UInt64 = 1_600_000_000
-
-    /// Optional on-demand still JPEG encoder invoked only at shutter press when `AVCapturePhotoOutput` is unavailable
-    /// (e.g., Rear `AVCaptureMultiCamSession` single-output-per-port mode). Never retains idle pixel buffers.
-    public var onDemandStillJpegProvider: (@Sendable () async -> Data?)?
 
     /// Latest measured host-to-motion clock skew in nanoseconds.
     public var latestClockSkewNs: Int64 {
@@ -1130,14 +1115,6 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
             ringBufferLock.unlock()
         }
     }
-
-    #if canImport(AVFoundation)
-    private var avCaptureSession: AVCaptureSession?
-    private var assetWriter: AVAssetWriter?
-    private var photoOutput: AVCapturePhotoOutput?
-    private var activePhotoDelegates: [UUID: EsperPhotoCaptureDelegate] = [:]
-    private let photoDelegateLock = NSLock()
-    #endif
 
     public override init() {
         super.init()
@@ -1558,40 +1535,6 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         )
     }
 
-    /// Starts a synthetic recording session driven by `SyntheticCaptureDriver`.
-    public func startSyntheticRecording(
-        config: SessionConfig,
-        signer: HardwareSigner,
-        tMin: TimeToken,
-        journalURL: URL,
-        mediaOutputURL: URL,
-        segments: Int
-    ) throws -> SessionSummary {
-        let session = try CaptureSession.start(
-            config: config,
-            signer: signer,
-            tMin: tMin,
-            journalPath: journalURL.path
-        )
-        self.activeSession = session
-        self.activeMediaURL = mediaOutputURL
-        self.isRecording = true
-
-        try syntheticDriver.driveSession(
-            session: session,
-            segmentCount: segments,
-            mediaOutputURL: mediaOutputURL,
-            width: config.frameWidth,
-            height: config.frameHeight,
-            fps: config.fps
-        )
-
-        let summary = try session.stop()
-        self.isRecording = false
-        self.activeSession = nil
-        return summary
-    }
-
     // MARK: - Rolling Leaf 0 Window Buffer (Zero Raw Pixel/Depth Retention)
 
     /// Records (or clears) the pre-flash host timestamp when software front screen flash illuminates
@@ -1632,8 +1575,8 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         leaf0RingBuffer.append(entry)
         let cutoff = hostEndUs > Self.leaf0RetentionUs ? (hostEndUs - Self.leaf0RetentionUs) : 0
         leaf0RingBuffer.removeAll { $0.hostEndUs < cutoff }
-        if leaf0RingBuffer.count > 4 {
-            leaf0RingBuffer.removeFirst(leaf0RingBuffer.count - 4)
+        if leaf0RingBuffer.count > 6 {
+            leaf0RingBuffer.removeFirst(leaf0RingBuffer.count - 6)
         }
         ringBufferLock.unlock()
         return decoded
@@ -1687,39 +1630,6 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         latestLeaf0Entry(beforeHostUs: hostUs, expectedFacing: expectedFacing) != nil
     }
 
-    /// Stores a test/simulator fallback `CVPixelBuffer` for JPEG encoding when no hardware camera is active.
-    public func pushHighResPreviewPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        ringBufferLock.lock()
-        lastFallbackPixelBuffer = pixelBuffer
-        ringBufferLock.unlock()
-    }
-
-    /// Pushes an audio PCM block into the 1.6s sliding ring buffer for live acoustic diagnostics.
-    public func pushAudioPcmBlock(_ block: PcmBlock) {
-        ringBufferLock.lock()
-        defer { ringBufferLock.unlock() }
-        audioBlockRingBuffer.append(block)
-        let cutoff = block.timestampNs > audioRingBufferDurationNs ? block.timestampNs - audioRingBufferDurationNs : 0
-        audioBlockRingBuffer.removeAll { $0.timestampNs < cutoff }
-        if audioBlockRingBuffer.count > 128 {
-            audioBlockRingBuffer.removeFirst(audioBlockRingBuffer.count - 128)
-        }
-        var totalFrames = audioBlockRingBuffer.reduce(0) { acc, b in
-            acc + (b.samples.count / max(1, Int(b.channels)))
-        }
-        while totalFrames > 76_800 && audioBlockRingBuffer.count > 1 {
-            let dropped = audioBlockRingBuffer.removeFirst()
-            totalFrames -= dropped.samples.count / max(1, Int(dropped.channels))
-        }
-    }
-
-    /// Retrieves all audio PCM blocks currently held in the sliding ring buffer.
-    public func getRingBufferAudioPcmBlocks() -> [PcmBlock] {
-        ringBufferLock.lock()
-        defer { ringBufferLock.unlock() }
-        return audioBlockRingBuffer
-    }
-
     /// Clears only the rolling Leaf 0 window buffer (e.g. when switching between Rear and Front sensors).
     public func clearLeaf0RingBuffer() {
         ringBufferLock.lock()
@@ -1733,50 +1643,8 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         ringBufferLock.lock()
         defer { ringBufferLock.unlock() }
         leaf0RingBuffer.removeAll()
-        audioBlockRingBuffer.removeAll()
-        lastFallbackPixelBuffer = nil
         preFlashShutterPtsNs = nil
     }
-
-    #if canImport(AVFoundation)
-    /// Sets the active AVCapturePhotoOutput instance.
-    public func setPhotoOutput(_ output: AVCapturePhotoOutput?) {
-        ringBufferLock.lock()
-        self.photoOutput = output
-        ringBufferLock.unlock()
-    }
-
-    /// Returns the active AVCapturePhotoOutput instance if configured.
-    public func getPhotoOutput() -> AVCapturePhotoOutput? {
-        ringBufferLock.lock()
-        defer { ringBufferLock.unlock() }
-        return self.photoOutput
-    }
-
-    /// Configures physical hardware AVCaptureSession on supported iOS devices.
-    public func setupCameraSession() throws {
-        let captureSession = AVCaptureSession()
-        captureSession.sessionPreset = .high
-
-        #if !targetEnvironment(simulator) && os(iOS)
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-              let input = try? AVCaptureDeviceInput(device: device) else {
-            return
-        }
-        if captureSession.canAddInput(input) {
-            captureSession.addInput(input)
-        }
-
-        let pOutput = AVCapturePhotoOutput()
-        if captureSession.canAddOutput(pOutput) {
-            captureSession.addOutput(pOutput)
-            setPhotoOutput(pOutput)
-        }
-        #endif
-
-        self.avCaptureSession = captureSession
-    }
-    #endif
 
     /// Captures a signed still photo using `EsperCore.capturePhoto` bound to one Layer 1 Leaf 0 payload (`<= 128` bytes).
     public func capturePhoto(
@@ -1798,7 +1666,7 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
             )
         }
 
-        guard var rawJpeg = rawJpegBytes ?? encodeFallbackPixelBufferToJpeg(), !rawJpeg.isEmpty else {
+        guard var rawJpeg = rawJpegBytes, !rawJpeg.isEmpty else {
             throw EsperError.CaptureError(
                 reason: "No hardware JPEG data available for photo capture"
             )
@@ -1912,220 +1780,4 @@ public final class EsperCaptureEngine: NSObject, @unchecked Sendable {
         }
         return signedJpeg
     }
-
-    private func encodeFallbackPixelBufferToJpeg() -> Data? {
-        #if canImport(CoreImage)
-        ringBufferLock.lock()
-        let pixelBuf = lastFallbackPixelBuffer
-        lastFallbackPixelBuffer = nil
-        ringBufferLock.unlock()
-        guard let pb = pixelBuf else { return nil }
-        let ciImage = CIImage(cvPixelBuffer: pb).oriented(.right)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        return Self.sharedCiContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: [:])
-        #else
-        return nil
-        #endif
-    }
-
-    #if canImport(AVFoundation)
-    /// Performs asynchronous hardware photo capture via `AVCapturePhotoOutput` (Front/single-cam) or
-    /// on-demand Primary YUV encoding (Rear MultiCam single-output-per-port) bound to the latest 1.0 s Leaf 0.
-    public func captureHardwarePhoto(
-        photoOutput: AVCapturePhotoOutput?,
-        signer: HardwareSigner,
-        tMin: TimeToken,
-        outputURL: URL? = nil,
-        leaf0Cbor: Data? = nil,
-        deviceModel: String = EsperDeviceModel.currentIdentifier(),
-        flashMode: EsperFlashMode = .auto,
-        aspectRatio: EsperAspectRatio? = nil,
-        shutterPtsNs: UInt64? = nil,
-        sourceClock: CMClock? = nil,
-        cryptoSuiteId: UInt16 = 0
-    ) async throws -> Data {
-        var hardwareJpeg: Data? = nil
-        let consumedPreFlash = consumePreFlashShutterTimestampNs()
-        var capturedShutterPtsNs: UInt64? = shutterPtsNs ?? consumedPreFlash
-        if let shutter = capturedShutterPtsNs, shutter == 0 {
-            throw EsperError.CaptureError(
-                reason: "Invalid zero shutter timestamp for hardware photo Leaf 0 binding"
-            )
-        }
-
-        #if !targetEnvironment(simulator) && os(iOS)
-        if let output = photoOutput ?? getPhotoOutput(),
-           output.connection(with: .video)?.isActive == true {
-            let delegateId = UUID()
-            let effectiveClock = sourceClock ?? output.connection(with: .video)?.inputPorts.first?.clock
-            do {
-                let settings: AVCapturePhotoSettings
-                if output.availablePhotoCodecTypes.contains(.jpeg) {
-                    settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-                } else {
-                    settings = AVCapturePhotoSettings()
-                }
-                settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
-                let avFlash: AVCaptureDevice.FlashMode
-                switch flashMode {
-                case .auto: avFlash = .auto
-                case .on: avFlash = .on
-                case .off: avFlash = .off
-                }
-                if output.supportedFlashModes.contains(avFlash) {
-                    settings.flashMode = avFlash
-                }
-                let (photoBytes, photoTimestamp) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, CMTime), Error>) in
-                    let delegate = EsperPhotoCaptureDelegate(withTimestampCompletion: { [weak self] result in
-                        self?.photoDelegateLock.lock()
-                        self?.activePhotoDelegates.removeValue(forKey: delegateId)
-                        self?.photoDelegateLock.unlock()
-                        continuation.resume(with: result)
-                    })
-                    self.photoDelegateLock.lock()
-                    self.activePhotoDelegates[delegateId] = delegate
-                    self.photoDelegateLock.unlock()
-                    output.capturePhoto(with: settings, delegate: delegate)
-                }
-                hardwareJpeg = photoBytes
-                if capturedShutterPtsNs == nil {
-                    capturedShutterPtsNs = EsperCaptureController.extractHardwareTimestampNs(
-                        from: photoTimestamp,
-                        sourceClock: effectiveClock
-                    ) ?? EsperCaptureController.currentHostTimeNs()
-                }
-            } catch {
-                removePhotoDelegate(forKey: delegateId)
-                NSLog("[EsperCaptureEngine] AVCapturePhotoOutput hardware photo failed: %@", error.localizedDescription)
-                throw error
-            }
-        } else if let provider = onDemandStillJpegProvider {
-            hardwareJpeg = await provider()
-            if capturedShutterPtsNs == nil {
-                capturedShutterPtsNs = EsperCaptureController.currentHostTimeNs()
-            }
-        }
-        #endif
-
-        return try capturePhoto(
-            signer: signer,
-            tMin: tMin,
-            outputURL: outputURL,
-            leaf0Cbor: leaf0Cbor,
-            rawJpegBytes: hardwareJpeg,
-            deviceModel: deviceModel,
-            aspectRatio: aspectRatio,
-            shutterPtsNs: capturedShutterPtsNs,
-            cryptoSuiteId: cryptoSuiteId
-        )
-    }
-
-    #if !targetEnvironment(simulator) && os(iOS)
-    private func removePhotoDelegate(forKey delegateId: UUID) {
-        photoDelegateLock.withLock {
-            _ = activePhotoDelegates.removeValue(forKey: delegateId)
-        }
-    }
-    #endif
-    #endif
 }
-
-#if canImport(AVFoundation)
-/// Delegate handling AVCapturePhotoOutput capture callbacks on iOS hardware.
-public final class EsperPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
-    private let completion: (Result<Data, Error>) -> Void
-    private let timestampCompletion: ((Result<(Data, CMTime), Error>) -> Void)?
-    private let resumeLock = NSLock()
-    public private(set) var capturedPhotoTimestamp: CMTime = .invalid
-    private var hasResumed = false
-
-    public init(completion: @escaping (Result<Data, Error>) -> Void) {
-        self.completion = completion
-        self.timestampCompletion = nil
-        super.init()
-    }
-
-    public init(withTimestampCompletion: @escaping (Result<(Data, CMTime), Error>) -> Void) {
-        self.completion = { _ in }
-        self.timestampCompletion = withTimestampCompletion
-        super.init()
-    }
-
-    private func resumeOnce(_ result: Result<(Data, CMTime), Error>) {
-        resumeLock.lock()
-        if hasResumed {
-            resumeLock.unlock()
-            return
-        }
-        hasResumed = true
-        if case .success((_, let ts)) = result {
-            capturedPhotoTimestamp = ts
-        }
-        resumeLock.unlock()
-
-        if let tsCompletion = timestampCompletion {
-            tsCompletion(result)
-        } else {
-            switch result {
-            case .success(let (data, _)):
-                completion(.success(data))
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
-    }
-
-    public func photoOutput(
-        _ output: AVCapturePhotoOutput,
-        didFinishProcessingPhoto photo: AVCapturePhoto,
-        error: Error?
-    ) {
-        if let error = error {
-            resumeOnce(.failure(error))
-            return
-        }
-
-        guard let photoData = photo.fileDataRepresentation() else {
-            let err = NSError(
-                domain: "org.esper.capture",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to extract JPEG data from AVCapturePhoto"]
-            )
-            resumeOnce(.failure(err))
-            return
-        }
-
-        resumeOnce(.success((photoData, photo.timestamp)))
-    }
-
-    public func photoOutput(
-        _ output: AVCapturePhotoOutput,
-        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
-        error: Error?
-    ) {
-        let resolvedError = error ?? NSError(
-            domain: "org.esper.capture",
-            code: -2,
-            userInfo: [NSLocalizedDescriptionKey: "AVCapturePhotoOutput finished without delivering photo data"]
-        )
-        resumeOnce(.failure(resolvedError))
-    }
-
-    internal func cancelWithError(_ error: Error) {
-        resumeOnce(.failure(error))
-    }
-
-    internal func deliverProcessedPhotoForTesting(data: Data, timestamp: CMTime) {
-        resumeOnce(.success((data, timestamp)))
-    }
-
-    internal func deliverCaptureFinishedForTesting(error: Error?) {
-        let resolvedError = error ?? NSError(
-            domain: "org.esper.capture",
-            code: -2,
-            userInfo: [NSLocalizedDescriptionKey: "AVCapturePhotoOutput finished without delivering photo data"]
-        )
-        resumeOnce(.failure(resolvedError))
-    }
-}
-#endif

@@ -325,17 +325,6 @@ internal final class EsperAnalysisCoalescer: @unchecked Sendable {
     }
 }
 
-/// Pure routing helper preserved for Layer 1 MultiCam output validation.
-public struct EsperOutputRoutingDecision: Equatable, Sendable {
-    public let pushToAnalysis: Bool
-    public let pushToSegmentWriter: Bool
-
-    public init(pushToAnalysis: Bool, pushToSegmentWriter: Bool) {
-        self.pushToAnalysis = pushToAnalysis
-        self.pushToSegmentWriter = pushToSegmentWriter
-    }
-}
-
 /// Ordered AVFoundation session teardown invariant to avoid tearing down synchronized outputs
 /// or a still-attached `AVCaptureVideoPreviewLayer` during Front <-> Rear transitions.
 public enum EsperSessionTeardownStep: String, Equatable, Sendable {
@@ -481,7 +470,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private let telemetryQueue = DispatchQueue(label: "org.esper.capture.telemetryQueue", qos: .userInteractive)
     private let analysisQueue = DispatchQueue(label: "org.esper.capture.analysisQueue", qos: .userInitiated)
     private let audioOutputQueue = DispatchQueue(label: "org.esper.capture.audioOutputQueue", qos: .userInitiated)
-    private let stillEncodingQueue = DispatchQueue(label: "org.esper.capture.stillEncodingQueue", qos: .userInitiated)
     #if canImport(CoreImage)
     private static let sharedCiContext = CIContext(options: [.cacheIntermediates: false])
     #endif
@@ -498,11 +486,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var shadowInputPort: AVCaptureInput.Port?
     private var primaryVideoConnection: AVCaptureConnection?
     private var shadowVideoConnection: AVCaptureConnection?
-    private var shadowDeviceClock: CMClock?
     private var audioOutput: AVCaptureAudioDataOutput?
     private var photoOutput: AVCapturePhotoOutput?
-    private let photoDelegateLock = NSLock()
-    private var activePhotoDelegates: [UUID: EsperPhotoCaptureDelegate] = [:]
+    private let stillPhotoPipeline = EsperStillPhotoPipeline()
 
     #if os(iOS)
     private struct SessionTransitionRequest: Sendable {
@@ -524,9 +510,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let teleDisplayFactor: CGFloat
         let zoomPills: [EsperZoomPill]
         let extrinsics: EsperL1Extrinsics
-        var extrinsicRawData: Data = Data()
-        var primaryDeviceType: String = ""
-        var shadowDeviceType: String = ""
         var primaryGdcEnabled: Bool = false
         var shadowGdcEnabled: Bool = false
         let frontFormatSummary: String?
@@ -538,7 +521,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let shadowInputPort: AVCaptureInput.Port?
         let primaryVideoConnection: AVCaptureConnection?
         let shadowVideoConnection: AVCaptureConnection?
-        let shadowDeviceClock: CMClock?
         let primaryVideoOutput: AVCaptureVideoDataOutput?
         let shadowVideoOutput: AVCaptureVideoDataOutput?
         let audioInput: AVCaptureDeviceInput?
@@ -553,10 +535,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var dataOutputSynchronizer: AVCaptureDataOutputSynchronizer?
     private weak var registeredPreviewLayer: AVCaptureVideoPreviewLayer?
     private var activeMultiCamPreviewPort: AVCaptureInput.Port?
-    private var subjectAreaObserver: NSObjectProtocol?
-    private var audioRouteObserver: NSObjectProtocol?
-    private var audioInterruptionObserver: NSObjectProtocol?
-    private var deviceOrientationObserver: NSObjectProtocol?
     private var sessionRuntimeErrorObserver: NSObjectProtocol?
     private var sessionInterruptedObserver: NSObjectProtocol?
     private var sessionInterruptionEndedObserver: NSObjectProtocol?
@@ -631,7 +609,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var hasTeleBack: Bool = false
 
     private var activeSegmentWriter: EsperFmp4SegmentWriter?
-    private var activeCoreSession: CaptureSession?
 
     // Transient single-window Rear copied luma planes (zero CVPixelBuffer retention).
     // Matched asynchronously across Primary and Shadow delegates and zeroized right after Leaf 0 serialization.
@@ -649,10 +626,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var latestLiveSnapshot: EsperLiveTelemetrySnapshot?
     private var latestImuMetrics: EsperImuWindowMetrics = .unavailable
     internal let analysisCoalescer = EsperAnalysisCoalescer()
-
-    // On-demand single-frame JPEG continuation used on shutter press when PhotoOutput is absent (Rear MultiCam).
-    private var pendingStillJpegContinuation: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?
-    private var pendingStillJpegToken: UUID?
 
     private var activeAudioChannelCount: Int = 1
     private var activeAudioSampleRate: Double = 48000
@@ -735,10 +708,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     public init(engine: EsperCaptureEngine = EsperCaptureEngine()) {
         self.engine = engine
         super.init()
-        self.engine.onDemandStillJpegProvider = { [weak self] in
-            guard let self else { return nil }
-            return await self.captureNextPrimaryStillJpeg()?.data
-        }
         #if os(iOS) && !targetEnvironment(simulator)
         if Thread.isMainThread {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
@@ -759,10 +728,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     deinit {
         analysisCoalescer.cancelPendingAndWakeWaiters()
         #if os(iOS)
-        if let obs = subjectAreaObserver { NotificationCenter.default.removeObserver(obs) }
-        if let obs = audioRouteObserver { NotificationCenter.default.removeObserver(obs) }
-        if let obs = audioInterruptionObserver { NotificationCenter.default.removeObserver(obs) }
-        if let obs = deviceOrientationObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = sessionRuntimeErrorObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = sessionInterruptedObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = sessionInterruptionEndedObserver { NotificationCenter.default.removeObserver(obs) }
@@ -1507,7 +1472,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     public func attachRecording(session: CaptureSession, writer: EsperFmp4SegmentWriter) {
         stateLock.lock()
-        activeCoreSession = session
         activeSegmentWriter = writer
         internalIsRecording = true
         let position = internalPosition
@@ -1525,7 +1489,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     public func detachRecording() {
         syncTorchForRecording(active: false)
         stateLock.lock()
-        activeCoreSession = nil
         activeSegmentWriter = nil
         internalIsRecording = false
         stateLock.unlock()
@@ -1592,7 +1555,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             let session = self.previewSession
             if session.isRunning {
                 session.stopRunning()
-                self.drainActivePhotoDelegates(
+                self.stillPhotoPipeline.cancelAll(
                     withError: EsperError.CaptureError(reason: "Capture session stopped during still capture")
                 )
                 DispatchQueue.main.async {
@@ -2040,152 +2003,43 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         #endif
     }
 
-    // MARK: - On-Demand Still JPEG Request (Rear MultiCam)
-
-    private func captureNextPrimaryStillJpeg() async -> (data: Data, ptsNs: UInt64)? {
-        await withCheckedContinuation { continuation in
-            let requestToken = UUID()
-            stateLock.lock()
-            let prev = pendingStillJpegContinuation
-            pendingStillJpegContinuation = continuation
-            pendingStillJpegToken = requestToken
-            stateLock.unlock()
-            prev?.resume(returning: nil)
-
-            telemetryQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let timedOut: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?
-                if self.pendingStillJpegToken == requestToken {
-                    timedOut = self.pendingStillJpegContinuation
-                    self.pendingStillJpegContinuation = nil
-                    self.pendingStillJpegToken = nil
-                } else {
-                    timedOut = nil
-                }
-                self.stateLock.unlock()
-                timedOut?.resume(returning: nil)
-            }
-        }
-    }
+    // MARK: - Unified Hardware Still JPEG Capture (`AVCapturePhotoOutput`)
 
     #if os(iOS)
-    /// Captures one hardware still JPEG serialized on `sessionQueue`, routing either through
-    /// `AVCapturePhotoOutput` (front / single-camera fallback) or the active Rear MultiCam primary feed.
+    /// Captures one hardware still JPEG through the unified `EsperStillPhotoPipeline` serialized on
+    /// `sessionQueue`. When hardware flash fires, binds `shutterPtsNs` to the pre-capture host time so
+    /// Layer 1 Leaf 0 remains anchored to the clean pre-flash 1.0 s window.
     public func captureHardwareStillJpeg(
         flashMode: EsperFlashMode = .auto
     ) async throws -> (data: Data, shutterPtsNs: UInt64) {
         #if targetEnvironment(simulator)
         throw EsperError.CaptureError(reason: "Hardware still photo capture is unavailable in the iOS Simulator")
         #else
-        enum CaptureRoute {
-            case captured(Data, UInt64)
-            case useMultiCamPrimary
+        stateLock.lock()
+        let currentPhotoOutput = photoOutput
+        stateLock.unlock()
+
+        sessionLock.lock()
+        let session = activeSession
+        sessionLock.unlock()
+
+        guard let output = currentPhotoOutput else {
+            throw EsperError.CaptureError(reason: "Hardware photo output is unavailable for active session")
         }
 
-        let route: CaptureRoute = try await withCheckedThrowingContinuation { continuation in
-            sessionQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: EsperError.CaptureError(reason: "Capture controller deallocated"))
-                    return
-                }
-
-                self.stateLock.lock()
-                let isTransitioning = self.transitionState.isTransitioning
-                let currentPhotoOutput = self.photoOutput
-                self.stateLock.unlock()
-
-                guard !isTransitioning else {
-                    continuation.resume(throwing: EsperError.CaptureError(reason: "Camera transition in progress"))
-                    return
-                }
-
-                self.sessionLock.lock()
-                let session = self.activeSession
-                self.sessionLock.unlock()
-
-                guard session.isRunning else {
-                    continuation.resume(throwing: EsperError.CaptureError(reason: "Capture session is not running"))
-                    return
-                }
-
-                if let output = currentPhotoOutput,
-                   let conn = output.connection(with: .video),
-                   conn.isActive,
-                   conn.isEnabled {
-                    let settings: AVCapturePhotoSettings
-                    if output.availablePhotoCodecTypes.contains(.jpeg) {
-                        settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-                    } else {
-                        settings = AVCapturePhotoSettings()
-                    }
-                    settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
-                    let avFlash: AVCaptureDevice.FlashMode
-                    switch flashMode {
-                    case .auto: avFlash = .auto
-                    case .on: avFlash = .on
-                    case .off: avFlash = .off
-                    }
-                    if output.supportedFlashModes.contains(avFlash) {
-                        settings.flashMode = avFlash
-                    }
-
-                    let effectiveClock = session.synchronizationClock ?? conn.inputPorts.first?.clock
-                    let delegateId = UUID()
-                    let delegate = EsperPhotoCaptureDelegate(withTimestampCompletion: { [weak self] result in
-                        if let self {
-                            self.photoDelegateLock.lock()
-                            self.activePhotoDelegates.removeValue(forKey: delegateId)
-                            self.photoDelegateLock.unlock()
-                        }
-                        switch result {
-                        case .success(let (photoBytes, photoTimestamp)):
-                            let shutterPtsNs = Self.extractHardwareTimestampNs(
-                                from: photoTimestamp,
-                                sourceClock: effectiveClock
-                            ) ?? Self.currentHostTimeNs()
-                            continuation.resume(returning: .captured(photoBytes, shutterPtsNs))
-                        case .failure(let error):
-                            continuation.resume(throwing: error)
-                        }
-                    })
-
-                    self.photoDelegateLock.lock()
-                    self.activePhotoDelegates[delegateId] = delegate
-                    self.photoDelegateLock.unlock()
-                    output.capturePhoto(with: settings, delegate: delegate)
-                } else {
-                    continuation.resume(returning: .useMultiCamPrimary)
-                }
+        let captured = try await stillPhotoPipeline.captureStill(
+            output: output,
+            session: session,
+            flashMode: flashMode,
+            sessionQueue: sessionQueue,
+            isTransitioning: { [weak self] in
+                self?.isTransitionActiveSnapshot() ?? true
             }
-        }
-
-        let captured: (data: Data, shutterPtsNs: UInt64)
-        switch route {
-        case .captured(let data, let shutterPtsNs):
-            captured = (data, shutterPtsNs)
-        case .useMultiCamPrimary:
-            guard let still = await captureNextPrimaryStillJpeg() else {
-                throw EsperError.CaptureError(reason: "Timed out awaiting MultiCam primary frame")
-            }
-            captured = (still.data, still.ptsNs)
-        }
+        )
         let effectiveShutterNs = engine.currentPreFlashShutterTimestampNs() ?? captured.shutterPtsNs
         await awaitPreShutterAnalysisIfNeeded(shutterUs: effectiveShutterNs / 1_000)
-        return captured
+        return (data: captured.data, shutterPtsNs: captured.shutterPtsNs)
         #endif
-    }
-    #endif
-
-    #if canImport(AVFoundation)
-    private func drainActivePhotoDelegates(withError error: Error) {
-        photoDelegateLock.lock()
-        let pending = Array(activePhotoDelegates.values)
-        activePhotoDelegates.removeAll()
-        photoDelegateLock.unlock()
-        for delegate in pending {
-            delegate.cancelWithError(error)
-        }
     }
     #endif
 
@@ -2468,9 +2322,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         sessionGeneration &+= 1
         let generation = sessionGeneration
         internalIsTransitioning = true
-        let cancelledStillCont = pendingStillJpegContinuation
-        pendingStillJpegContinuation = nil
-        pendingStillJpegToken = nil
         let oldSyncBox = SynchronizerBox(dataOutputSynchronizer)
         let oldPOut = primaryVideoOutput
         let oldSOut = shadowVideoOutput
@@ -2486,7 +2337,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         shadowInputPort = nil
         primaryVideoConnection = nil
         shadowVideoConnection = nil
-        shadowDeviceClock = nil
         audioInput = nil
         primaryVideoOutput = nil
         shadowVideoOutput = nil
@@ -2500,9 +2350,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         stateLock.unlock()
         liveCb?(nil)
 
-        cancelledStillCont?.resume(returning: nil)
         activeMultiCamPreviewPort = nil
-        engine.setPhotoOutput(nil)
         engine.updatePhotoFallbackContext(.unavailable)
 
         sessionLock.lock()
@@ -2522,7 +2370,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 depthOutput: oldDOut,
                 audioOutput: oldAOut
             )
-            self.drainActivePhotoDelegates(
+            self.stillPhotoPipeline.cancelAll(
                 withError: EsperError.CaptureError(reason: "Camera transition interrupted in-flight still capture")
             )
             self.clearTransientWindowBuffers()
@@ -2750,7 +2598,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         shadowInputPort = plan.shadowInputPort
         primaryVideoConnection = plan.primaryVideoConnection
         shadowVideoConnection = plan.shadowVideoConnection
-        shadowDeviceClock = plan.shadowDeviceClock
         audioInput = plan.audioInput
         primaryVideoOutput = plan.primaryVideoOutput
         shadowVideoOutput = plan.shadowVideoOutput
@@ -2784,7 +2631,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
         activeMultiCamPreviewPort = plan.isMultiCam ? plan.primaryInputPort : nil
         engine.activeCameraPosition = plan.position
-        engine.setPhotoOutput(plan.photoOutput)
         let fallbackPair: EsperLensPairId = plan.activePair != .none
             ? plan.activePair
             : (planIs4k60 && plan.hardwareMultiCamAvailable ? .wUw : .none)
@@ -3192,6 +3038,20 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         extrinsics = .identity
                     }
 
+                    let photoOut = AVCapturePhotoOutput()
+                    var addedPhotoOut: AVCapturePhotoOutput?
+                    if multi.canAddOutput(photoOut) {
+                        multi.addOutputWithNoConnections(photoOut)
+                        let photoConn = AVCaptureConnection(inputPorts: [pPort], output: photoOut)
+                        if multi.canAddConnection(photoConn) {
+                            multi.addConnection(photoConn)
+                            EsperStillPhotoPipeline.configurePhotoConnectionOrientation(photoConn)
+                            addedPhotoOut = photoOut
+                        } else {
+                            multi.removeOutput(photoOut)
+                        }
+                    }
+
                     let audioPair = attachAudioTrack(to: multi, useExplicitConnection: true)
                     inConfigBlock = false
                     multi.commitConfiguration()
@@ -3242,6 +3102,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         )
                     }
 
+                    EsperStillPhotoPipeline.configureSceneMonitoring(addedPhotoOut)
+
                     let pGdc = pDev.isGeometricDistortionCorrectionSupported
                         ? pDev.isGeometricDistortionCorrectionEnabled
                         : false
@@ -3273,12 +3135,11 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         shadowInputPort: sPort,
                         primaryVideoConnection: pConn,
                         shadowVideoConnection: sConn,
-                        shadowDeviceClock: sPort.clock,
                         primaryVideoOutput: pOut,
                         shadowVideoOutput: sOut,
                         audioInput: audioPair?.input,
                         audioOutput: audioPair?.output,
-                        photoOutput: nil,
+                        photoOutput: addedPhotoOut,
                         depthOutput: nil,
                         dataOutputSynchronizer: nil,
                         diagnosticMessage: nil
@@ -3361,7 +3222,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 shadowInputPort: nil,
                 primaryVideoConnection: nil,
                 shadowVideoConnection: nil,
-                shadowDeviceClock: nil,
                 primaryVideoOutput: nil,
                 shadowVideoOutput: nil,
                 audioInput: nil,
@@ -3413,7 +3273,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
         let audioPair = attachAudioTrack(to: session, useExplicitConnection: false)
         session.commitConfiguration()
-        Self.configurePhotoOutputSceneMonitoring(addedPhotoOut)
+        EsperStillPhotoPipeline.configureSceneMonitoring(addedPhotoOut)
         return BuiltSessionPlan(
             position: .back,
             startRunning: startRunning,
@@ -3437,7 +3297,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             shadowInputPort: nil,
             primaryVideoConnection: nil,
             shadowVideoConnection: nil,
-            shadowDeviceClock: nil,
             primaryVideoOutput: vOut,
             shadowVideoOutput: nil,
             audioInput: audioPair?.input,
@@ -3496,7 +3355,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 shadowInputPort: nil,
                 primaryVideoConnection: nil,
                 shadowVideoConnection: nil,
-                shadowDeviceClock: nil,
                 primaryVideoOutput: nil,
                 shadowVideoOutput: nil,
                 audioInput: nil,
@@ -3623,7 +3481,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             device.unlockForConfiguration()
         }
         session.commitConfiguration()
-        Self.configurePhotoOutputSceneMonitoring(addedPhotoOut)
+        EsperStillPhotoPipeline.configureSceneMonitoring(addedPhotoOut)
 
         let finalSummary = configuredSync ? summaryStr : (tdAvailable ? "NO_DEPTH_OUT" : "NO_TD")
         return BuiltSessionPlan(
@@ -3649,7 +3507,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             shadowInputPort: nil,
             primaryVideoConnection: nil,
             shadowVideoConnection: nil,
-            shadowDeviceClock: nil,
             primaryVideoOutput: vOut,
             shadowVideoOutput: nil,
             audioInput: audioPair?.input,
@@ -3776,20 +3633,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: return 1
         default: return 2
         }
-    }
-
-    /// Enables `.auto` scene monitoring at the photo output's `maxPhotoQualityPrioritization`
-    /// so iOS evaluates multi-frame stabilization before marking a scene as `isFlashScene`.
-    private static func configurePhotoOutputSceneMonitoring(_ photoOutput: AVCapturePhotoOutput?) {
-        guard let photoOutput else { return }
-        let monitor = photoOutput.availablePhotoCodecTypes.contains(.jpeg)
-            ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-            : AVCapturePhotoSettings()
-        if photoOutput.supportedFlashModes.contains(.auto) {
-            monitor.flashMode = .auto
-        }
-        monitor.photoQualityPrioritization = photoOutput.maxPhotoQualityPrioritization
-        photoOutput.photoSettingsForSceneMonitoring = monitor
     }
 
     /// Caps front TrueDepth within `[minFps, maxFps]` (`[24, 30] fps`) and disables Auto-FPS,
@@ -4003,39 +3846,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             intrinsics: intrinsics,
             intrinsicsFromAttachment: fromAttachment
         )
-    }
-
-    private static func encodeJpegFromPixelBuffer(_ pb: CVPixelBuffer) -> Data? {
-        #if canImport(CoreImage)
-        let ciImage = CIImage(cvPixelBuffer: pb).oriented(.right)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        return sharedCiContext.jpegRepresentation(
-            of: ciImage,
-            colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.94]
-        )
-        #else
-        return nil
-        #endif
-    }
-
-    private func enqueueStillJpegEncoding(
-        _ continuation: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?,
-        sampleBuffer: CMSampleBuffer,
-        ptsNs: UInt64
-    ) {
-        guard let continuation else { return }
-        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            stillEncodingQueue.async {
-                if let jpeg = Self.encodeJpegFromPixelBuffer(pb) {
-                    continuation.resume(returning: (data: jpeg, ptsNs: ptsNs))
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
-        } else {
-            continuation.resume(returning: nil)
-        }
     }
 
     private final class ZeroizableRearPayload: @unchecked Sendable {
@@ -4346,7 +4156,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.unlock()
 
         let sanitizedBlock = Self.applyAudioTransientBlanking(block: rawBlock, blankUntilNs: blankUntil)
-        engine.pushAudioPcmBlock(sanitizedBlock)
         writer?.appendAudioSampleBuffer(sampleBuffer, telemetryBlock: sanitizedBlock)
     }
 
@@ -4356,9 +4165,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.lock()
         lastPrimaryFrameHostUs = frameArrivalHostUs
         let writer = activeSegmentWriter
-        let stillCont = pendingStillJpegContinuation
-        pendingStillJpegContinuation = nil
-        pendingStillJpegToken = nil
         let isVideoOrRec = (internalCaptureMode == .video) || internalIsRecording
         if !isVideoOrRec {
             windowPrimaryFrameCount += 1
@@ -4372,7 +4178,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             from: sampleBuffer,
             sourceClock: previewSession.synchronizationClock
         ) ?? Self.currentHostTimeNs()
-        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer, ptsNs: framePtsNs)
 
         // Video Mode is telemetry-blind: skip Layer 1 window evaluation.
         guard !isVideoOrRec else {
@@ -4546,9 +4351,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.lock()
         lastPrimaryFrameHostUs = frameArrivalHostUs
         let writer = activeSegmentWriter
-        let stillCont = pendingStillJpegContinuation
-        pendingStillJpegContinuation = nil
-        pendingStillJpegToken = nil
         let isVideoOrRec = (internalCaptureMode == .video) || internalIsRecording
         let pDev = primaryDevice
         if !isVideoOrRec {
@@ -4557,7 +4359,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.unlock()
 
         writer?.appendVideoSampleBuffer(sampleBuffer)
-        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer, ptsNs: pPtsNs)
 
         guard !isVideoOrRec else {
             return
@@ -4733,12 +4534,8 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             stateLock.lock()
             lastPrimaryFrameHostUs = frameArrivalHostUs
             let writer = activeSegmentWriter
-            let stillCont = pendingStillJpegContinuation
-            pendingStillJpegContinuation = nil
-            pendingStillJpegToken = nil
             stateLock.unlock()
             writer?.appendVideoSampleBuffer(vSync.sampleBuffer)
-            enqueueStillJpegEncoding(stillCont, sampleBuffer: vSync.sampleBuffer, ptsNs: vNs ?? Self.currentHostTimeNs())
         }
 
         let dUs: UInt64?
