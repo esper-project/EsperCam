@@ -1,11 +1,13 @@
 import SwiftUI
 import UIKit
+import EsperEditing
 
 /// Native UIKit pinch-to-zoom (`1×–5×`), double-tap-to-zoom, single-tap chrome toggle,
 /// pixel-locked 8×8 redaction tile overlay, and downward-only drag-to-dismiss scroll view.
 public struct ZoomablePhotoScrollView: UIViewRepresentable {
     public let image: UIImage
     public let redactedTiles: Set<Int>
+    public let tileGrid: EsperRedactionTileGrid
     public let showRedactionOverlay: Bool
     public let isActive: Bool
     public let onSingleTap: () -> Void
@@ -16,6 +18,7 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
     public init(
         image: UIImage,
         redactedTiles: Set<Int> = [],
+        tileGrid: EsperRedactionTileGrid = .uniform,
         showRedactionOverlay: Bool = false,
         isActive: Bool = true,
         onSingleTap: @escaping () -> Void = {},
@@ -25,6 +28,7 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
     ) {
         self.image = image
         self.redactedTiles = redactedTiles
+        self.tileGrid = tileGrid
         self.showRedactionOverlay = showRedactionOverlay
         self.isActive = isActive
         self.onSingleTap = onSingleTap
@@ -69,6 +73,7 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
         scrollView.updateContent(
             image: image,
             redactedTiles: redactedTiles,
+            tileGrid: tileGrid,
             showRedactionOverlay: showRedactionOverlay
         )
         return scrollView
@@ -79,6 +84,7 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
         uiView.updateContent(
             image: image,
             redactedTiles: redactedTiles,
+            tileGrid: tileGrid,
             showRedactionOverlay: showRedactionOverlay
         )
         if !isActive && uiView.zoomScale > 1.001 {
@@ -190,6 +196,7 @@ public final class ZoomContainerScrollView: UIScrollView {
         imageView.contentMode = .scaleAspectFit
         imageView.backgroundColor = .clear
         redactionOverlay.backgroundColor = .clear
+        redactionOverlay.contentMode = .redraw
         redactionOverlay.isUserInteractionEnabled = false
 
         containerView.addSubview(imageView)
@@ -201,7 +208,12 @@ public final class ZoomContainerScrollView: UIScrollView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func updateContent(image: UIImage, redactedTiles: Set<Int>, showRedactionOverlay: Bool) {
+    func updateContent(
+        image: UIImage,
+        redactedTiles: Set<Int>,
+        tileGrid: EsperRedactionTileGrid,
+        showRedactionOverlay: Bool
+    ) {
         let imageChanged = (image !== currentImage)
         if imageChanged {
             currentImage = image
@@ -213,8 +225,9 @@ public final class ZoomContainerScrollView: UIScrollView {
             setNeedsLayout()
         }
         redactionOverlay.isHidden = !showRedactionOverlay || redactedTiles.isEmpty
-        if redactionOverlay.redactedTiles != redactedTiles {
+        if redactionOverlay.redactedTiles != redactedTiles || redactionOverlay.tileGrid != tileGrid {
             redactionOverlay.redactedTiles = redactedTiles
+            redactionOverlay.tileGrid = tileGrid
             redactionOverlay.setNeedsDisplay()
         }
     }
@@ -254,32 +267,159 @@ public final class ZoomContainerScrollView: UIScrollView {
     }
 }
 
-/// CoreGraphics 8×8 redaction tile overlay rendered inside the zoomed container view
-/// so tile outlines stay pixel-locked to DCT block boundaries at every zoom level.
+/// CoreGraphics Option 1 redaction overlay (merged outer perimeter + subtle 45° diagonal white hatch
+/// + centered frosted `eye.slash Redacted` pill) rendered inside the zoomed container view so edges
+/// stay pixel-locked to DCT block boundaries at every zoom level.
 final class RedactionTileOverlayUIView: UIView {
     var redactedTiles: Set<Int> = []
+    var tileGrid: EsperRedactionTileGrid = .uniform
 
     override func draw(_ rect: CGRect) {
-        guard !redactedTiles.isEmpty, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let regions = EsperRedactionRegionGeometry.regions(for: redactedTiles, grid: tileGrid)
+        guard !regions.isEmpty, bounds.width > 1, bounds.height > 1,
+              let ctx = UIGraphicsGetCurrentContext() else {
+            return
+        }
+
         let tileW = bounds.width / 8.0
         let tileH = bounds.height / 8.0
-        let fillColor = UIColor.systemPurple.withAlphaComponent(0.28).cgColor
-        let strokeColor = UIColor.systemPurple.withAlphaComponent(0.85).cgColor
+        let veilColor = UIColor.black.withAlphaComponent(0.72).cgColor
+        let hatchColor = UIColor.white.withAlphaComponent(0.11).cgColor
+        let perimeterColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        let lineInset: CGFloat = 0.75
 
-        for idx in redactedTiles where (0..<64).contains(idx) {
-            let row = idx / 8
-            let col = idx % 8
-            let tileRect = CGRect(
-                x: CGFloat(col) * tileW,
-                y: CGFloat(row) * tileH,
-                width: tileW,
-                height: tileH
-            )
-            ctx.setFillColor(fillColor)
-            ctx.fill(tileRect)
-            ctx.setStrokeColor(strokeColor)
+        for region in regions {
+            let clipPath = CGMutablePath()
+            var minX = bounds.width
+            var maxX: CGFloat = 0
+            var minY = bounds.height
+            var maxY: CGFloat = 0
+
+            for idx in region.tiles {
+                let tileRect = tileGrid.tileRect(for: idx, in: bounds.size)
+                clipPath.addRect(tileRect)
+                minX = min(minX, tileRect.minX)
+                maxX = max(maxX, tileRect.maxX)
+                minY = min(minY, tileRect.minY)
+                maxY = max(maxY, tileRect.maxY)
+            }
+
+            // Dark charcoal veil + clipped 45° diagonal white hatch
+            ctx.saveGState()
+            ctx.addPath(clipPath)
+            ctx.clip()
+
+            ctx.setFillColor(veilColor)
+            ctx.fill(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
+
+            let span = max(maxX - minX, maxY - minY) + 24.0
+            ctx.setStrokeColor(hatchColor)
             ctx.setLineWidth(1.0)
-            ctx.stroke(tileRect.insetBy(dx: 0.5, dy: 0.5))
+            let hatchPath = CGMutablePath()
+            var offset: CGFloat = -span
+            while offset <= (maxX - minX) + span {
+                hatchPath.move(to: CGPoint(x: minX + offset, y: maxY + 12.0))
+                hatchPath.addLine(to: CGPoint(x: minX + offset + span, y: maxY + 12.0 - span))
+                offset += 11.0
+            }
+            ctx.addPath(hatchPath)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // Merged outer perimeter only (zero internal seams)
+            ctx.saveGState()
+            ctx.setStrokeColor(perimeterColor)
+            ctx.setLineWidth(1.5)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            let perimeterPath = CGMutablePath()
+            for edge in region.outerEdges {
+                let p1 = tileGrid.point(for: edge.start, in: bounds.size)
+                let p2 = tileGrid.point(for: edge.end, in: bounds.size)
+                let x1 = min(max(p1.x, lineInset), bounds.width - lineInset)
+                let y1 = min(max(p1.y, lineInset), bounds.height - lineInset)
+                let x2 = min(max(p2.x, lineInset), bounds.width - lineInset)
+                let y2 = min(max(p2.y, lineInset), bounds.height - lineInset)
+                perimeterPath.move(to: CGPoint(x: x1, y: y1))
+                perimeterPath.addLine(to: CGPoint(x: x2, y: y2))
+            }
+            ctx.addPath(perimeterPath)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // Centered frosted eye.slash + "Redacted" pill (or icon-only when narrow)
+            let center = CGPoint(
+                x: region.badgeCenterNormalized.x * bounds.width,
+                y: region.badgeCenterNormalized.y * bounds.height
+            )
+            let availableRunWidth = region.badgeRunNormalizedWidth * bounds.width
+
+            let pillFont = UIFont.systemFont(ofSize: 11, weight: .semibold)
+            let text = NSAttributedString(
+                string: "Redacted",
+                attributes: [
+                    .font: pillFont,
+                    .foregroundColor: UIColor.white.withAlphaComponent(0.92)
+                ]
+            )
+            let textSize = text.size()
+            let pillIconConfig = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            let pillIcon = UIImage(systemName: "eye.slash", withConfiguration: pillIconConfig)?
+                .withTintColor(.white, renderingMode: .alwaysOriginal)
+
+            let pillH: CGFloat = 24.0
+            let padX: CGFloat = 9.0
+            let spacing: CGFloat = 4.5
+            let iconW = pillIcon?.size.width ?? 0
+            let pillW = iconW + spacing + textSize.width + padX * 2.0
+
+            if region.badgeSpanCols >= 2 && availableRunWidth >= pillW + 8.0, let pillIcon {
+                let pillRect = CGRect(
+                    x: center.x - pillW / 2.0,
+                    y: center.y - pillH / 2.0,
+                    width: pillW,
+                    height: pillH
+                )
+                let pillPath = CGPath(
+                    roundedRect: pillRect,
+                    cornerWidth: pillH / 2.0,
+                    cornerHeight: pillH / 2.0,
+                    transform: nil
+                )
+                ctx.saveGState()
+                ctx.addPath(pillPath)
+                ctx.setFillColor(UIColor.white.withAlphaComponent(0.14).cgColor)
+                ctx.fillPath()
+                ctx.addPath(pillPath)
+                ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
+                ctx.setLineWidth(1.0)
+                ctx.strokePath()
+                ctx.restoreGState()
+
+                let iconRect = CGRect(
+                    x: pillRect.minX + padX,
+                    y: center.y - pillIcon.size.height / 2.0,
+                    width: pillIcon.size.width,
+                    height: pillIcon.size.height
+                )
+                pillIcon.draw(in: iconRect)
+                text.draw(at: CGPoint(
+                    x: iconRect.maxX + spacing,
+                    y: center.y - textSize.height / 2.0
+                ))
+            } else if tileW >= 18 && tileH >= 18 {
+                let iconOnlyConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+                if let icon = UIImage(systemName: "eye.slash", withConfiguration: iconOnlyConfig)?
+                    .withTintColor(UIColor.white.withAlphaComponent(0.85), renderingMode: .alwaysOriginal) {
+                    let iconRect = CGRect(
+                        x: center.x - icon.size.width / 2.0,
+                        y: center.y - icon.size.height / 2.0,
+                        width: icon.size.width,
+                        height: icon.size.height
+                    )
+                    icon.draw(in: iconRect)
+                }
+            }
         }
     }
 }

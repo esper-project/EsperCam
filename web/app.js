@@ -411,6 +411,187 @@ function setRedactImageBytes(bytes) {
   }
 }
 
+function computeRedactionRegions(tileNums, grid) {
+  if (!grid || !grid.tiles || !tileNums || tileNums.length === 0) {
+    return [];
+  }
+  const byRowCol = new Map();
+  const remaining = new Set();
+  for (const t of grid.tiles) {
+    const r = Number.isInteger(t.row) ? t.row : Math.floor((t.tile - 1) / 8);
+    const c = Number.isInteger(t.col) ? t.col : (t.tile - 1) % 8;
+    byRowCol.set(`${r},${c}`, { ...t, row: r, col: c });
+  }
+  const selectedSet = new Set(tileNums);
+  for (const t of grid.tiles) {
+    if (selectedSet.has(t.tile)) {
+      const r = Number.isInteger(t.row) ? t.row : Math.floor((t.tile - 1) / 8);
+      const c = Number.isInteger(t.col) ? t.col : (t.tile - 1) % 8;
+      remaining.add(`${r},${c}`);
+    }
+  }
+
+  const components = [];
+  while (remaining.size > 0) {
+    const seed = Array.from(remaining).sort((a, b) => {
+      const [ra, ca] = a.split(",").map(Number);
+      const [rb, cb] = b.split(",").map(Number);
+      return ra - rb || ca - cb;
+    })[0];
+    remaining.delete(seed);
+    const queue = [seed];
+    const compKeys = new Set([seed]);
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      const [r, c] = cur.split(",").map(Number);
+      const neighbors = [
+        [r - 1, c],
+        [r + 1, c],
+        [r, c - 1],
+        [r, c + 1],
+      ];
+      for (const [nr, nc] of neighbors) {
+        const nk = `${nr},${nc}`;
+        if (remaining.has(nk)) {
+          remaining.delete(nk);
+          compKeys.add(nk);
+          queue.push(nk);
+        }
+      }
+    }
+    components.push(compKeys);
+  }
+
+  return components.map((compKeys) => {
+    const tiles = Array.from(compKeys)
+      .map((k) => byRowCol.get(k))
+      .filter(Boolean)
+      .sort((a, b) => a.row - b.row || a.col - b.col);
+
+    const outerEdges = [];
+    const rowsMap = new Map();
+    let minRow = 7;
+    let maxRow = 0;
+    let minCol = 7;
+    let maxCol = 0;
+    let minNormX = 1;
+    let maxNormX = 0;
+    let minNormY = 1;
+    let maxNormY = 0;
+
+    for (const t of tiles) {
+      const { row: r, col: c } = t;
+      minRow = Math.min(minRow, r);
+      maxRow = Math.max(maxRow, r);
+      minCol = Math.min(minCol, c);
+      maxCol = Math.max(maxCol, c);
+      minNormX = Math.min(minNormX, t.norm_x0);
+      maxNormX = Math.max(maxNormX, t.norm_x1);
+      minNormY = Math.min(minNormY, t.norm_y0);
+      maxNormY = Math.max(maxNormY, t.norm_y1);
+
+      if (!rowsMap.has(r)) {
+        rowsMap.set(r, []);
+      }
+      rowsMap.get(r).push(t);
+
+      if (!compKeys.has(`${r - 1},${c}`)) {
+        outerEdges.push({ x1: t.norm_x0, y1: t.norm_y0, x2: t.norm_x1, y2: t.norm_y0 });
+      }
+      if (!compKeys.has(`${r + 1},${c}`)) {
+        outerEdges.push({ x1: t.norm_x0, y1: t.norm_y1, x2: t.norm_x1, y2: t.norm_y1 });
+      }
+      if (!compKeys.has(`${r},${c - 1}`)) {
+        outerEdges.push({ x1: t.norm_x0, y1: t.norm_y0, x2: t.norm_x0, y2: t.norm_y1 });
+      }
+      if (!compKeys.has(`${r},${c + 1}`)) {
+        outerEdges.push({ x1: t.norm_x1, y1: t.norm_y0, x2: t.norm_x1, y2: t.norm_y1 });
+      }
+    }
+
+    const isRectangle = tiles.length === (maxRow - minRow + 1) * (maxCol - minCol + 1);
+    let badgeCenterNorm;
+    let badgeSpanCols;
+    let badgeRunNormWidth;
+
+    if (isRectangle) {
+      badgeCenterNorm = {
+        x: (minNormX + maxNormX) / 2,
+        y: (minNormY + maxNormY) / 2,
+      };
+      badgeSpanCols = maxCol - minCol + 1;
+      badgeRunNormWidth = maxNormX - minNormX;
+    } else {
+      let bestRun = [];
+      const sortedRows = Array.from(rowsMap.keys()).sort((a, b) => a - b);
+      for (const r of sortedRows) {
+        const rowTiles = rowsMap.get(r).sort((a, b) => a.col - b.col);
+        let run = [];
+        for (const t of rowTiles) {
+          if (run.length === 0 || t.col === run[run.length - 1].col + 1) {
+            run.push(t);
+          } else {
+            if (run.length > bestRun.length) {
+              bestRun = run;
+            }
+            run = [t];
+          }
+        }
+        if (run.length > bestRun.length) {
+          bestRun = run;
+        }
+      }
+      const rx0 = bestRun[0].norm_x0;
+      const rx1 = bestRun[bestRun.length - 1].norm_x1;
+      const ry0 = bestRun[0].norm_y0;
+      const ry1 = bestRun[0].norm_y1;
+      badgeCenterNorm = {
+        x: (rx0 + rx1) / 2,
+        y: (ry0 + ry1) / 2,
+      };
+      badgeSpanCols = bestRun.length;
+      badgeRunNormWidth = rx1 - rx0;
+    }
+
+    return {
+      compKeys,
+      tiles,
+      outerEdges,
+      boundsNorm: { x0: minNormX, y0: minNormY, x1: maxNormX, y1: maxNormY },
+      badgeCenterNorm,
+      badgeSpanCols,
+      badgeRunNormWidth,
+    };
+  });
+}
+
+function createEyeSlashSvg(sizePx) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(sizePx));
+  svg.setAttribute("height", String(sizePx));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const paths = [
+    "M9.88 9.88a3 3 0 1 0 4.24 4.24",
+    "M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68",
+    "M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61",
+    "M2 2l20 20",
+  ];
+  for (const d of paths) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
 function renderTileOverlay() {
   const grid = state.redactOriginalGrid;
   if (!grid || !grid.tiles) {
@@ -419,19 +600,146 @@ function renderTileOverlay() {
   }
   const selectedSet = new Set(state.selectedTiles);
   el.tileOverlay.innerHTML = "";
-  for (const t of grid.tiles) {
-    const cell = document.createElement("div");
-    cell.className = "tile-cell";
-    if (selectedSet.has(t.tile)) {
-      cell.classList.add(state.hasRedacted ? "redacted" : "selected");
-    } else if (!state.hasRedacted && state.hoveredTile === t.tile) {
-      cell.classList.add("hovered");
+
+  if (!state.hasRedacted) {
+    for (const t of grid.tiles) {
+      if (selectedSet.has(t.tile)) {
+        continue;
+      }
+      const cell = document.createElement("div");
+      cell.className = "tile-cell";
+      if (state.hoveredTile === t.tile) {
+        cell.classList.add("hovered");
+      }
+      cell.style.left = `${(t.norm_x0 * 100).toFixed(4)}%`;
+      cell.style.top = `${(t.norm_y0 * 100).toFixed(4)}%`;
+      cell.style.width = `${((t.norm_x1 - t.norm_x0) * 100).toFixed(4)}%`;
+      cell.style.height = `${((t.norm_y1 - t.norm_y0) * 100).toFixed(4)}%`;
+      el.tileOverlay.appendChild(cell);
     }
-    cell.style.left = `${(t.norm_x0 * 100).toFixed(4)}%`;
-    cell.style.top = `${(t.norm_y0 * 100).toFixed(4)}%`;
-    cell.style.width = `${((t.norm_x1 - t.norm_x0) * 100).toFixed(4)}%`;
-    cell.style.height = `${((t.norm_y1 - t.norm_y0) * 100).toFixed(4)}%`;
-    el.tileOverlay.appendChild(cell);
+  }
+
+  if (selectedSet.size === 0) {
+    return;
+  }
+
+  const regions = computeRedactionRegions(state.selectedTiles, grid);
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svgW = 460;
+  const svgH = Number((svgW * (grid.height / Math.max(1, grid.width))).toFixed(2));
+  const lineInset = 0.75;
+  const clamp = (val, minV, maxV) => Math.min(Math.max(val, minV), maxV);
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", "redact-regions-svg");
+  svg.setAttribute("viewBox", `0 0 ${svgW} ${svgH}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const defs = document.createElementNS(svgNS, "defs");
+  const pattern = document.createElementNS(svgNS, "pattern");
+  pattern.setAttribute("id", "esper-redact-hatch");
+  pattern.setAttribute("patternUnits", "userSpaceOnUse");
+  pattern.setAttribute("width", "12");
+  pattern.setAttribute("height", "12");
+  pattern.setAttribute("patternTransform", "rotate(45)");
+  const hatchLine = document.createElementNS(svgNS, "line");
+  hatchLine.setAttribute("x1", "0");
+  hatchLine.setAttribute("y1", "0");
+  hatchLine.setAttribute("x2", "0");
+  hatchLine.setAttribute("y2", "12");
+  hatchLine.setAttribute("stroke", "rgba(255,255,255,0.11)");
+  hatchLine.setAttribute("stroke-width", "1");
+  pattern.appendChild(hatchLine);
+  defs.appendChild(pattern);
+
+  const fillOpacity = state.hasRedacted ? "0.72" : "0.90";
+  const perimeterStroke = state.hasRedacted ? "rgba(255,255,255,0.55)" : "rgba(255,255,255,0.62)";
+
+  regions.forEach((region, idx) => {
+    const clipId = `esper-redact-clip-${idx}`;
+    const clipPath = document.createElementNS(svgNS, "clipPath");
+    clipPath.setAttribute("id", clipId);
+
+    const fillGroup = document.createElementNS(svgNS, "g");
+    fillGroup.setAttribute("opacity", fillOpacity);
+
+    for (const t of region.tiles) {
+      const bleedL = region.compKeys.has(`${t.row},${t.col - 1}`) ? 0.5 : 0;
+      const bleedR = region.compKeys.has(`${t.row},${t.col + 1}`) ? 0.5 : 0;
+      const bleedT = region.compKeys.has(`${t.row - 1},${t.col}`) ? 0.5 : 0;
+      const bleedB = region.compKeys.has(`${t.row + 1},${t.col}`) ? 0.5 : 0;
+
+      const x = t.norm_x0 * svgW - bleedL;
+      const y = t.norm_y0 * svgH - bleedT;
+      const w = (t.norm_x1 - t.norm_x0) * svgW + bleedL + bleedR;
+      const h = (t.norm_y1 - t.norm_y0) * svgH + bleedT + bleedB;
+
+      const fillRect = document.createElementNS(svgNS, "rect");
+      fillRect.setAttribute("x", x.toFixed(2));
+      fillRect.setAttribute("y", y.toFixed(2));
+      fillRect.setAttribute("width", w.toFixed(2));
+      fillRect.setAttribute("height", h.toFixed(2));
+      fillRect.setAttribute("fill", "#000000");
+      fillGroup.appendChild(fillRect);
+
+      const clipRect = document.createElementNS(svgNS, "rect");
+      clipRect.setAttribute("x", x.toFixed(2));
+      clipRect.setAttribute("y", y.toFixed(2));
+      clipRect.setAttribute("width", w.toFixed(2));
+      clipRect.setAttribute("height", h.toFixed(2));
+      clipPath.appendChild(clipRect);
+    }
+
+    defs.appendChild(clipPath);
+    svg.appendChild(fillGroup);
+
+    const hatchRect = document.createElementNS(svgNS, "rect");
+    hatchRect.setAttribute("x", (region.boundsNorm.x0 * svgW).toFixed(2));
+    hatchRect.setAttribute("y", (region.boundsNorm.y0 * svgH).toFixed(2));
+    hatchRect.setAttribute("width", ((region.boundsNorm.x1 - region.boundsNorm.x0) * svgW).toFixed(2));
+    hatchRect.setAttribute("height", ((region.boundsNorm.y1 - region.boundsNorm.y0) * svgH).toFixed(2));
+    hatchRect.setAttribute("fill", "url(#esper-redact-hatch)");
+    hatchRect.setAttribute("clip-path", `url(#${clipId})`);
+    svg.appendChild(hatchRect);
+
+    const d = region.outerEdges
+      .map((e) => {
+        const x1 = clamp(e.x1 * svgW, lineInset, svgW - lineInset).toFixed(2);
+        const y1 = clamp(e.y1 * svgH, lineInset, svgH - lineInset).toFixed(2);
+        const x2 = clamp(e.x2 * svgW, lineInset, svgW - lineInset).toFixed(2);
+        const y2 = clamp(e.y2 * svgH, lineInset, svgH - lineInset).toFixed(2);
+        return `M${x1},${y1}L${x2},${y2}`;
+      })
+      .join("");
+    const perimeter = document.createElementNS(svgNS, "path");
+    perimeter.setAttribute("d", d);
+    perimeter.setAttribute("fill", "none");
+    perimeter.setAttribute("stroke", perimeterStroke);
+    perimeter.setAttribute("stroke-width", "1.5");
+    perimeter.setAttribute("stroke-linecap", "round");
+    perimeter.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(perimeter);
+  });
+
+  svg.insertBefore(defs, svg.firstChild);
+  el.tileOverlay.appendChild(svg);
+
+  if (state.hasRedacted) {
+    for (const region of regions) {
+      const badge = document.createElement("div");
+      const showPill = region.badgeSpanCols >= 2 && region.badgeRunNormWidth >= 0.21;
+      badge.className = showPill ? "redact-badge" : "redact-badge icon-only";
+      badge.style.left = `${(region.badgeCenterNorm.x * 100).toFixed(3)}%`;
+      badge.style.top = `${(region.badgeCenterNorm.y * 100).toFixed(3)}%`;
+      badge.appendChild(createEyeSlashSvg(showPill ? 12 : 14));
+      if (showPill) {
+        const label = document.createElement("span");
+        label.textContent = "Redacted";
+        badge.appendChild(label);
+      }
+      el.tileOverlay.appendChild(badge);
+    }
   }
 }
 
@@ -491,7 +799,7 @@ function executeRedaction(tiles) {
     state.selectedTiles = sorted;
     state.hasRedacted = true;
     state.hoveredTile = null;
-    el.chkShowGrid.checked = false;
+    el.chkShowGrid.checked = true;
     el.dragSelection.classList.add("hidden");
 
     if (state.redactedBlobUrl) {

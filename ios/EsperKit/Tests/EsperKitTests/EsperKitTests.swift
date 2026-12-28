@@ -1164,4 +1164,171 @@ final class EsperKitTests: XCTestCase {
         XCTAssertEqual(EsperDeviceModel.marketingName(for: ""), "Unknown Device")
         XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone99,9"), "iPhone99,9")
     }
+
+    func testRedactionBrushStatePaintEraseUndoAndReset() {
+        var brush = EsperRedactionBrushState()
+        XCTAssertFalse(brush.canUndo)
+        XCTAssertFalse(brush.canReset)
+
+        // Out-of-bounds indices are ignored safely
+        XCTAssertFalse(brush.beginStroke(at: -1))
+        XCTAssertFalse(brush.beginStroke(at: 64))
+        XCTAssertFalse(brush.canUndo)
+
+        // Paint stroke across tiles 0, 1, 2 (duplicate tile returns false)
+        XCTAssertTrue(brush.beginStroke(at: 0))
+        XCTAssertFalse(brush.continueStroke(at: 0))
+        XCTAssertTrue(brush.continueStroke(at: 1))
+        XCTAssertTrue(brush.continueStroke(at: 2))
+        XCTAssertFalse(brush.continueStroke(at: 64))
+        brush.endStroke()
+        XCTAssertEqual(brush.selectedTiles, Set([0, 1, 2]))
+        XCTAssertTrue(brush.canUndo)
+        XCTAssertTrue(brush.canReset)
+
+        // Single undo reverts the entire paint stroke
+        brush.undo()
+        XCTAssertEqual(brush.selectedTiles, Set())
+        XCTAssertFalse(brush.canUndo)
+
+        // Paint tiles 5, 6, 7 then erase 6 and 7 while crossing unselected 8
+        XCTAssertTrue(brush.beginStroke(at: 5))
+        XCTAssertTrue(brush.continueStroke(at: 6))
+        XCTAssertTrue(brush.continueStroke(at: 7))
+        brush.endStroke()
+        XCTAssertEqual(brush.selectedTiles, Set([5, 6, 7]))
+
+        XCTAssertTrue(brush.beginStroke(at: 6))
+        XCTAssertEqual(brush.activeStrokeMode, .erase)
+        XCTAssertTrue(brush.continueStroke(at: 7))
+        XCTAssertFalse(brush.continueStroke(at: 8))
+        brush.endStroke()
+        XCTAssertEqual(brush.selectedTiles, Set([5]))
+
+        // Reset clears selection and is undoable
+        brush.reset()
+        XCTAssertTrue(brush.selectedTiles.isEmpty)
+        XCTAssertTrue(brush.canUndo)
+        brush.undo()
+        XCTAssertEqual(brush.selectedTiles, Set([5]))
+    }
+
+    func testRedactionRegionGeometryShapesAndBadgeAnchors() {
+        // Empty & out-of-range tiles
+        XCTAssertTrue(EsperRedactionRegionGeometry.regions(for: []).isEmpty)
+        XCTAssertTrue(EsperRedactionRegionGeometry.regions(for: [-1, 64, 100]).isEmpty)
+
+        // Single tile [9] -> (row 1, col 1)
+        let single = EsperRedactionRegionGeometry.regions(for: [9])
+        XCTAssertEqual(single.count, 1)
+        XCTAssertEqual(single[0].outerEdges.count, 4)
+        XCTAssertEqual(single[0].badgeCenterNormalized.x, 1.5 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(single[0].badgeCenterNormalized.y, 1.5 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(single[0].badgeSpanCols, 1)
+
+        // 2x2 rectangle [9, 10, 17, 18] -> zero internal seams (8 outer edges)
+        let rect2x2 = EsperRedactionRegionGeometry.regions(for: [9, 10, 17, 18])
+        XCTAssertEqual(rect2x2.count, 1)
+        XCTAssertEqual(rect2x2[0].outerEdges.count, 8)
+        XCTAssertEqual(rect2x2[0].badgeCenterNormalized.x, 2.0 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(rect2x2[0].badgeCenterNormalized.y, 2.0 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(rect2x2[0].badgeSpanCols, 2)
+
+        // L-shape [45, 46, 54] -> (5,5), (5,6), (6,6)
+        let lShape = EsperRedactionRegionGeometry.regions(for: [45, 46, 54])
+        XCTAssertEqual(lShape.count, 1)
+        XCTAssertEqual(lShape[0].outerEdges.count, 8)
+        XCTAssertEqual(lShape[0].badgeCenterNormalized.x, 6.0 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(lShape[0].badgeCenterNormalized.y, 5.5 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(lShape[0].badgeSpanCols, 2)
+
+        // U-shape [0, 2, 8, 9, 10] -> badge lands inside row 1 contiguous run, not the gap at (0, 1)
+        let uShape = EsperRedactionRegionGeometry.regions(for: [0, 2, 8, 9, 10])
+        XCTAssertEqual(uShape.count, 1)
+        XCTAssertEqual(uShape[0].badgeCenterNormalized.x, 1.5 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(uShape[0].badgeCenterNormalized.y, 1.5 / 8.0, accuracy: 0.0001)
+        XCTAssertEqual(uShape[0].badgeSpanCols, 3)
+
+        // Disjoint components ordered by smallest tile index
+        let disjoint = EsperRedactionRegionGeometry.regions(for: [54, 9, 10, 17, 18])
+        XCTAssertEqual(disjoint.count, 2)
+        XCTAssertEqual(disjoint[0].tiles, Set([9, 10, 17, 18]))
+        XCTAssertEqual(disjoint[1].tiles, Set([54]))
+    }
+
+    func testRedactionTileGridExactMcuBreaksAndExifOrientations() {
+        // 1080x1440 4:2:0 (68x90 MCUs, neither divisible by 8), EXIF 1
+        let portrait = EsperRedactionTileGrid.fromRawJpegHeader(
+            width: 1080,
+            height: 1440,
+            maxHSamp: 2,
+            maxVSamp: 2,
+            exifOrientation: 1
+        )
+        XCTAssertEqual(portrait.colBreaks[1], 128.0 / 1080.0, accuracy: 0.0001)
+        XCTAssertEqual(portrait.colBreaks[6], 816.0 / 1080.0, accuracy: 0.0001)
+        XCTAssertEqual(portrait.rowBreaks[1], 176.0 / 1440.0, accuracy: 0.0001)
+        XCTAssertEqual(portrait.rowBreaks[2], 352.0 / 1440.0, accuracy: 0.0001)
+        XCTAssertEqual(portrait.rowBreaks[4], 720.0 / 1440.0, accuracy: 0.0001)
+
+        // 1920x1080 4:2:0 (120x68 MCUs), EXIF 6 (90° CW -> rawRows reversed into UI cols, rawCols into UI rows)
+        let rotated = EsperRedactionTileGrid.fromRawJpegHeader(
+            width: 1920,
+            height: 1080,
+            maxHSamp: 2,
+            maxVSamp: 2,
+            exifOrientation: 6
+        )
+        XCTAssertEqual(rotated.colBreaks[1], 136.0 / 1080.0, accuracy: 0.0001)
+        XCTAssertEqual(rotated.colBreaks[7], 1.0 - 128.0 / 1080.0, accuracy: 0.0001)
+        XCTAssertEqual(rotated.rowBreaks[1], 240.0 / 1920.0, accuracy: 0.0001)
+
+        // Hit-testing strictly inside non-uniform MCU tiles
+        XCTAssertEqual(portrait.tileIndex(atNormalizedX: 120.0 / 1080.0, y: 170.0 / 1440.0), 0)
+        XCTAssertEqual(portrait.tileIndex(atNormalizedX: 132.0 / 1080.0, y: 180.0 / 1440.0), 9)
+
+        // Minimal synthetic SOF0 JPEG header (1080x1440, 3 components 4:2:0)
+        let syntheticJpeg = Data([
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x11, 0x08,
+            0x05, 0xA0, // height = 1440
+            0x04, 0x38, // width = 1080
+            0x03,       // 3 components
+            0x01, 0x22, 0x00, // Y 2x2
+            0x02, 0x11, 0x01, // Cb 1x1
+            0x03, 0x11, 0x01, // Cr 1x1
+            0xFF, 0xDA, 0x00, 0x02
+        ])
+        XCTAssertEqual(EsperRedactionTileGrid.fromJpeg(data: syntheticJpeg, exifOrientation: 1), portrait)
+
+        // Malformed / non-JPEG bytes fall back safely to uniform
+        XCTAssertEqual(EsperRedactionTileGrid.fromJpeg(data: Data([0x00, 0x01, 0x02])), .uniform)
+        XCTAssertEqual(EsperRedactionTileGrid.fromJpeg(data: Data([0xFF, 0xD8, 0xFF, 0xC0, 0x00])), .uniform)
+
+        // Verify exact bijective EXIF orientation symmetry for all 8 orientations (1...8)
+        for exif in UInt32(1)...UInt32(8) {
+            let uiGrid = EsperRedactionTileGrid.fromRawJpegHeader(
+                width: 1080, height: 1440, maxHSamp: 2, maxVSamp: 2, exifOrientation: exif
+            )
+            XCTAssertEqual(uiGrid.colBreaks.first, 0.0)
+            XCTAssertEqual(uiGrid.colBreaks.last, 1.0)
+            XCTAssertEqual(uiGrid.rowBreaks.first, 0.0)
+            XCTAssertEqual(uiGrid.rowBreaks.last, 1.0)
+            for i in 0..<8 {
+                XCTAssertLessThan(uiGrid.colBreaks[i], uiGrid.colBreaks[i + 1])
+                XCTAssertLessThan(uiGrid.rowBreaks[i], uiGrid.rowBreaks[i + 1])
+            }
+            // Verify raw tile 0 (row 0, col 0) maps to a UI tile with the exact matching MCU dimensions
+            let uiIdx = EsperTileOrientationMapper.bufferToUiIndex(bufIndex: 0, exifOrientation: exif)
+            let uiRect = uiGrid.tileRect(for: uiIdx, in: CGSize(width: 1, height: 1))
+            let rawRect = portrait.tileRect(for: 0, in: CGSize(width: 1, height: 1))
+            if exif >= 5 {
+                XCTAssertEqual(uiRect.width, rawRect.height, accuracy: 0.0001, "EXIF \(exif)")
+                XCTAssertEqual(uiRect.height, rawRect.width, accuracy: 0.0001, "EXIF \(exif)")
+            } else {
+                XCTAssertEqual(uiRect.width, rawRect.width, accuracy: 0.0001, "EXIF \(exif)")
+                XCTAssertEqual(uiRect.height, rawRect.height, accuracy: 0.0001, "EXIF \(exif)")
+            }
+        }
+    }
 }

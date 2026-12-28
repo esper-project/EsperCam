@@ -171,6 +171,8 @@ public struct GalleryViewerView: View {
     @State private var isPreparingGridShare: Bool = false
     @State private var edgeSwipeOffset: CGFloat = 0
     @State private var alertMessage: String?
+    @State private var recentlyDeletedNotice: RecentlyDeletedNotice?
+    @State private var noticeDismissTask: Task<Void, Never>?
 
     private let columns = [
         GridItem(.flexible(), spacing: 2),
@@ -295,10 +297,27 @@ public struct GalleryViewerView: View {
                         withAnimation(.easeOut(duration: 0.22)) {
                             selectedAssetId = nil
                         }
+                    },
+                    onRecentlyDeletedNotice: { title, message in
+                        presentRecentlyDeletedNotice(title: title, message: message)
                     }
                 )
                 .transition(.opacity)
                 .zIndex(10)
+            }
+
+            // Floating Recently Deleted Notice Popup (grid, viewer, and post-redaction)
+            if let notice = recentlyDeletedNotice {
+                VStack {
+                    RecentlyDeletedNoticeBanner(notice: notice) {
+                        dismissRecentlyDeletedNotice()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 56)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(50)
             }
         }
         .preferredColorScheme(.dark)
@@ -308,10 +327,15 @@ public struct GalleryViewerView: View {
         }
         .onChange(of: externalImportNonce) { _, _ in
             edgeSwipeOffset = 0
+            dismissRecentlyDeletedNotice()
             if showGridShareSheet {
                 showGridShareSheet = false
                 cleanupGridSharePackage()
             }
+        }
+        .onDisappear {
+            noticeDismissTask?.cancel()
+            noticeDismissTask = nil
         }
         .onChange(of: selectedAssetId) { _, newValue in
             if newValue != nil {
@@ -507,6 +531,11 @@ public struct GalleryViewerView: View {
                     selectedIds.removeAll()
                     isSelecting = false
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    let count = deletedIds.count
+                    presentRecentlyDeletedNotice(
+                        title: count == 1 ? "Moved to Recently Deleted" : "\(count) items moved to Recently Deleted",
+                        message: "Empty Recently Deleted in Apple Photos to permanently remove \(count == 1 ? "it" : "them") now."
+                    )
                 }
             } catch {
                 alertMessage = error.localizedDescription
@@ -524,10 +553,38 @@ public struct GalleryViewerView: View {
                 if confirmed {
                     storage.deleteMaster(forAssetLocalId: assetId)
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    presentRecentlyDeletedNotice(
+                        title: "Moved to Recently Deleted",
+                        message: "Empty Recently Deleted in Apple Photos to permanently remove it now."
+                    )
                 }
             } catch {
                 alertMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func presentRecentlyDeletedNotice(title: String, message: String) {
+        noticeDismissTask?.cancel()
+        let notice = RecentlyDeletedNotice(title: title, message: message)
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+            recentlyDeletedNotice = notice
+        }
+        noticeDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, recentlyDeletedNotice?.id == notice.id else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                recentlyDeletedNotice = nil
+            }
+            noticeDismissTask = nil
+        }
+    }
+
+    private func dismissRecentlyDeletedNotice() {
+        noticeDismissTask?.cancel()
+        noticeDismissTask = nil
+        withAnimation(.easeInOut(duration: 0.20)) {
+            recentlyDeletedNotice = nil
         }
     }
 
@@ -650,6 +707,70 @@ private struct GalleryGridCell: View {
     }
 }
 
+// MARK: - Recently Deleted Floating Notice Banner
+
+private struct RecentlyDeletedNotice: Equatable {
+    let id: UUID = UUID()
+    let title: String
+    let message: String
+}
+
+private struct RecentlyDeletedNoticeBanner: View {
+    let notice: RecentlyDeletedNotice
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.orange.opacity(0.18))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "trash.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.orange)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                Text(notice.message)
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.76))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white.opacity(0.75))
+                    .frame(width: 26, height: 26)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onEnded { value in
+                    if value.translation.height < -24 {
+                        onDismiss()
+                    }
+                }
+        )
+    }
+}
+
 // MARK: - GalleryPagedViewer (Horizontal Swipe Pager + Shared Drag-Down Dismiss)
 
 private struct GalleryPagedViewer: View {
@@ -661,9 +782,11 @@ private struct GalleryPagedViewer: View {
     let externalImportNonce: UInt64
     let isOccludedByExternalViewer: Bool
     let onClose: () -> Void
+    let onRecentlyDeletedNotice: (String, String) -> Void
 
     private struct LoadedPageMetadata {
         var mediaURL: URL?
+        var displayImage: UIImage?
         var report: VerificationReport?
         var isPhoto: Bool
         var hasRedactions: Bool
@@ -679,7 +802,7 @@ private struct GalleryPagedViewer: View {
     @State private var metadataByAssetId: [String: LoadedPageMetadata] = [:]
     @State private var activeShowRedactionOverlay: Bool = true
     @State private var showDetailsSheet: Bool = false
-    @State private var showEditorSheet: Bool = false
+    @State private var isRedactingPhoto: Bool = false
     @State private var showShareSheet: Bool = false
     @State private var sharePackage: PreparedSharePackage?
     @State private var isPreparingShare: Bool = false
@@ -696,7 +819,8 @@ private struct GalleryPagedViewer: View {
         isDeveloperMode: Bool,
         externalImportNonce: UInt64,
         isOccludedByExternalViewer: Bool,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        onRecentlyDeletedNotice: @escaping (String, String) -> Void
     ) {
         self._selectedAssetId = selectedAssetId
         self.albumService = albumService
@@ -706,6 +830,7 @@ private struct GalleryPagedViewer: View {
         self.externalImportNonce = externalImportNonce
         self.isOccludedByExternalViewer = isOccludedByExternalViewer
         self.onClose = onClose
+        self.onRecentlyDeletedNotice = onRecentlyDeletedNotice
         let initialId = selectedAssetId.wrappedValue ?? albumService.albumAssets.first?.localIdentifier ?? ""
         self._currentAssetId = State(initialValue: initialId)
     }
@@ -726,12 +851,22 @@ private struct GalleryPagedViewer: View {
         activeMetadata?.mediaURL
     }
 
+    private var activeDisplayImage: UIImage? {
+        activeMetadata?.displayImage
+    }
+
     private var activeIsPhoto: Bool {
         activeMetadata?.isPhoto ?? (currentAsset?.mediaType == .image)
     }
 
     private var activeHasRedactions: Bool {
         activeMetadata?.hasRedactions ?? false
+    }
+
+    private var activeCanRedact: Bool {
+        activeIsPhoto
+            && activeReport?.mediaClassification == .authentic
+            && !(activeReport?.isVerifiedRedactedExact ?? false)
     }
 
     private var activeErrorMessage: String? {
@@ -751,7 +886,7 @@ private struct GalleryPagedViewer: View {
     }
 
     private var shouldShowChrome: Bool {
-        isChromeVisible && !isDraggingDown && activePageZoomScale <= 1.02
+        isChromeVisible && !isDraggingDown && activePageZoomScale <= 1.02 && !isRedactingPhoto
     }
 
     var body: some View {
@@ -806,9 +941,10 @@ private struct GalleryPagedViewer: View {
                                 }
                             }
                         },
-                        onMetadataUpdated: { assetId, url, report, isPhoto, hasRedactions, errorMsg in
+                        onMetadataUpdated: { assetId, url, image, report, isPhoto, hasRedactions, errorMsg in
                             metadataByAssetId[assetId] = LoadedPageMetadata(
                                 mediaURL: url,
+                                displayImage: image,
                                 report: report,
                                 isPhoto: isPhoto,
                                 hasRedactions: hasRedactions,
@@ -823,6 +959,7 @@ private struct GalleryPagedViewer: View {
             .scaleEffect(contentScale)
             .offset(dragOffset)
             .ignoresSafeArea()
+            .allowsHitTesting(!isRedactingPhoto)
 
             // Top & Bottom Apple Photos Chrome
             if shouldShowChrome {
@@ -832,6 +969,54 @@ private struct GalleryPagedViewer: View {
                     bottomChromeBar
                 }
                 .transition(.opacity)
+            }
+
+            // Inline Full-Screen Esper Photo Redaction Overlay (no modal popup sheet)
+            if isRedactingPhoto, let url = activeMediaURL {
+                PhotoRedactionOverlay(
+                    sourceURL: url,
+                    initialImage: activeDisplayImage,
+                    sourceAsset: currentAsset,
+                    albumService: albumService,
+                    storageManager: storageManager,
+                    allowDevTestRoots: allowDevTestRoots,
+                    onComplete: { newURL, newAssetId, newReport, replacedOriginalId in
+                        if let replacedOriginalId {
+                            metadataByAssetId.removeValue(forKey: replacedOriginalId)
+                            onRecentlyDeletedNotice(
+                                "Original moved to Recently Deleted",
+                                "Empty Recently Deleted in Apple Photos to permanently remove the original now."
+                            )
+                        }
+                        let targetId = newAssetId ?? currentAssetId
+                        if let newReport {
+                            metadataByAssetId[targetId] = LoadedPageMetadata(
+                                mediaURL: newURL,
+                                displayImage: nil,
+                                report: newReport,
+                                isPhoto: true,
+                                hasRedactions: true,
+                                errorMessage: nil
+                            )
+                        } else {
+                            metadataByAssetId[targetId] = nil
+                        }
+                        pageRefreshTokens[targetId] = (pageRefreshTokens[targetId] ?? 0) &+ 1
+                        if let newAssetId {
+                            currentAssetId = newAssetId
+                        }
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            isRedactingPhoto = false
+                        }
+                    },
+                    onCancel: {
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            isRedactingPhoto = false
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(30)
             }
         }
         .onAppear {
@@ -859,7 +1044,7 @@ private struct GalleryPagedViewer: View {
         }
         .onChange(of: externalImportNonce) { _, _ in
             showDetailsSheet = false
-            showEditorSheet = false
+            isRedactingPhoto = false
             if showShareSheet {
                 showShareSheet = false
                 cleanupSharePackage()
@@ -882,27 +1067,6 @@ private struct GalleryPagedViewer: View {
                     onDismiss: { showDetailsSheet = false }
                 )
                 .presentationDragIndicator(.visible)
-            }
-        }
-        .sheet(isPresented: $showEditorSheet) {
-            if activeIsPhoto, let url = activeMediaURL {
-                MediaEditorView(
-                    sourceURL: url,
-                    albumService: albumService,
-                    storageManager: storageManager,
-                    sourceAssetLocalId: currentAssetId,
-                    allowDevTestRoots: allowDevTestRoots,
-                    onComplete: { _, newAssetId, _ in
-                        showEditorSheet = false
-                        let targetId = newAssetId ?? currentAssetId
-                        metadataByAssetId[targetId] = nil
-                        pageRefreshTokens[targetId] = (pageRefreshTokens[targetId] ?? 0) &+ 1
-                        if let newAssetId = newAssetId {
-                            currentAssetId = newAssetId
-                        }
-                    },
-                    onCancel: { showEditorSheet = false }
-                )
             }
         }
         .sheet(isPresented: $showShareSheet, onDismiss: {
@@ -1039,28 +1203,30 @@ private struct GalleryPagedViewer: View {
                 .disabled(currentAsset == nil || isPreparingShare)
                 .accessibilityLabel("Share")
 
-                // Edit
-                if activeIsPhoto {
+                // Redact (authentic, unredacted Esper photos only)
+                if activeCanRedact {
                     Button {
                         ensureFileAvailableThen {
-                            showEditorSheet = true
+                            withAnimation(.easeInOut(duration: 0.20)) {
+                                isRedactingPhoto = true
+                            }
                         }
                     } label: {
-                        Image(systemName: "slider.horizontal.3")
+                        Image(systemName: "eye.slash")
                             .font(.system(size: 19, weight: .medium))
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .disabled(currentAsset == nil)
-                    .accessibilityLabel("Edit")
+                    .accessibilityLabel("Redact")
                 }
 
-                // Markers
+                // Markers (already-redacted photos)
                 if activeIsPhoto && activeHasRedactions {
                     Button {
                         activeShowRedactionOverlay.toggle()
                     } label: {
-                        Image(systemName: activeShowRedactionOverlay ? "eye.slash.fill" : "eye.slash")
+                        Image(systemName: activeShowRedactionOverlay ? "square.grid.3x3.fill" : "square.grid.3x3")
                             .font(.system(size: 19, weight: .medium))
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
@@ -1186,6 +1352,10 @@ private struct GalleryPagedViewer: View {
                     storage.deleteMaster(forAssetLocalId: deletedId)
                     metadataByAssetId.removeValue(forKey: deletedId)
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    onRecentlyDeletedNotice(
+                        "Moved to Recently Deleted",
+                        "Empty Recently Deleted in Apple Photos to permanently remove it now."
+                    )
                     if let nextId = nextId {
                         withAnimation(.easeInOut(duration: 0.22)) {
                             currentAssetId = nextId
@@ -1204,6 +1374,7 @@ private struct GalleryPagedViewer: View {
     private func updateCachedMediaURL(_ url: URL, for asset: PHAsset) {
         var entry = metadataByAssetId[asset.localIdentifier] ?? LoadedPageMetadata(
             mediaURL: nil,
+            displayImage: nil,
             report: nil,
             isPhoto: asset.mediaType == .image,
             hasRedactions: false,
@@ -1239,7 +1410,7 @@ private struct GalleryMediaPage: View {
     let onZoomChanged: (CGFloat) -> Void
     let onDismissDragChanged: (CGSize) -> Void
     let onDismissDragEnded: (CGSize, CGFloat) -> Void
-    let onMetadataUpdated: (String, URL?, VerificationReport?, Bool, Bool, String?) -> Void
+    let onMetadataUpdated: (String, URL?, UIImage?, VerificationReport?, Bool, Bool, String?) -> Void
 
     @State private var mediaURL: URL?
     @State private var displayImage: UIImage?
@@ -1252,6 +1423,7 @@ private struct GalleryMediaPage: View {
     @State private var bufferTransform: CGAffineTransform = .identity
     @State private var bufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
     @State private var photoExifOrientation: UInt32 = 1
+    @State private var photoTileGrid: EsperRedactionTileGrid = .uniform
     @State private var errorMessage: String?
 
     private var isPhoto: Bool {
@@ -1285,6 +1457,7 @@ private struct GalleryMediaPage: View {
                     ZoomablePhotoScrollView(
                         image: image,
                         redactedTiles: activeRedactedUiTiles,
+                        tileGrid: photoTileGrid,
                         showRedactionOverlay: showRedactionOverlay && !activeRedactedUiTiles.isEmpty,
                         isActive: isActive,
                         onSingleTap: onSingleTap,
@@ -1401,7 +1574,7 @@ private struct GalleryMediaPage: View {
 
     private func publishMetadata() {
         let hasRedactions = !(summary?.redactionMap.isEmpty ?? true)
-        onMetadataUpdated(asset.localIdentifier, mediaURL, report, isPhoto, hasRedactions, errorMessage)
+        onMetadataUpdated(asset.localIdentifier, mediaURL, displayImage, report, isPhoto, hasRedactions, errorMessage)
     }
 
     private func loadPage() async {
@@ -1449,6 +1622,7 @@ private struct GalleryMediaPage: View {
 
             if isPhoto {
                 self.photoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: resolvedURL)
+                self.photoTileGrid = EsperRedactionTileGrid.fromJpeg(at: resolvedURL)
                 if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: resolvedURL), !Task.isCancelled {
                     self.displayImage = decoded
                 }
@@ -1534,9 +1708,10 @@ public struct AssetFullScreenViewer: View {
     @State private var bufferTransform: CGAffineTransform = .identity
     @State private var bufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
     @State private var photoExifOrientation: UInt32 = 1
+    @State private var photoTileGrid: EsperRedactionTileGrid = .uniform
     @State private var showRedactionOverlay: Bool = true
     @State private var showDetailsSheet: Bool = false
-    @State private var showEditorSheet: Bool = false
+    @State private var isRedactingPhoto: Bool = false
     @State private var showShareSheet: Bool = false
     @State private var sharePackage: PreparedSharePackage?
     @State private var isPreparingShare: Bool = false
@@ -1621,8 +1796,14 @@ public struct AssetFullScreenViewer: View {
         max(0.72, 1.0 - dragProgress * 0.28)
     }
 
+    private var canRedact: Bool {
+        isPhoto
+            && report?.mediaClassification == .authentic
+            && !(report?.isVerifiedRedactedExact ?? false)
+    }
+
     private var shouldShowChrome: Bool {
-        isChromeVisible && !isDraggingDown && zoomScale <= 1.02
+        isChromeVisible && !isDraggingDown && zoomScale <= 1.02 && !isRedactingPhoto
     }
 
     public var body: some View {
@@ -1637,6 +1818,7 @@ public struct AssetFullScreenViewer: View {
                     ZoomablePhotoScrollView(
                         image: uiImage,
                         redactedTiles: activeRedactedUiTiles,
+                        tileGrid: photoTileGrid,
                         showRedactionOverlay: showRedactionOverlay && !activeRedactedUiTiles.isEmpty,
                         isActive: true,
                         onSingleTap: {
@@ -1718,6 +1900,7 @@ public struct AssetFullScreenViewer: View {
             }
             .scaleEffect(contentScale)
             .offset(dragOffset)
+            .allowsHitTesting(!isRedactingPhoto)
 
             // Chrome Overlay
             if shouldShowChrome {
@@ -1750,6 +1933,43 @@ public struct AssetFullScreenViewer: View {
                 }
                 .transition(.opacity)
             }
+
+            // Inline Full-Screen Esper Photo Redaction Overlay (no modal popup sheet)
+            if isRedactingPhoto, let url = mediaURL {
+                PhotoRedactionOverlay(
+                    sourceURL: url,
+                    initialImage: loadedImage,
+                    sourceAsset: nil,
+                    albumService: albumService,
+                    storageManager: storageManager,
+                    allowDevTestRoots: allowDevTestRoots,
+                    onComplete: { newURL, newAssetId, newReport, _ in
+                        self.mediaURL = newURL
+                        if let newAssetId = newAssetId {
+                            self.resolvedAssetLocalId = newAssetId
+                            self.hasSavedToPhotos = true
+                        }
+                        self.report = newReport
+                        self.currentSegment = 1
+                        Task {
+                            await self.refreshOrientationMetadata(for: newURL)
+                            if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: newURL) {
+                                self.loadedImage = decoded
+                            }
+                        }
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            self.isRedactingPhoto = false
+                        }
+                    },
+                    onCancel: {
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            self.isRedactingPhoto = false
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(30)
+            }
         }
         .preferredColorScheme(.dark)
         .task {
@@ -1768,7 +1988,7 @@ public struct AssetFullScreenViewer: View {
         .onChange(of: externalImportNonce) { _, _ in
             player?.pause()
             showDetailsSheet = false
-            showEditorSheet = false
+            isRedactingPhoto = false
             if showShareSheet {
                 showShareSheet = false
                 cleanupSharePackage()
@@ -1793,33 +2013,6 @@ public struct AssetFullScreenViewer: View {
                     onDismiss: { showDetailsSheet = false }
                 )
                 .presentationDragIndicator(.visible)
-            }
-        }
-        .sheet(isPresented: $showEditorSheet) {
-            if isPhoto, let url = mediaURL {
-                MediaEditorView(
-                    sourceURL: url,
-                    albumService: albumService,
-                    storageManager: storageManager,
-                    sourceAssetLocalId: resolvedAssetLocalId ?? asset?.localIdentifier ?? initialAssetLocalId,
-                    allowDevTestRoots: allowDevTestRoots,
-                    onComplete: { newURL, newAssetId, newReport in
-                        self.mediaURL = newURL
-                        if let newAssetId = newAssetId {
-                            self.resolvedAssetLocalId = newAssetId
-                        }
-                        self.report = newReport
-                        self.currentSegment = 1
-                        Task {
-                            await self.refreshOrientationMetadata(for: newURL)
-                            if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: newURL) {
-                                self.loadedImage = decoded
-                            }
-                        }
-                        self.showEditorSheet = false
-                    },
-                    onCancel: { showEditorSheet = false }
-                )
             }
         }
         .sheet(isPresented: $showShareSheet, onDismiss: {
@@ -1977,20 +2170,23 @@ public struct AssetFullScreenViewer: View {
                     .accessibilityLabel(hasSavedToPhotos ? "Saved to Photos" : "Save to Photos")
                 }
 
-                if isPhoto {
+                if canRedact {
                     Button {
-                        showEditorSheet = true
+                        withAnimation(.easeInOut(duration: 0.20)) {
+                            isRedactingPhoto = true
+                        }
                     } label: {
                         VStack(spacing: 4) {
-                            Image(systemName: "slider.horizontal.3")
+                            Image(systemName: "eye.slash")
                                 .font(.title3)
-                            Text("Edit")
+                            Text("Redact")
                                 .font(.caption2)
                         }
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .disabled(mediaURL == nil)
+                    .accessibilityLabel("Redact Photo")
                 }
 
                 if isPhoto, let summary = summary, !summary.redactionMap.isEmpty {
@@ -1998,7 +2194,7 @@ public struct AssetFullScreenViewer: View {
                         showRedactionOverlay.toggle()
                     } label: {
                         VStack(spacing: 4) {
-                            Image(systemName: showRedactionOverlay ? "eye.slash.fill" : "eye.slash")
+                            Image(systemName: showRedactionOverlay ? "square.grid.3x3.fill" : "square.grid.3x3")
                                 .font(.title3)
                             Text("Markers")
                                 .font(.caption2)
@@ -2118,6 +2314,7 @@ public struct AssetFullScreenViewer: View {
         let ext = url.pathExtension.lowercased()
         if ext == "jpg" || ext == "jpeg" {
             self.photoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: url)
+            self.photoTileGrid = EsperRedactionTileGrid.fromJpeg(at: url)
         } else {
             let geom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: url)
             self.bufferTransform = geom.transform
