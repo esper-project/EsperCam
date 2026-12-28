@@ -421,10 +421,78 @@ public struct EsperCameraTransitionState: Equatable, Sendable {
         let safeDeviceMax = (deviceMaxZoom.isFinite && deviceMaxZoom >= safeMin) ? deviceMaxZoom : safeMin
         let safeFormatMax = (formatMaxZoom.isFinite && formatMaxZoom >= safeMin) ? formatMaxZoom : safeDeviceMax
         let upper = max(safeMin, min(safeDeviceMax, safeFormatMax))
-        let safeBase = (baseZoom.isFinite && baseZoom >= 0.5) ? baseZoom : 1.0
+        let safeBase = (baseZoom.isFinite && baseZoom >= 0.1) ? baseZoom : 1.0
         let safeDisplay = (displayZoom.isFinite && displayZoom > 0.0) ? displayZoom : safeMin
         let rawTarget = safeDisplay / safeBase
         return max(safeMin, min(upper, rawTarget))
+    }
+}
+
+/// Independent per-camera flash mode preferences. Front defaults to `.off`; Rear defaults to `.auto`.
+public struct EsperFlashPreferenceState: Equatable, Sendable {
+    public var rear: EsperFlashMode
+    public var front: EsperFlashMode
+
+    public init(rear: EsperFlashMode = .auto, front: EsperFlashMode = .off) {
+        self.rear = rear
+        self.front = front
+    }
+
+    public func mode(for position: CameraPosition) -> EsperFlashMode {
+        position == .front ? front : rear
+    }
+
+    public mutating func set(_ mode: EsperFlashMode, for position: CameraPosition) {
+        if position == .front {
+            front = mode
+        } else {
+            rear = mode
+        }
+    }
+}
+
+/// Pure exponential zoom scaling and optical-stop detent helpers for one-handed camera zoom.
+public enum EsperZoomMath {
+    /// Maps a vertical or horizontal drag delta (`deltaPoints`) to an exponential zoom factor so
+    /// every octave (`0.5× -> 1×`, `1× -> 2×`, `2× -> 4×`) requires equal physical finger travel.
+    public static func exponentialZoom(
+        baseZoom: CGFloat,
+        deltaPoints: CGFloat,
+        pointsPerDoubling: CGFloat = 140.0,
+        minZoom: CGFloat,
+        maxZoom: CGFloat
+    ) -> CGFloat {
+        let safeMin = (minZoom.isFinite && minZoom > 0.0) ? minZoom : 1.0
+        let safeMax = (maxZoom.isFinite && maxZoom >= safeMin) ? maxZoom : safeMin
+        let safeBase = (baseZoom.isFinite && baseZoom > 0.0) ? max(safeMin, min(safeMax, baseZoom)) : safeMin
+        let safeScale = (pointsPerDoubling.isFinite && pointsPerDoubling >= 1.0) ? pointsPerDoubling : 140.0
+        guard deltaPoints.isFinite else {
+            return safeBase
+        }
+        let exponent = Double(deltaPoints / safeScale)
+        let clampedExp = max(-8.0, min(8.0, exponent))
+        let raw = safeBase * CGFloat(pow(2.0, clampedExp))
+        guard raw.isFinite else {
+            return deltaPoints >= 0 ? safeMax : safeMin
+        }
+        return max(safeMin, min(safeMax, raw))
+    }
+
+    /// Returns the optical stop crossed between `previousZoom` and `newZoom`, if any.
+    public static func crossedOpticalStop(
+        previousZoom: CGFloat,
+        newZoom: CGFloat,
+        stops: [CGFloat]
+    ) -> CGFloat? {
+        guard previousZoom.isFinite, newZoom.isFinite, previousZoom != newZoom else {
+            return nil
+        }
+        for stop in stops where stop.isFinite {
+            if (previousZoom < stop && newZoom >= stop) || (previousZoom > stop && newZoom <= stop) {
+                return stop
+            }
+        }
+        return nil
     }
 }
 
@@ -581,7 +649,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var internalPosition: CameraPosition = .back
     private var internalLensType: LensType = .wide
     private var internalLensPair: EsperLensPairId = .wUw
+    private var flashPreferences = EsperFlashPreferenceState()
     private var internalFlashMode: EsperFlashMode = .auto
+    private var isSyncingFlashModeForPosition: Bool = false
     private var internalAspectRatio: EsperAspectRatio = .fourThree
     private var internalCaptureMode: EsperCaptureMode = .photo
     private var internalIs4k60Mode: Bool = false
@@ -646,12 +716,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     ]
     @Published public var flashMode: EsperFlashMode = .auto {
         didSet {
+            guard !isSyncingFlashModeForPosition else { return }
             stateLock.lock()
+            let pos = transitionState.desiredPosition
+            flashPreferences.set(flashMode, for: pos)
             internalFlashMode = flashMode
             let rec = internalIsRecording
             stateLock.unlock()
             #if os(iOS) && !targetEnvironment(simulator)
-            if rec {
+            if rec && pos == .back {
                 syncTorchForRecording(active: true)
             }
             #endif
@@ -1231,6 +1304,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             currentDisplayZoom = max(minZoom, min(maxZoom, currentDisplayZoom))
         }
         let committedZoom = currentDisplayZoom
+        let committedFlash = flashPreferences.mode(for: position)
+        internalFlashMode = committedFlash
         stateLock.unlock()
         engine.activeCameraPosition = position
         DispatchQueue.main.async {
@@ -1240,6 +1315,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = minZoom
             self.maxZoomFactor = maxZoom
             self.activeZoomFactor = committedZoom
+            self.syncPublishedFlashModeOnMain(committedFlash)
         }
         #endif
     }
@@ -1253,6 +1329,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         latestLiveSnapshot = nil
         let liveCb = onLiveTelemetryUpdated
         currentDisplayZoom = 1.0
+        let nextFlash = flashPreferences.mode(for: next)
+        internalFlashMode = nextFlash
         if next == .front {
             internalMinZoomFactor = 1.0
             internalMaxZoomFactor = 1.0
@@ -1266,6 +1344,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.isFlippingCamera = true
             self.activePosition = next
             self.activeZoomFactor = 1.0
+            self.syncPublishedFlashModeOnMain(nextFlash)
             if next == .front {
                 self.availableZoomPills = [EsperZoomPill(id: "1x", label: "1×", factor: 1.0)]
                 self.minZoomFactor = 1.0
@@ -1300,6 +1379,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let maxZoom: CGFloat = (next == .front) ? 1.0 : 5.0
         internalMinZoomFactor = minZoom
         internalMaxZoomFactor = maxZoom
+        let nextFlash = flashPreferences.mode(for: next)
+        internalFlashMode = nextFlash
         stateLock.unlock()
         liveCb?(nil)
 
@@ -1311,8 +1392,25 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = minZoom
             self.maxZoomFactor = maxZoom
             self.activeZoomFactor = 1.0
+            self.syncPublishedFlashModeOnMain(nextFlash)
         }
         #endif
+    }
+
+    private func syncPublishedFlashModeOnMain(_ mode: EsperFlashMode) {
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.isSyncingFlashModeForPosition = true
+            if self.flashMode != mode {
+                self.flashMode = mode
+            }
+            self.isSyncingFlashModeForPosition = false
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 
     private func clearFlipOverlayIfNeeded() {
@@ -1375,8 +1473,10 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let hasTele = hasTeleBack
         let teleZoom = activeTeleSwitchDisplayZoom
         currentDisplayZoom = clampedDisplay
-        let nextPair = RearTelemetryScheduler.selectLensPair(
-            zoomFactor: clampedDisplay >= teleZoom - 0.1 ? clampedDisplay : (clampedDisplay < 0.9 ? 0.5 : 1.0),
+        let nextPair = RearTelemetryScheduler.selectLensPairWithHysteresis(
+            zoomFactor: clampedDisplay,
+            currentPair: oldPair,
+            teleSwitchDisplayZoom: teleZoom,
             hasUltraWide: hasUW,
             hasWide: hasW,
             hasTelephoto: hasTele
@@ -1421,7 +1521,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             do {
                 try device.lockForConfiguration()
                 if animated {
-                    device.ramp(toVideoZoomFactor: targetDeviceZoom, withRate: 12.0)
+                    device.ramp(toVideoZoomFactor: targetDeviceZoom, withRate: 16.0)
                 } else {
                     device.videoZoomFactor = targetDeviceZoom
                 }
@@ -1522,7 +1622,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     public func shouldUseSoftwareScreenFlash(for position: CameraPosition) -> Bool {
         stateLock.lock()
-        let fm = internalFlashMode
+        let fm = flashPreferences.mode(for: position)
         #if os(iOS) && !targetEnvironment(simulator)
         let pOut = photoOutput
         let pDev = primaryDevice
@@ -2624,6 +2724,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             currentDisplayZoom = max(planMinZoom, min(planMaxZoom, currentDisplayZoom))
         }
         let committedZoom = currentDisplayZoom
+        let committedFlash = flashPreferences.mode(for: plan.position)
+        internalFlashMode = committedFlash
         let planIs4k60 = internalIs4k60Mode
         let followUpAfterCommit = transitionState.completeTransition(committedPosition: plan.position)
         internalIsTransitioning = isTransitionActiveLocked()
@@ -2664,6 +2766,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = planMinZoom
             self.maxZoomFactor = planMaxZoom
             self.activeZoomFactor = committedZoom
+            self.syncPublishedFlashModeOnMain(committedFlash)
         }
 
         if plan.startRunning && !builtSession.isRunning {
@@ -2828,6 +2931,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let uwDev = discovery.devices.first { $0.deviceType == .builtInUltraWideCamera }
         let wDev = discovery.devices.first { $0.deviceType == .builtInWideAngleCamera }
         let teleDev = discovery.devices.first { $0.deviceType == .builtInTelephotoCamera }
+        let tripleDev = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+        let dualWideDev = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+        let dualDev = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
 
         stateLock.lock()
         hasUltraWideBack = uwDev != nil
@@ -2839,7 +2945,22 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         stateLock.unlock()
 
         var pills: [EsperZoomPill] = []
-        let teleDisplayFactor: CGFloat = 3.0
+        let teleDisplayFactor: CGFloat
+        if let triple = tripleDev, triple.virtualDeviceSwitchOverVideoZoomFactors.count >= 2 {
+            let s0 = max(1.0, triple.virtualDeviceSwitchOverVideoZoomFactors[0].doubleValue)
+            let s1 = triple.virtualDeviceSwitchOverVideoZoomFactors[1].doubleValue
+            let ratio = CGFloat(s1 / s0)
+            teleDisplayFactor = (ratio.isFinite && ratio > 1.5) ? ratio : 3.0
+        } else if let dual = dualDev, let s0 = dual.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue {
+            let ratio = CGFloat(s0)
+            teleDisplayFactor = (ratio.isFinite && ratio > 1.5) ? ratio : 3.0
+        } else {
+            teleDisplayFactor = 3.0
+        }
+        let teleLabel: String = abs(teleDisplayFactor.rounded() - teleDisplayFactor) < 0.05
+            ? "\(Int(teleDisplayFactor.rounded()))×"
+            : String(format: "%.1f×", teleDisplayFactor)
+
         if position == .front {
             pills = [EsperZoomPill(id: "1x", label: "1×", factor: 1.0)]
         } else {
@@ -2849,19 +2970,29 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             pills.append(EsperZoomPill(id: "1x", label: "1×", factor: 1.0))
             pills.append(EsperZoomPill(id: "2x", label: "2×", factor: 2.0))
             if teleDev != nil {
-                pills.append(EsperZoomPill(id: "3x", label: "3×", factor: teleDisplayFactor))
+                pills.append(EsperZoomPill(id: "tele", label: teleLabel, factor: teleDisplayFactor))
             }
         }
 
         let hwMultiAvailable = AVCaptureMultiCamSession.isMultiCamSupported && uwDev != nil && wDev != nil
         if position == .back {
             if mode == .video {
+                let virtualCandidate = tripleDev ?? dualWideDev ?? dualDev
+                let chosenVideoDevice: AVCaptureDevice?
+                if let virtualCandidate, !is4k60 || Self.deviceSupports4k60(virtualCandidate) {
+                    chosenVideoDevice = virtualCandidate
+                } else {
+                    chosenVideoDevice = wDev ?? uwDev ?? teleDev
+                }
+                let videoBaseZoom = chosenVideoDevice.map(Self.videoBaseZoom(for:)) ?? 1.0
                 return buildSingleCameraFallbackPlanOnSessionQueue(
-                    preferredDevice: wDev ?? uwDev ?? teleDev,
+                    preferredDevice: chosenVideoDevice,
                     is4k60: is4k60,
                     hwMultiAvailable: hwMultiAvailable,
                     zoomPills: pills,
                     teleDisplayFactor: teleDisplayFactor,
+                    initialDisplayZoom: targetZoom,
+                    baseZoom: videoBaseZoom,
                     diagnosticMessage: nil,
                     startRunning: startRunning
                 )
@@ -3184,12 +3315,32 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
     }
 
+    private static func deviceSupports4k60(_ device: AVCaptureDevice) -> Bool {
+        device.formats.contains { fmt in
+            let d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            return d.width >= 3840 && fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60.0 }
+        }
+    }
+
+    private static func videoBaseZoom(for device: AVCaptureDevice) -> CGFloat {
+        if device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera {
+            let wideSwitch = CGFloat(device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
+            return (wideSwitch.isFinite && wideSwitch > 0.1) ? (1.0 / wideSwitch) : 0.5
+        }
+        if device.deviceType == .builtInUltraWideCamera {
+            return 0.5
+        }
+        return 1.0
+    }
+
     private func buildSingleCameraFallbackPlanOnSessionQueue(
         preferredDevice: AVCaptureDevice?,
         is4k60: Bool,
         hwMultiAvailable: Bool,
         zoomPills: [EsperZoomPill],
         teleDisplayFactor: CGFloat,
+        initialDisplayZoom: CGFloat = 1.0,
+        baseZoom: CGFloat = 1.0,
         diagnosticMessage: String?,
         startRunning: Bool
     ) -> BuiltSessionPlan {
@@ -3252,6 +3403,18 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             device.unlockForConfiguration()
         }
 
+        let initDevZoom = EsperCameraTransitionState.clampedDeviceZoom(
+            displayZoom: initialDisplayZoom,
+            baseZoom: baseZoom,
+            deviceMinZoom: device.minAvailableVideoZoomFactor,
+            deviceMaxZoom: device.maxAvailableVideoZoomFactor,
+            formatMaxZoom: device.activeFormat.videoMaxZoomFactor
+        )
+        if (try? device.lockForConfiguration()) != nil {
+            device.videoZoomFactor = initDevZoom
+            device.unlockForConfiguration()
+        }
+
         let vOut = AVCaptureVideoDataOutput()
         vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
         vOut.alwaysDiscardsLateVideoFrames = true
@@ -3284,7 +3447,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             activePair: .none,
             activeLens: .wide,
             hardwareCost: 0,
-            baseZoom: 1.0,
+            baseZoom: baseZoom,
             teleDisplayFactor: teleDisplayFactor,
             zoomPills: zoomPills,
             extrinsics: .identity,

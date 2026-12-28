@@ -1,4 +1,8 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
+#endif
 import AVFoundation
 import AVKit
 import EsperCore
@@ -20,6 +24,10 @@ public struct CameraViewfinderView: View {
     @State private var focusReticleScale: CGFloat = 1.35
     @State private var focusReticleTask: Task<Void, Never>? = nil
     @State private var showSceneGuidanceDetail: Bool = false
+    @Namespace private var modePillNamespace
+    @State private var isDraggingZoomPills: Bool = false
+    @State private var zoomPillDragBase: CGFloat = 1.0
+    @State private var lastZoomTickFactor: CGFloat = 1.0
 
     public init(
         viewModel: CaptureViewModel,
@@ -52,6 +60,10 @@ public struct CameraViewfinderView: View {
                         onFocusTap: { viewPoint in
                             showSceneGuidanceDetail = false
                             showFocusReticle(at: viewPoint)
+                        },
+                        onOneHandedZoomBegan: {
+                            showSceneGuidanceDetail = false
+                            dismissFocusReticleImmediately()
                         }
                     )
                 }
@@ -82,6 +94,12 @@ public struct CameraViewfinderView: View {
                 topBar
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
+                    .padding(.bottom, 8)
+                    .background {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {}
+                    }
 
                 if viewModel.isDeveloperMode {
                     DeveloperLiveTelemetryHUD(
@@ -163,17 +181,35 @@ public struct CameraViewfinderView: View {
                         .padding(.bottom, 8)
                 }
 
-                if !captureController.availableZoomPills.isEmpty {
-                    zoomPillsBar
+                VStack(spacing: 0) {
+                    if !captureController.availableZoomPills.isEmpty {
+                        zoomPillsBar
+                            .padding(.top, 10)
+                            .padding(.bottom, 16)
+                    }
+
+                    bottomControlsBar
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 22)
+
+                    modeSelectorBar
                         .padding(.bottom, 14)
                 }
-
-                bottomControlsBar
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 12)
-
-                modeSelectorBar
-                    .padding(.bottom, 18)
+                .frame(maxWidth: .infinity)
+                .background {
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.0),
+                            Color.black.opacity(0.45),
+                            Color.black.opacity(0.72),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
+                }
             }
 
             if captureController.screenFlashActive {
@@ -302,24 +338,62 @@ public struct CameraViewfinderView: View {
     private var zoomPillsBar: some View {
         let pills = captureController.availableZoomPills
         let selectedId = selectedPillId(for: captureController.activeZoomFactor, pills: pills)
+        let stopFactors = pills.map(\.factor)
+        let canZoom = captureController.maxZoomFactor > captureController.minZoomFactor + 0.01
+
         return HStack(spacing: 8) {
             ForEach(pills) { pill in
                 let isSelected = (pill.id == selectedId)
                 Button {
                     captureController.setZoomFactor(pill.factor, animated: true)
+                    triggerSelectionHaptic()
                 } label: {
                     Text(displayLabel(for: pill, isSelected: isSelected, activeZoom: captureController.activeZoomFactor))
                         .font(.system(size: isSelected ? 13 : 11, weight: .bold, design: .rounded))
+                        .monospacedDigit()
                         .foregroundColor(isSelected ? .yellow : .white)
-                        .frame(width: isSelected ? 38 : 30, height: isSelected ? 38 : 30)
-                        .background(Color.black.opacity(0.5), in: Circle())
+                        .frame(width: isSelected ? 40 : 30, height: isSelected ? 40 : 30)
+                        .background(Color.black.opacity(isSelected && isDraggingZoomPills ? 0.72 : 0.5), in: Circle())
                 }
+                .buttonStyle(.plain)
                 .animation(.easeInOut(duration: 0.15), value: selectedId)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(.ultraThinMaterial, in: Capsule())
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    guard canZoom else { return }
+                    if !isDraggingZoomPills {
+                        isDraggingZoomPills = true
+                        let startZoom = captureController.currentZoomFactor()
+                        zoomPillDragBase = startZoom
+                        lastZoomTickFactor = startZoom
+                    }
+                    let target = EsperZoomMath.exponentialZoom(
+                        baseZoom: zoomPillDragBase,
+                        deltaPoints: value.translation.width,
+                        pointsPerDoubling: 90.0,
+                        minZoom: captureController.minZoomFactor,
+                        maxZoom: captureController.maxZoomFactor
+                    )
+                    if EsperZoomMath.crossedOpticalStop(
+                        previousZoom: lastZoomTickFactor,
+                        newZoom: target,
+                        stops: stopFactors
+                    ) != nil {
+                        triggerSelectionHaptic()
+                    }
+                    lastZoomTickFactor = target
+                    captureController.setZoomFactor(target, animated: false)
+                }
+                .onEnded { _ in
+                    isDraggingZoomPills = false
+                }
+        )
     }
 
     // MARK: - Bottom Controls Bar
@@ -355,8 +429,8 @@ public struct CameraViewfinderView: View {
                 Button {
                     viewModel.presentMediaPicker()
                 } label: {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 18, weight: .semibold))
+                    Image(systemName: "arrow.up.doc")
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(width: 40, height: 40)
                         .background(.ultraThinMaterial, in: Circle())
@@ -367,6 +441,8 @@ public struct CameraViewfinderView: View {
                             }
                         }
                 }
+                .accessibilityLabel("Upload media to verify")
+                .accessibilityHint("Choose a photo or video to verify its Esper seal.")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -467,22 +543,72 @@ public struct CameraViewfinderView: View {
     // MARK: - Mode Selector Bar
 
     private var modeSelectorBar: some View {
-        HStack(spacing: 28) {
+        let isIdle = (viewModel.captureState == .idle)
+        return HStack(spacing: 4) {
             ForEach(EsperCaptureMode.allCases, id: \.self) { mode in
                 let isSelected = (captureController.captureMode == mode)
                 Button {
-                    guard viewModel.captureState == .idle else { return }
-                    showSceneGuidanceDetail = false
-                    captureController.captureMode = mode
+                    selectCaptureMode(mode)
                 } label: {
                     Text(mode.rawValue)
-                        .font(.caption.weight(.bold))
-                        .tracking(1.0)
-                        .foregroundColor(isSelected ? .yellow : .white.opacity(0.6))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .tracking(1.1)
+                        .foregroundColor(isSelected ? .yellow : .white.opacity(0.72))
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 36)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.20))
+                                    .matchedGeometryEffect(id: "modePill", in: modePillNamespace)
+                            }
+                        }
+                        .contentShape(Capsule())
                 }
-                .disabled(viewModel.captureState != .idle)
+                .buttonStyle(.plain)
+                .disabled(!isIdle)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
+        .padding(4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.32), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+        )
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    guard viewModel.captureState == .idle else { return }
+                    if value.translation.width < -18 {
+                        selectCaptureMode(.video)
+                    } else if value.translation.width > 18 {
+                        selectCaptureMode(.photo)
+                    }
+                }
+        )
+        .opacity(isIdle ? 1.0 : 0.45)
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: captureController.captureMode)
+        .animation(.easeInOut(duration: 0.18), value: isIdle)
+    }
+
+    private func selectCaptureMode(_ mode: EsperCaptureMode) {
+        guard viewModel.captureState == .idle, captureController.captureMode != mode else { return }
+        showSceneGuidanceDetail = false
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            captureController.captureMode = mode
+        }
+        triggerSelectionHaptic()
+    }
+
+    private func triggerSelectionHaptic() {
+        #if os(iOS)
+        let generator = UISelectionFeedbackGenerator()
+        generator.selectionChanged()
+        #endif
     }
 
     // MARK: - Helpers
@@ -554,9 +680,125 @@ public struct CameraViewfinderView: View {
             }
         }
     }
+
+    private func dismissFocusReticleImmediately() {
+        focusReticleTask?.cancel()
+        focusReticleTask = nil
+        focusReticlePoint = nil
+    }
 }
 
 // MARK: - Camera Preview & Gesture Coordinator
+
+#if os(iOS)
+/// Recognizes native iPhone-style double-tap-and-hold-drag one-handed zoom without delaying
+/// single-tap focus: Tap 1 completes normally while caching its release time/point; Tap 2 touch-down
+/// within `0.30 s` and `44 pt` arms drag zoom, transitioning to `.began` once vertical travel exceeds `6 pt`.
+private final class OneHandedZoomGestureRecognizer: UIGestureRecognizer {
+    private static let doubleTapMaxInterval: TimeInterval = 0.30
+    private static let doubleTapMaxDistance: CGFloat = 44.0
+    private static let dragActivationPoints: CGFloat = 6.0
+    private static let singleTapMaxDistance: CGFloat = 14.0
+
+    private var lastTapUpTime: TimeInterval = 0
+    private var lastTapUpPoint: CGPoint = .zero
+    private var firstTapDownTime: TimeInterval = 0
+    private var firstTapDownPoint: CGPoint = .zero
+    private var dragAnchorY: CGFloat = 0
+    private var activeTouch: UITouch?
+
+    public private(set) var isArmedForDrag: Bool = false
+    /// Positive when dragging up (zoom in), negative when dragging down (zoom out).
+    public private(set) var verticalDeltaPoints: CGFloat = 0
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard touches.count == 1, activeTouch == nil, let touch = touches.first else {
+            if state == .began || state == .changed {
+                state = .cancelled
+            } else {
+                state = .failed
+            }
+            return
+        }
+        activeTouch = touch
+        let point = touch.location(in: view)
+        let now = touch.timestamp
+
+        let dt = now - lastTapUpTime
+        let dist = hypot(point.x - lastTapUpPoint.x, point.y - lastTapUpPoint.y)
+        if lastTapUpTime > 0 && dt >= 0 && dt <= Self.doubleTapMaxInterval && dist <= Self.doubleTapMaxDistance {
+            isArmedForDrag = true
+            dragAnchorY = point.y
+            verticalDeltaPoints = 0
+        } else {
+            isArmedForDrag = false
+            firstTapDownTime = now
+            firstTapDownPoint = point
+            verticalDeltaPoints = 0
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch), isArmedForDrag else { return }
+        let point = activeTouch.location(in: view)
+        let dy = dragAnchorY - point.y
+        if state == .possible {
+            if abs(dy) > Self.dragActivationPoints {
+                dragAnchorY = point.y
+                verticalDeltaPoints = 0
+                state = .began
+            }
+        } else if state == .began || state == .changed {
+            verticalDeltaPoints = dy
+            state = .changed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        let point = activeTouch.location(in: view)
+        let now = activeTouch.timestamp
+
+        if state == .began || state == .changed {
+            lastTapUpTime = 0
+            state = .ended
+        } else if !isArmedForDrag {
+            let duration = now - firstTapDownTime
+            let travel = hypot(point.x - firstTapDownPoint.x, point.y - firstTapDownPoint.y)
+            if duration >= 0 && duration <= Self.doubleTapMaxInterval && travel <= Self.singleTapMaxDistance {
+                lastTapUpTime = now
+                lastTapUpPoint = point
+            } else {
+                lastTapUpTime = 0
+            }
+            state = .failed
+        } else {
+            lastTapUpTime = 0
+            state = .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        if state == .began || state == .changed {
+            state = .cancelled
+        } else {
+            state = .failed
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        // Intentionally preserve `lastTapUpTime` and `lastTapUpPoint` across Tap 1's `.failed` reset.
+        isArmedForDrag = false
+        activeTouch = nil
+        verticalDeltaPoints = 0
+    }
+}
+#endif
 
 private final class CameraPreviewUIView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
@@ -570,12 +812,14 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
     let captureController: EsperCaptureController
     let onHardwareTrigger: () -> Void
     let onFocusTap: (CGPoint) -> Void
+    let onOneHandedZoomBegan: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             captureController: captureController,
             onHardwareTrigger: onHardwareTrigger,
-            onFocusTap: onFocusTap
+            onFocusTap: onFocusTap,
+            onOneHandedZoomBegan: onOneHandedZoomBegan
         )
     }
 
@@ -596,9 +840,19 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
             action: #selector(Coordinator.handleTap(_:))
         )
         tap.require(toFail: pinch)
+        tap.delegate = context.coordinator
         view.addGestureRecognizer(tap)
 
         #if os(iOS)
+        let oneHandedZoom = OneHandedZoomGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleOneHandedZoom(_:))
+        )
+        oneHandedZoom.delegate = context.coordinator
+        oneHandedZoom.isEnabled = captureController.maxZoomFactor > captureController.minZoomFactor + 0.01
+        view.addGestureRecognizer(oneHandedZoom)
+        context.coordinator.oneHandedZoomRecognizer = oneHandedZoom
+
         if #available(iOS 18.0, *) {
             let interaction = AVCaptureEventInteraction { event in
                 if event.phase == .began {
@@ -615,26 +869,53 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
         context.coordinator.captureController = captureController
         context.coordinator.onHardwareTrigger = onHardwareTrigger
         context.coordinator.onFocusTap = onFocusTap
+        context.coordinator.onOneHandedZoomBegan = onOneHandedZoomBegan
+        #if os(iOS)
+        context.coordinator.oneHandedZoomRecognizer?.isEnabled =
+            captureController.maxZoomFactor > captureController.minZoomFactor + 0.01
+        #endif
     }
 
     static func dismantleUIView(_ uiView: CameraPreviewUIView, coordinator: Coordinator) {
         coordinator.captureController.unregisterPreviewLayer(uiView.previewLayer)
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var captureController: EsperCaptureController
         var onHardwareTrigger: () -> Void
         var onFocusTap: (CGPoint) -> Void
+        var onOneHandedZoomBegan: () -> Void
         private var pinchBaseZoom: CGFloat = 1.0
+        #if os(iOS)
+        weak var oneHandedZoomRecognizer: OneHandedZoomGestureRecognizer?
+        private var oneHandedBaseZoom: CGFloat = 1.0
+        private var lastOneHandedZoom: CGFloat = 1.0
+        private let selectionFeedback = UISelectionFeedbackGenerator()
+        #endif
 
         init(
             captureController: EsperCaptureController,
             onHardwareTrigger: @escaping () -> Void,
-            onFocusTap: @escaping (CGPoint) -> Void
+            onFocusTap: @escaping (CGPoint) -> Void,
+            onOneHandedZoomBegan: @escaping () -> Void
         ) {
             self.captureController = captureController
             self.onHardwareTrigger = onHardwareTrigger
             self.onFocusTap = onFocusTap
+            self.onOneHandedZoomBegan = onOneHandedZoomBegan
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            #if os(iOS)
+            if (gestureRecognizer === oneHandedZoomRecognizer && otherGestureRecognizer is UITapGestureRecognizer)
+                || (otherGestureRecognizer === oneHandedZoomRecognizer && gestureRecognizer is UITapGestureRecognizer) {
+                return true
+            }
+            #endif
+            return false
         }
 
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
@@ -653,6 +934,12 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            #if os(iOS)
+            if let zoom = oneHandedZoomRecognizer,
+               zoom.isArmedForDrag || zoom.state == .began || zoom.state == .changed || zoom.state == .ended {
+                return
+            }
+            #endif
             guard gesture.state == .ended,
                   let previewView = gesture.view as? CameraPreviewUIView else { return }
             let viewPoint = gesture.location(in: previewView)
@@ -660,6 +947,43 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
             captureController.focusAndExpose(at: devicePoint)
             onFocusTap(viewPoint)
         }
+
+        #if os(iOS)
+        @objc func handleOneHandedZoom(_ gesture: OneHandedZoomGestureRecognizer) {
+            let minZ = captureController.minZoomFactor
+            let maxZ = captureController.maxZoomFactor
+            guard maxZ > minZ + 0.01 else { return }
+
+            switch gesture.state {
+            case .began:
+                let startZoom = captureController.currentZoomFactor()
+                oneHandedBaseZoom = startZoom
+                lastOneHandedZoom = startZoom
+                selectionFeedback.prepare()
+                onOneHandedZoomBegan()
+            case .changed:
+                let target = EsperZoomMath.exponentialZoom(
+                    baseZoom: oneHandedBaseZoom,
+                    deltaPoints: gesture.verticalDeltaPoints,
+                    pointsPerDoubling: 140.0,
+                    minZoom: minZ,
+                    maxZoom: maxZ
+                )
+                let stops = captureController.availableZoomPills.map(\.factor)
+                if EsperZoomMath.crossedOpticalStop(
+                    previousZoom: lastOneHandedZoom,
+                    newZoom: target,
+                    stops: stops
+                ) != nil {
+                    selectionFeedback.selectionChanged()
+                }
+                lastOneHandedZoom = target
+                captureController.setZoomFactor(target, animated: false)
+            default:
+                break
+            }
+        }
+        #endif
     }
 }
 

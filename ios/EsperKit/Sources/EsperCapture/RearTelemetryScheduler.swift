@@ -362,6 +362,55 @@ public final class RearTelemetryScheduler: @unchecked Sendable {
         return nil
     }
 
+    /// Hysteresis-aware lens pair selector for continuous drag/pinch zoom in Rear Photo Mode.
+    /// Prevents rapid MultiCam session rebuild chatter across the Ultra Wide / Wide (`0.85x–1.0x`)
+    /// and Wide / Telephoto (`tele-0.25x–tele-0.10x`) thresholds.
+    public static func selectLensPairWithHysteresis(
+        zoomFactor: CGFloat,
+        currentPair: EsperLensPairId,
+        teleSwitchDisplayZoom: CGFloat = 3.0,
+        hasUltraWide: Bool,
+        hasWide: Bool,
+        hasTelephoto: Bool
+    ) -> (pairId: EsperLensPairId, primary: LensType, shadow: LensType)? {
+        if hasTelephoto && hasWide {
+            if currentPair == .teleW && zoomFactor >= teleSwitchDisplayZoom - 0.25 {
+                return (.teleW, .telephoto, .wide)
+            }
+            if currentPair != .teleW && zoomFactor >= teleSwitchDisplayZoom - 0.10 {
+                return (.teleW, .telephoto, .wide)
+            }
+        }
+        if hasUltraWide && hasWide {
+            if currentPair == .uwW {
+                if zoomFactor < 1.0 {
+                    return (.uwW, .ultraWide, .wide)
+                }
+                return (.wUw, .wide, .ultraWide)
+            }
+            if currentPair == .wUw {
+                if zoomFactor >= 0.85 {
+                    return (.wUw, .wide, .ultraWide)
+                }
+                return (.uwW, .ultraWide, .wide)
+            }
+        }
+        let mappedZoom: CGFloat
+        if zoomFactor >= teleSwitchDisplayZoom - 0.10 {
+            mappedZoom = 3.0
+        } else if zoomFactor < 0.9 {
+            mappedZoom = 0.5
+        } else {
+            mappedZoom = 1.0
+        }
+        return selectLensPair(
+            zoomFactor: mappedZoom,
+            hasUltraWide: hasUltraWide,
+            hasWide: hasWide,
+            hasTelephoto: hasTelephoto
+        )
+    }
+
     /// Maps user display zoom factor to `zoom_d10` (`5 = 0.5x`, `10 = 1.0x`, `20 = 2.0x`).
     public static func zoomD10(for zoomFactor: CGFloat) -> UInt8 {
         guard zoomFactor.isFinite && zoomFactor > 0 else { return 10 }

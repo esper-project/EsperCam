@@ -3145,4 +3145,193 @@ final class CaptureAndTelemetryTests: XCTestCase {
         isolated.pushFinalizedLeaf0(preFlashLeaf0, hostEndUs: preFlashUs)
         XCTAssertNil(isolated.latestLeaf0Entry(beforeHostUs: 12_600_000, expectedFacing: .back))
     }
+
+    // MARK: - Virtual Video Zoom, Hysteresis, Per-Position Flash & One-Handed Zoom Tests
+
+    func testClampedDeviceZoomMapsVirtualSwitchoverBaseZoom() {
+        // DualWide / Triple virtual camera (`baseZoom = 0.5`, device zoom starts at 1.0 = 0.5×)
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 0.5, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 1.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            2.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 2.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            4.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 3.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            6.0,
+            accuracy: 0.001
+        )
+
+        // Non-integer switchover base (`1 / 2.5 = 0.4`)
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 0.4, baseZoom: 0.4, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 1.0, baseZoom: 0.4, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            2.5,
+            accuracy: 0.001
+        )
+
+        // Upper clamp respects formatMaxZoom
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 8.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 15.0, formatMaxZoom: 6.0),
+            6.0,
+            accuracy: 0.001
+        )
+    }
+
+    func testRearLensPairHysteresisPreventsBoundaryChatter() {
+        // W_UW holds through 0.88x, flips to UW_W below 0.85x.
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 0.88,
+                currentPair: .wUw,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .wUw
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 0.84,
+                currentPair: .wUw,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .uwW
+        )
+
+        // UW_W holds through 0.95x, flips back to W_UW at >= 1.0x.
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 0.95,
+                currentPair: .uwW,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .uwW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.0,
+                currentPair: .uwW,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .wUw
+        )
+
+        // Telephoto hysteresis around 3.0x.
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 2.91,
+                currentPair: .wUw,
+                teleSwitchDisplayZoom: 3.0,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 2.80,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 3.0,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 2.70,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 3.0,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .wUw
+        )
+    }
+
+    func testFlashPreferencesDefaultFrontOffRearAutoAndPersistPerCamera() {
+        var prefs = EsperFlashPreferenceState()
+        XCTAssertEqual(prefs.mode(for: .back), .auto)
+        XCTAssertEqual(prefs.mode(for: .front), .off)
+
+        prefs.set(.on, for: .front)
+        XCTAssertEqual(prefs.mode(for: .back), .auto)
+        XCTAssertEqual(prefs.mode(for: .front), .on)
+
+        prefs.set(.off, for: .back)
+        XCTAssertEqual(prefs.mode(for: .back), .off)
+        XCTAssertEqual(prefs.mode(for: .front), .on)
+
+        let controller = EsperCaptureController()
+        XCTAssertEqual(controller.currentFlashMode(), .auto)
+        controller.switchCamera()
+        XCTAssertEqual(controller.currentFlashMode(), .off)
+        controller.flashMode = .on
+        controller.switchCamera()
+        XCTAssertEqual(controller.currentFlashMode(), .auto)
+        controller.switchCamera()
+        XCTAssertEqual(controller.currentFlashMode(), .on)
+    }
+
+    func testExponentialZoomMathEqualOctaveTravelAndClamping() {
+        let z0 = EsperZoomMath.exponentialZoom(baseZoom: 0.5, deltaPoints: 140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0)
+        let z1 = EsperZoomMath.exponentialZoom(baseZoom: 1.0, deltaPoints: 140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0)
+        let z2 = EsperZoomMath.exponentialZoom(baseZoom: 2.0, deltaPoints: 140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0)
+        XCTAssertEqual(z0, 1.0, accuracy: 0.001)
+        XCTAssertEqual(z1, 2.0, accuracy: 0.001)
+        XCTAssertEqual(z2, 4.0, accuracy: 0.001)
+
+        // Symmetric downward drag halves zoom.
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 2.0, deltaPoints: -140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            1.0,
+            accuracy: 0.001
+        )
+
+        // Bounds and non-finite guards.
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 1.0, deltaPoints: 1000.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            5.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 1.0, deltaPoints: -1000.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            0.5,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 1.5, deltaPoints: .nan, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            1.5,
+            accuracy: 0.001
+        )
+
+        // Optical stop detent detection.
+        let stops: [CGFloat] = [0.5, 1.0, 2.0, 3.0]
+        XCTAssertEqual(EsperZoomMath.crossedOpticalStop(previousZoom: 0.98, newZoom: 1.02, stops: stops), 1.0)
+        XCTAssertEqual(EsperZoomMath.crossedOpticalStop(previousZoom: 2.05, newZoom: 1.98, stops: stops), 2.0)
+        XCTAssertNil(EsperZoomMath.crossedOpticalStop(previousZoom: 1.1, newZoom: 1.5, stops: stops))
+    }
 }
