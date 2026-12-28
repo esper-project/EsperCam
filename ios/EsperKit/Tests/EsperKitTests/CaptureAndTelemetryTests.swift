@@ -3499,4 +3499,23 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertTrue(seBounds.insetBy(dx: -0.01, dy: -0.01).contains(seGeom.sensorRect))
         XCTAssertTrue(seGeom.sensorRect.insetBy(dx: -0.01, dy: -0.01).contains(seGeom.cropRect))
     }
+
+    func testOnboardingPreferencePresentsOnceThenPersists() {
+        let suiteName = "org.esper.test.onboarding.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let pref = EsperOnboardingPreference()
+        XCTAssertFalse(pref.hasCompleted(in: defaults))
+        XCTAssertTrue(pref.shouldPresentAutomatically(in: defaults))
+
+        pref.markCompleted(in: defaults)
+        XCTAssertTrue(pref.hasCompleted(in: defaults))
+        XCTAssertFalse(pref.shouldPresentAutomatically(in: defaults))
+    }
 }

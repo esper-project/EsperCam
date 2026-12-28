@@ -301,6 +301,7 @@ public struct CameraViewfinderView: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 8) {
+                    #if DEBUG
                     Button {
                         showSceneGuidanceDetail = false
                         viewModel.isDeveloperMode.toggle()
@@ -319,9 +320,11 @@ public struct CameraViewfinderView: View {
                                     .strokeBorder(Color.white.opacity(viewModel.isDeveloperMode ? 0.0 : 0.25), lineWidth: 1)
                             )
                     }
+                    #endif
 
                     Button {
-                        viewModel.showInfoSheet = true
+                        showSceneGuidanceDetail = false
+                        viewModel.presentInfoCards()
                     } label: {
                         Image(systemName: "info.circle")
                             .font(.system(size: 18, weight: .semibold))
@@ -329,6 +332,7 @@ public struct CameraViewfinderView: View {
                             .padding(8)
                             .background(.ultraThinMaterial, in: Circle())
                     }
+                    .accessibilityLabel("About Esper")
                 }
             }
 

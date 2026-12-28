@@ -451,6 +451,28 @@ public struct EsperFlashPreferenceState: Equatable, Sendable {
     }
 }
 
+/// Tracks whether the user has completed the one-time first-launch onboarding cards.
+public struct EsperOnboardingPreference: Sendable {
+    public static let defaultsKey = "esperHasSeenOnboardingV1"
+    private let key: String
+
+    public init(key: String = Self.defaultsKey) {
+        self.key = key
+    }
+
+    public func hasCompleted(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: key)
+    }
+
+    public func shouldPresentAutomatically(in defaults: UserDefaults = .standard) -> Bool {
+        !hasCompleted(in: defaults)
+    }
+
+    public func markCompleted(in defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: key)
+    }
+}
+
 /// Pure exponential zoom scaling and optical-stop detent helpers for one-handed camera zoom.
 public enum EsperZoomMath {
     /// Maps a vertical or horizontal drag delta (`deltaPoints`) to an exponential zoom factor so

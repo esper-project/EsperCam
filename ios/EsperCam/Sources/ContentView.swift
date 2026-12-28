@@ -32,7 +32,13 @@ public enum CaptureState: Equatable {
 /// `EsperSecurityManager`, `EsperStorageManager`, and `EsperAlbumService`.
 @MainActor
 public final class CaptureViewModel: ObservableObject {
-    @Published public var permissionState: PermissionState = .checking
+    @Published public var permissionState: PermissionState = .checking {
+        didSet {
+            if permissionState == .granted {
+                scheduleFirstLaunchOnboardingIfNeeded()
+            }
+        }
+    }
     @Published public var captureState: CaptureState = .idle
     @Published public var recordingSeconds: Int = 0
     @Published public var attestationStatus: EsperAttestationStatus = .notEnrolled
@@ -40,6 +46,7 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var showGallery: Bool = false
     @Published public var showMediaPicker: Bool = false
     @Published public var showInfoSheet: Bool = false
+    @Published public private(set) var isOnboardingPresentation: Bool = false
     @Published public var showViewer: Bool = false
     @Published public var isImporting: Bool = false
     @Published public var errorMessage: String?
@@ -64,12 +71,18 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var isAnonymousMode: Bool = false
     @Published public var isDeveloperMode: Bool {
         didSet {
+            #if DEBUG
             UserDefaults.standard.set(isDeveloperMode, forKey: Self.developerModeDefaultsKey)
             if isDeveloperMode {
                 startLiveTelemetryPollingIfNeeded()
             } else {
                 stopLiveTelemetryPolling()
             }
+            #else
+            if isDeveloperMode {
+                isDeveloperMode = false
+            }
+            #endif
         }
     }
 
@@ -80,7 +93,11 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var lastPhotoURL: URL?
     @Published public private(set) var isCapturingPhoto: Bool = false
 
+    #if DEBUG
     private static let developerModeDefaultsKey = "esperDeveloperModeEnabled"
+    #endif
+    private let onboardingPreference = EsperOnboardingPreference()
+    private var onboardingTask: Task<Void, Never>?
     private var liveTelemetryTask: Task<Void, Never>?
     private var isEvaluatingLiveTelemetry: Bool = false
 
@@ -128,15 +145,14 @@ public final class CaptureViewModel: ObservableObject {
 
     public init() {
         #if DEBUG
-        let defaultDevMode = true
-        #else
-        let defaultDevMode = false
-        #endif
         if UserDefaults.standard.object(forKey: Self.developerModeDefaultsKey) != nil {
             self.isDeveloperMode = UserDefaults.standard.bool(forKey: Self.developerModeDefaultsKey)
         } else {
-            self.isDeveloperMode = defaultDevMode
+            self.isDeveloperMode = true
         }
+        #else
+        self.isDeveloperMode = false
+        #endif
 
         checkHardwareSecurity()
 
@@ -247,6 +263,45 @@ public final class CaptureViewModel: ObservableObject {
         }
         healthWatchdogTask?.cancel()
         recoveryTask?.cancel()
+        onboardingTask?.cancel()
+    }
+
+    public func presentInfoCards() {
+        onboardingTask?.cancel()
+        onboardingTask = nil
+        onboardingPreference.markCompleted()
+        isOnboardingPresentation = false
+        showInfoSheet = true
+    }
+
+    public func dismissInfoCards() {
+        onboardingTask?.cancel()
+        onboardingTask = nil
+        if isOnboardingPresentation {
+            onboardingPreference.markCompleted()
+        }
+        isOnboardingPresentation = false
+        showInfoSheet = false
+    }
+
+    private func scheduleFirstLaunchOnboardingIfNeeded() {
+        guard onboardingPreference.shouldPresentAutomatically(),
+              !showInfoSheet,
+              onboardingTask == nil else {
+            return
+        }
+        onboardingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.onboardingTask = nil
+            guard self.permissionState == .granted,
+                  self.onboardingPreference.shouldPresentAutomatically(),
+                  !self.showInfoSheet else {
+                return
+            }
+            self.isOnboardingPresentation = true
+            self.showInfoSheet = true
+        }
     }
 
     private func checkHardwareSecurity() {
@@ -1176,50 +1231,66 @@ private struct PermissionDeniedView: View {
 
 struct ContentView: View {
     @StateObject private var viewModel = CaptureViewModel()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            switch viewModel.permissionState {
-            case .checking:
-                ZStack {
-                    Color.black.ignoresSafeArea()
-                    ProgressView("Initializing Esper...")
-                        .tint(.white)
-                        .foregroundColor(.white)
+        ZStack {
+            Group {
+                switch viewModel.permissionState {
+                case .checking:
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        ProgressView("Initializing Esper...")
+                            .tint(.white)
+                            .foregroundColor(.white)
+                    }
+                case .notDetermined:
+                    PermissionsPromptView(
+                        onRequest: { Task { await viewModel.requestPermissions() } },
+                        onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                    )
+                case .denied(let camera, let audio):
+                    PermissionDeniedView(
+                        cameraDenied: camera,
+                        audioDenied: audio,
+                        onOpenSettings: { viewModel.openSettings() },
+                        onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                    )
+                case .granted:
+                    CameraViewfinderView(
+                        viewModel: viewModel,
+                        captureController: viewModel.captureController,
+                        albumService: viewModel.albumService
+                    )
                 }
-            case .notDetermined:
-                PermissionsPromptView(
-                    onRequest: { Task { await viewModel.requestPermissions() } },
-                    onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+            }
+
+            if viewModel.showInfoSheet {
+                EsperGuideCardOverlay(
+                    isOnboarding: viewModel.isOnboardingPresentation,
+                    showDeveloperFooter: viewModel.isDeveloperMode && !viewModel.isOnboardingPresentation,
+                    attestationStatusLabel: viewModel.attestationStatus.displayLabel,
+                    onReenrollAppAttest: viewModel.isSimulator ? nil : {
+                        Task { await viewModel.reenrollAppAttest() }
+                    },
+                    onDismiss: {
+                        viewModel.dismissInfoCards()
+                    }
                 )
-            case .denied(let camera, let audio):
-                PermissionDeniedView(
-                    cameraDenied: camera,
-                    audioDenied: audio,
-                    onOpenSettings: { viewModel.openSettings() },
-                    onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .scale(scale: 0.94))
                 )
-            case .granted:
-                CameraViewfinderView(
-                    viewModel: viewModel,
-                    captureController: viewModel.captureController,
-                    albumService: viewModel.albumService
-                )
+                .zIndex(10)
             }
         }
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.84),
+            value: viewModel.showInfoSheet
+        )
         .task {
             await viewModel.checkPermissions()
-        }
-        .sheet(isPresented: $viewModel.showInfoSheet) {
-            EsperInfoSheet(
-                isDeveloperMode: $viewModel.isDeveloperMode,
-                attestationStatusLabel: viewModel.attestationStatus.displayLabel,
-                onReenrollAppAttest: viewModel.isSimulator ? nil : {
-                    Task { await viewModel.reenrollAppAttest() }
-                }
-            ) {
-                viewModel.showInfoSheet = false
-            }
         }
         .sheet(
             isPresented: $viewModel.showMediaPicker,
