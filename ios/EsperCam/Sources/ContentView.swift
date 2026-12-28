@@ -630,17 +630,8 @@ public final class CaptureViewModel: ObservableObject {
                 )
             }
 
-            let report = await EsperCore.verify(
-                at: paths.finalizedURL,
-                allowTestRoots: isSimulator || allowDevTestRoots,
-                verifyRedacted: true
-            )
-            self.viewerMediaURL = paths.finalizedURL
-            self.viewerAssetLocalId = savedAssetId
-            self.viewerReport = report
             self.captureState = .idle
             self.healthMonitor.setRecording(false)
-            self.showViewer = true
         } catch {
             if paths.isProfile2 {
                 EsperEphemeralKeyStore.destroyKey(sessionId: paths.sessionId)

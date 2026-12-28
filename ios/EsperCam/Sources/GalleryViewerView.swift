@@ -182,6 +182,10 @@ public struct AssetFullScreenViewer: View {
     @State private var showShareSheet: Bool = false
     @State private var sharePackage: PreparedSharePackage? = nil
     @State private var isPreparingShare: Bool = false
+    @State private var isSavingToPhotos: Bool = false
+    @State private var hasSavedToPhotos: Bool = false
+    @State private var saveErrorAlertMessage: String? = nil
+    @State private var showPhotosPermissionAlert: Bool = false
     @State private var errorMessage: String?
 
     public init(
@@ -214,6 +218,10 @@ public struct AssetFullScreenViewer: View {
             return ext == "jpg" || ext == "jpeg"
         }
         return asset?.mediaType == .image
+    }
+
+    private var showSaveButton: Bool {
+        asset == nil && initialAssetLocalId == nil
     }
 
     private var summary: EsperVerificationSummary? {
@@ -321,7 +329,7 @@ public struct AssetFullScreenViewer: View {
                 }
 
                 // Bottom Action Bar
-                HStack(spacing: 28) {
+                HStack(spacing: 22) {
                     Button {
                         prepareAndPresentShare()
                     } label: {
@@ -339,6 +347,29 @@ public struct AssetFullScreenViewer: View {
                         }
                     }
                     .disabled(mediaURL == nil || isPreparingShare)
+
+                    if showSaveButton {
+                        Button {
+                            saveImportedMediaToPhotos()
+                        } label: {
+                            VStack(spacing: 4) {
+                                if isSavingToPhotos {
+                                    ProgressView()
+                                        .tint(.white)
+                                        .frame(height: 22)
+                                } else {
+                                    Image(systemName: hasSavedToPhotos ? "checkmark.circle.fill" : "square.and.arrow.down")
+                                        .font(.title3)
+                                        .foregroundColor(hasSavedToPhotos ? .green : .white)
+                                }
+                                Text(hasSavedToPhotos ? "Saved" : (isSavingToPhotos ? "Saving" : "Save"))
+                                    .font(.caption2)
+                                    .foregroundColor(hasSavedToPhotos ? .green : .white)
+                            }
+                        }
+                        .disabled(mediaURL == nil || isSavingToPhotos || hasSavedToPhotos)
+                        .accessibilityLabel(hasSavedToPhotos ? "Saved to Photos" : "Save to Photos")
+                    }
 
                     if isPhoto {
                         Button {
@@ -380,7 +411,7 @@ public struct AssetFullScreenViewer: View {
                     .disabled(report == nil)
                 }
                 .foregroundColor(.white)
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 22)
                 .padding(.vertical, 12)
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(.bottom, 12)
@@ -460,6 +491,65 @@ public struct AssetFullScreenViewer: View {
                         cleanupSharePackage()
                     }
                 )
+            }
+        }
+        .alert("Photos Access Needed", isPresented: $showPhotosPermissionAlert) {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Allow Photos access in iPhone Settings to save this file to your Esper album.")
+        }
+        .alert(
+            "Save Failed",
+            isPresented: Binding(
+                get: { saveErrorAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        saveErrorAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(saveErrorAlertMessage ?? "")
+        }
+    }
+
+    private func saveImportedMediaToPhotos() {
+        guard !isSavingToPhotos, !hasSavedToPhotos, let sourceURL = mediaURL else { return }
+        isSavingToPhotos = true
+        let photoFlag = isPhoto
+        let storage = storageManager
+        let album = albumService
+
+        Task { @MainActor in
+            do {
+                let savedId: String
+                if photoFlag {
+                    savedId = try await album.savePhoto(fileURL: sourceURL)
+                } else {
+                    let masterURL = try await Task.detached(priority: .userInitiated) {
+                        try storage.storeVideoMaster(from: sourceURL)
+                    }.value
+                    savedId = try await album.saveVideo(fileURL: masterURL)
+                    storage.registerMaster(masterURL: masterURL, sessionId: nil, assetLocalId: savedId)
+                }
+                resolvedAssetLocalId = savedId
+                hasSavedToPhotos = true
+                isSavingToPhotos = false
+                let feedback = UINotificationFeedbackGenerator()
+                feedback.notificationOccurred(.success)
+            } catch EsperAlbumError.permissionDenied {
+                isSavingToPhotos = false
+                showPhotosPermissionAlert = true
+            } catch {
+                isSavingToPhotos = false
+                saveErrorAlertMessage = error.localizedDescription
             }
         }
     }

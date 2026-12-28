@@ -55,27 +55,14 @@ public final class EsperAlbumService: ObservableObject {
         return false
     }
 
-    /// Saves signed JPEG `Data` directly to the `Esper` album in `PHPhotoLibrary`.
-    ///
-    /// **CRITICAL Detail #4 (Raw Photo Save):** Writes the final signed bytes to a temporary `.jpg` file
-    /// and imports via `PHAssetCreationRequest.addResource(with: .photo, fileURL:options:)` with
-    /// `uniformTypeIdentifier = UTType.jpeg.identifier` and `shouldMoveFile = false`.
-    /// On iOS, `addResource(with: .photo, data:options:)` re-encodes JPEGs (even when `UTType.jpeg` is set)
-    /// and strips `APP11` JUMBF segments; `fileURL:` preserves the signed JPEG byte-for-byte.
+    /// Saves a signed JPEG file URL directly to the `Esper` album in `PHPhotoLibrary`
+    /// using `fileURL:` + `UTType.jpeg` so `APP11` JUMBF segments are preserved byte-for-byte.
     @discardableResult
-    public func savePhoto(signedData: Data) async throws -> String {
+    public func savePhoto(fileURL: URL) async throws -> String {
         guard await ensureAuthorization() else {
             throw EsperAlbumError.permissionDenied
         }
         let album = try await ensureEsperAlbum()
-
-        let tempDir = try Self.prepareProtectedImportDirectory()
-        let tempURL = tempDir.appendingPathComponent("save_\(UUID().uuidString).jpg")
-        try signedData.write(to: tempURL, options: .atomic)
-        EsperStorageManager.applySensitiveStorageAttributes(to: tempURL)
-        defer {
-            try? FileManager.default.removeItem(at: tempURL)
-        }
 
         var createdLocalId: String?
         try await PHPhotoLibrary.shared().performChanges {
@@ -84,7 +71,7 @@ public final class EsperAlbumService: ObservableObject {
             options.originalFilename = "Esper_\(Int(Date().timeIntervalSince1970)).jpg"
             options.uniformTypeIdentifier = UTType.jpeg.identifier
             options.shouldMoveFile = false
-            creationRequest.addResource(with: .photo, fileURL: tempURL, options: options)
+            creationRequest.addResource(with: .photo, fileURL: fileURL, options: options)
 
             if let placeholder = creationRequest.placeholderForCreatedAsset {
                 createdLocalId = placeholder.localIdentifier
@@ -102,6 +89,23 @@ public final class EsperAlbumService: ObservableObject {
         return localId
     }
 
+    /// Saves signed JPEG `Data` directly to the `Esper` album in `PHPhotoLibrary`.
+    ///
+    /// **CRITICAL Detail #4 (Raw Photo Save):** Writes the final signed bytes to a temporary `.jpg` file
+    /// and imports via `savePhoto(fileURL:)`. On iOS, `addResource(with: .photo, data:options:)`
+    /// re-encodes JPEGs (even when `UTType.jpeg` is set) and strips `APP11` JUMBF segments.
+    @discardableResult
+    public func savePhoto(signedData: Data) async throws -> String {
+        let tempDir = try Self.prepareProtectedImportDirectory()
+        let tempURL = tempDir.appendingPathComponent("save_\(UUID().uuidString).jpg")
+        try signedData.write(to: tempURL, options: .atomic)
+        EsperStorageManager.applySensitiveStorageAttributes(to: tempURL)
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        return try await savePhoto(fileURL: tempURL)
+    }
+
     /// Saves a sealed MP4 video file URL to the `Esper` album in `PHPhotoLibrary`.
     /// Preserves the sealed fMP4 container verbatim and never falls back to an unsealed or flattened copy.
     @discardableResult
@@ -113,6 +117,7 @@ public final class EsperAlbumService: ObservableObject {
 
         let localId = try await performSaveVideoChange(fileURL: fileURL, album: album)
         await refreshAlbum()
+        savedPhotoPulseToken &+= 1
         return localId
     }
 
@@ -122,6 +127,7 @@ public final class EsperAlbumService: ObservableObject {
             let creationRequest = PHAssetCreationRequest.forAsset()
             let options = PHAssetResourceCreationOptions()
             options.shouldMoveFile = false
+            options.uniformTypeIdentifier = UTType.mpeg4Movie.identifier
             options.originalFilename = "Esper_\(Int(Date().timeIntervalSince1970)).mp4"
             creationRequest.addResource(with: .video, fileURL: fileURL, options: options)
 

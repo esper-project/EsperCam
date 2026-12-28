@@ -3780,4 +3780,31 @@ final class CaptureAndTelemetryTests: XCTestCase {
             XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
         }
     }
+
+    func testStoreVideoMasterPersistsSealedFileAndResolvesByAssetLocalId() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_video_master_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storage = EsperStorageManager(baseURL: tempDir.appendingPathComponent("Sessions", isDirectory: true))
+        let srcURL = tempDir.appendingPathComponent("incoming.mp4")
+
+        // Minimal ISO BMFF bytes containing an ftyp box followed by a moof box.
+        var mp4Bytes = Data()
+        mp4Bytes.append(contentsOf: [0x00, 0x00, 0x00, 0x10]) // size 16
+        mp4Bytes.append(Data("ftypisom".utf8))
+        mp4Bytes.append(contentsOf: [0x00, 0x00, 0x02, 0x00])
+        mp4Bytes.append(contentsOf: [0x00, 0x00, 0x00, 0x0C]) // size 12
+        mp4Bytes.append(Data("moof".utf8))
+        mp4Bytes.append(contentsOf: [0x01, 0x02, 0x03, 0x04])
+        try mp4Bytes.write(to: srcURL)
+
+        let masterURL = try storage.storeVideoMaster(from: srcURL)
+        storage.registerMaster(masterURL: masterURL, sessionId: nil, assetLocalId: "test-video-asset")
+
+        let resolved = storage.resolveMasterURL(for: nil, assetLocalId: "test-video-asset")
+        XCTAssertEqual(resolved, masterURL)
+        XCTAssertEqual(try Data(contentsOf: masterURL), mp4Bytes)
+    }
 }

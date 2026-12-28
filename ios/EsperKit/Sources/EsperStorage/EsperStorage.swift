@@ -506,6 +506,21 @@ public final class EsperStorageManager: @unchecked Sendable {
         return url
     }
 
+    /// Stores a sealed video master copy in `EsperStorage` (`Sessions/Videos/<id>.mp4`)
+    /// so an imported `.mp4` retains its intact fMP4 `moof` + `uuid` boxes even if Apple Photos remuxes its copy.
+    public func storeVideoMaster(from sourceURL: URL, id: UUID = UUID()) throws -> URL {
+        let videosDir = baseURL.appendingPathComponent("Videos", isDirectory: true)
+        try FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
+        Self.applySensitiveStorageAttributes(to: videosDir)
+        let destination = videosDir.appendingPathComponent("\(id.uuidString).mp4")
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: sourceURL, to: destination)
+        Self.applySensitiveStorageAttributes(to: destination)
+        return destination
+    }
+
     /// Waits up to `timeout` seconds (default `1.5s`) for a `T_max` receipt for `manifestDigest`.
     /// If obtained, attaches it immediately to `masterURL` via `EsperCore.attachTmaxReceipt` and returns `true`.
     /// If offline or timed out, enqueues `(assetLocalId, masterURL, manifestDigest)` in the persistent
