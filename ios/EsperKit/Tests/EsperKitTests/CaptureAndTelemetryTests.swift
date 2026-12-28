@@ -3334,4 +3334,112 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(EsperZoomMath.crossedOpticalStop(previousZoom: 2.05, newZoom: 1.98, stops: stops), 2.0)
         XCTAssertNil(EsperZoomMath.crossedOpticalStop(previousZoom: 1.1, newZoom: 1.5, stops: stops))
     }
+
+    func testViewfinderFrameGeometryMatchesCropJpegAspectRatios() {
+        let iphone15 = CGSize(width: 393, height: 852)
+
+        // Rear 9:16 sensor on iPhone 15
+        let rear16x9 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .sixteenNine,
+            captureMode: .photo
+        )
+        XCTAssertFalse(rear16x9.isCropped)
+        XCTAssertEqual(rear16x9.cropRect, rear16x9.sensorRect)
+        XCTAssertEqual(rear16x9.sensorRect.width, 393, accuracy: 0.01)
+
+        let rear4x3 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .fourThree,
+            captureMode: .photo
+        )
+        XCTAssertTrue(rear4x3.isCropped)
+        XCTAssertEqual(rear4x3.cropRect.width, 393, accuracy: 0.01)
+        XCTAssertEqual(rear4x3.cropRect.height, 524, accuracy: 0.01)
+        XCTAssertEqual(rear4x3.cropRect.width / rear4x3.cropRect.height, 3.0 / 4.0, accuracy: 0.001)
+        XCTAssertEqual(rear4x3.cropRect.midY, rear4x3.sensorRect.midY, accuracy: 0.01)
+
+        let rear1x1 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .oneOne,
+            captureMode: .photo
+        )
+        XCTAssertTrue(rear1x1.isCropped)
+        XCTAssertEqual(rear1x1.cropRect.width, 393, accuracy: 0.01)
+        XCTAssertEqual(rear1x1.cropRect.height, 393, accuracy: 0.01)
+        XCTAssertEqual(rear1x1.cropRect.midY, rear1x1.sensorRect.midY, accuracy: 0.01)
+
+        // Video mode ignores photo aspect ratio mask.
+        let rearVideo = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .oneOne,
+            captureMode: .video
+        )
+        XCTAssertFalse(rearVideo.isCropped)
+        XCTAssertEqual(rearVideo.cropRect, rearVideo.sensorRect)
+
+        // Front 3:4 sensor on iPhone 15: 4:3 fills, 16:9 crops left/right symmetrically!
+        let front4x3 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 3.0 / 4.0,
+            targetAspectRatio: .fourThree,
+            captureMode: .photo
+        )
+        XCTAssertFalse(front4x3.isCropped)
+        XCTAssertEqual(front4x3.cropRect, front4x3.sensorRect)
+
+        let front1x1 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 3.0 / 4.0,
+            targetAspectRatio: .oneOne,
+            captureMode: .photo
+        )
+        XCTAssertTrue(front1x1.isCropped)
+        XCTAssertEqual(front1x1.cropRect.width, 393, accuracy: 0.01)
+        XCTAssertEqual(front1x1.cropRect.height, 393, accuracy: 0.01)
+
+        let front16x9 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 3.0 / 4.0,
+            targetAspectRatio: .sixteenNine,
+            captureMode: .photo
+        )
+        XCTAssertTrue(front16x9.isCropped)
+        XCTAssertEqual(front16x9.cropRect.height, 524, accuracy: 0.01)
+        XCTAssertEqual(front16x9.cropRect.width, 524 * (9.0 / 16.0), accuracy: 0.01)
+        XCTAssertEqual(front16x9.cropRect.minX, (393 - 524 * (9.0 / 16.0)) * 0.5, accuracy: 0.01)
+        XCTAssertEqual(front16x9.cropRect.midX, front16x9.sensorRect.midX, accuracy: 0.01)
+
+        // Small screen iPhone SE stays strictly inside container bounds.
+        let iphoneSE = CGSize(width: 375, height: 667)
+        let seGeom = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphoneSE,
+            topChromeHeight: 74,
+            bottomDeckHeight: 148,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .fourThree,
+            captureMode: .photo
+        )
+        let seBounds = CGRect(origin: .zero, size: iphoneSE)
+        XCTAssertTrue(seBounds.insetBy(dx: -0.01, dy: -0.01).contains(seGeom.sensorRect))
+        XCTAssertTrue(seGeom.sensorRect.insetBy(dx: -0.01, dy: -0.01).contains(seGeom.cropRect))
+    }
 }

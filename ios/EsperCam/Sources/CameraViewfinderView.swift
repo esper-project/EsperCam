@@ -40,57 +40,82 @@ public struct CameraViewfinderView: View {
     }
 
     public var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { safeProxy in
+            let topChromeHeight = safeProxy.safeAreaInsets.top + 54
+            let bottomDeckHeight = safeProxy.safeAreaInsets.bottom + 148
 
-            // Live Camera Preview (or Simulator Viewfinder)
-            Group {
-                if viewModel.shouldUseSimulatorFeed {
-                    SimulatorViewfinder(
-                        isRecording: viewModel.captureState == .recording,
-                        recordingSeconds: viewModel.recordingSeconds,
-                        aspectRatio: captureController.aspectRatio
+            ZStack {
+                // Full-screen stage: preview layer, aspect-ratio veil, and focus reticle share
+                // the exact physical screen coordinate space (0..fullW x 0..fullH).
+                GeometryReader { fullProxy in
+                    let frameGeom = EsperViewfinderFrameGeometry.compute(
+                        containerSize: fullProxy.size,
+                        topChromeHeight: topChromeHeight,
+                        bottomDeckHeight: bottomDeckHeight,
+                        sensorAspectRatio: captureController.activePreviewAspectRatio,
+                        targetAspectRatio: captureController.aspectRatio,
+                        captureMode: captureController.captureMode
                     )
-                } else {
-                    CameraPreviewRepresentable(
-                        captureController: captureController,
-                        onHardwareTrigger: {
-                            handleHardwareTrigger()
-                        },
-                        onFocusTap: { viewPoint in
-                            showSceneGuidanceDetail = false
-                            showFocusReticle(at: viewPoint)
-                        },
-                        onOneHandedZoomBegan: {
-                            showSceneGuidanceDetail = false
-                            dismissFocusReticleImmediately()
+
+                    ZStack {
+                        Color.black
+
+                        if viewModel.shouldUseSimulatorFeed {
+                            SimulatorViewfinder(
+                                isRecording: viewModel.captureState == .recording,
+                                recordingSeconds: viewModel.recordingSeconds,
+                                aspectRatio: captureController.aspectRatio
+                            )
+                            .frame(width: max(0, frameGeom.sensorRect.width), height: max(0, frameGeom.sensorRect.height))
+                            .position(x: frameGeom.sensorRect.midX, y: frameGeom.sensorRect.midY)
+                        } else {
+                            CameraPreviewRepresentable(
+                                captureController: captureController,
+                                sensorRect: frameGeom.sensorRect,
+                                cropRect: frameGeom.cropRect,
+                                onHardwareTrigger: {
+                                    handleHardwareTrigger()
+                                },
+                                onFocusTap: { viewPoint in
+                                    showSceneGuidanceDetail = false
+                                    showFocusReticle(at: viewPoint)
+                                },
+                                onOneHandedZoomBegan: {
+                                    showSceneGuidanceDetail = false
+                                    dismissFocusReticleImmediately()
+                                }
+                            )
                         }
-                    )
+
+                        AspectRatioMaskOverlay(
+                            cropRect: frameGeom.cropRect,
+                            isCropped: frameGeom.isCropped
+                        )
+
+                        if let pt = focusReticlePoint {
+                            RoundedRectangle(cornerRadius: 4)
+                                .strokeBorder(Color.yellow, lineWidth: 1.5)
+                                .frame(width: 68, height: 68)
+                                .scaleEffect(focusReticleScale)
+                                .position(pt)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: fullProxy.size.width, height: fullProxy.size.height)
                 }
-            }
-            .ignoresSafeArea()
+                .ignoresSafeArea()
 
-            if let pt = focusReticlePoint {
-                RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(Color.yellow, lineWidth: 1.5)
-                    .frame(width: 68, height: 68)
-                    .scaleEffect(focusReticleScale)
-                    .position(pt)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            }
+                if captureController.isFlippingCamera {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .overlay(Color.black.opacity(0.35))
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
 
-            if captureController.isFlippingCamera {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Color.black.opacity(0.35))
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-
-            // Viewfinder HUD & Controls Overlay
-            VStack(spacing: 0) {
+                // Viewfinder HUD & Controls Overlay (safe-area aware)
+                VStack(spacing: 0) {
                 topBar
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
@@ -222,6 +247,7 @@ public struct CameraViewfinderView: View {
         .animation(.easeInOut(duration: 0.16), value: captureController.isFlippingCamera)
         .animation(.easeInOut(duration: 0.1), value: captureController.screenFlashActive)
         .statusBarHidden(true)
+        }
     }
 
     // MARK: - Top Bar
@@ -800,16 +826,92 @@ private final class OneHandedZoomGestureRecognizer: UIGestureRecognizer {
 }
 #endif
 
+// MARK: - Aspect Ratio Semi-Opaque Mask Overlay
+
+private struct AspectRatioCutoutShape: Shape {
+    var cropRect: CGRect
+
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>> {
+        get {
+            AnimatablePair(
+                AnimatablePair(cropRect.minX, cropRect.minY),
+                AnimatablePair(cropRect.width, cropRect.height)
+            )
+        }
+        set {
+            cropRect = CGRect(
+                x: newValue.first.first,
+                y: newValue.first.second,
+                width: max(0, newValue.second.first),
+                height: max(0, newValue.second.second)
+            )
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(rect)
+        if cropRect.width > 0 && cropRect.height > 0 {
+            path.addRect(cropRect)
+        }
+        return path
+    }
+}
+
+private struct AspectRatioMaskOverlay: View {
+    let cropRect: CGRect
+    let isCropped: Bool
+
+    var body: some View {
+        AspectRatioCutoutShape(cropRect: cropRect)
+            .fill(Color.black.opacity(isCropped ? 0.80 : 0.0), style: FillStyle(eoFill: true))
+            .allowsHitTesting(false)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: cropRect)
+            .animation(.easeInOut(duration: 0.2), value: isCropped)
+    }
+}
+
 private final class CameraPreviewUIView: UIView {
-    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        // swiftlint:disable:next force_cast
-        layer as! AVCaptureVideoPreviewLayer
+    let previewLayer = AVCaptureVideoPreviewLayer()
+    var sensorFrame: CGRect = .zero {
+        didSet {
+            updatePreviewLayerFrame()
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        previewLayer.videoGravity = .resizeAspectFill
+        layer.addSublayer(previewLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        backgroundColor = .black
+        previewLayer.videoGravity = .resizeAspectFill
+        layer.addSublayer(previewLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updatePreviewLayerFrame()
+    }
+
+    private func updatePreviewLayerFrame() {
+        let target = (sensorFrame.width > 1 && sensorFrame.height > 1) ? sensorFrame : bounds
+        guard previewLayer.frame != target else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewLayer.frame = target
+        CATransaction.commit()
     }
 }
 
 private struct CameraPreviewRepresentable: UIViewRepresentable {
     let captureController: EsperCaptureController
+    let sensorRect: CGRect
+    let cropRect: CGRect
     let onHardwareTrigger: () -> Void
     let onFocusTap: (CGPoint) -> Void
     let onOneHandedZoomBegan: () -> Void
@@ -817,6 +919,7 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             captureController: captureController,
+            cropRect: cropRect,
             onHardwareTrigger: onHardwareTrigger,
             onFocusTap: onFocusTap,
             onOneHandedZoomBegan: onOneHandedZoomBegan
@@ -825,8 +928,7 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> CameraPreviewUIView {
         let view = CameraPreviewUIView()
-        view.backgroundColor = .black
-        view.previewLayer.videoGravity = .resizeAspectFill
+        view.sensorFrame = sensorRect
         captureController.registerPreviewLayer(view.previewLayer)
 
         let pinch = UIPinchGestureRecognizer(
@@ -866,7 +968,9 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: CameraPreviewUIView, context: Context) {
+        uiView.sensorFrame = sensorRect
         context.coordinator.captureController = captureController
+        context.coordinator.cropRect = cropRect
         context.coordinator.onHardwareTrigger = onHardwareTrigger
         context.coordinator.onFocusTap = onFocusTap
         context.coordinator.onOneHandedZoomBegan = onOneHandedZoomBegan
@@ -882,6 +986,7 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var captureController: EsperCaptureController
+        var cropRect: CGRect
         var onHardwareTrigger: () -> Void
         var onFocusTap: (CGPoint) -> Void
         var onOneHandedZoomBegan: () -> Void
@@ -895,11 +1000,13 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
 
         init(
             captureController: EsperCaptureController,
+            cropRect: CGRect,
             onHardwareTrigger: @escaping () -> Void,
             onFocusTap: @escaping (CGPoint) -> Void,
             onOneHandedZoomBegan: @escaping () -> Void
         ) {
             self.captureController = captureController
+            self.cropRect = cropRect
             self.onHardwareTrigger = onHardwareTrigger
             self.onFocusTap = onFocusTap
             self.onOneHandedZoomBegan = onOneHandedZoomBegan
@@ -943,7 +1050,11 @@ private struct CameraPreviewRepresentable: UIViewRepresentable {
             guard gesture.state == .ended,
                   let previewView = gesture.view as? CameraPreviewUIView else { return }
             let viewPoint = gesture.location(in: previewView)
-            let devicePoint = previewView.previewLayer.captureDevicePointConverted(fromLayerPoint: viewPoint)
+            if cropRect.width > 1, cropRect.height > 1, !cropRect.contains(viewPoint) {
+                return
+            }
+            let layerPoint = previewView.previewLayer.convert(viewPoint, from: previewView.layer)
+            let devicePoint = previewView.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
             captureController.focusAndExpose(at: devicePoint)
             onFocusTap(viewPoint)
         }

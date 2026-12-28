@@ -496,6 +496,84 @@ public enum EsperZoomMath {
     }
 }
 
+/// Pure full-screen viewfinder sensor and center-crop geometry matching `cropJpegToAspectRatio`.
+public struct EsperViewfinderFrameGeometry: Equatable, Sendable {
+    public let sensorRect: CGRect
+    public let cropRect: CGRect
+
+    public init(sensorRect: CGRect, cropRect: CGRect) {
+        self.sensorRect = sensorRect
+        self.cropRect = cropRect
+    }
+
+    public var isCropped: Bool {
+        abs(cropRect.width - sensorRect.width) > 1.0 || abs(cropRect.height - sensorRect.height) > 1.0
+    }
+
+    /// Computes pixel-aligned `sensorRect` (edge-to-edge width, optically centered between chrome)
+    /// and `cropRect` (exact center-crop matching `EsperCaptureController.cropJpegToAspectRatio`).
+    /// `sensorAspectRatio` is portrait `width / height` (e.g., `9/16` for 1080p Rear, `3/4` for 4:3 Front).
+    public static func compute(
+        containerSize: CGSize,
+        topChromeHeight: CGFloat,
+        bottomDeckHeight: CGFloat,
+        sensorAspectRatio: CGFloat,
+        targetAspectRatio: EsperAspectRatio,
+        captureMode: EsperCaptureMode
+    ) -> EsperViewfinderFrameGeometry {
+        guard containerSize.width > 0, containerSize.height > 0 else {
+            return EsperViewfinderFrameGeometry(sensorRect: .zero, cropRect: .zero)
+        }
+        let safeSensorRatio: CGFloat = (sensorAspectRatio.isFinite && sensorAspectRatio > 0.1 && sensorAspectRatio < 10.0)
+            ? sensorAspectRatio
+            : (9.0 / 16.0)
+
+        var sensorW = containerSize.width
+        var sensorH = sensorW / safeSensorRatio
+        if sensorH > containerSize.height {
+            sensorH = containerSize.height
+            sensorW = sensorH * safeSensorRatio
+        }
+
+        let safeTop = max(0, min(containerSize.height, topChromeHeight))
+        let safeBottom = max(0, min(containerSize.height - safeTop, bottomDeckHeight))
+        let openTop = safeTop
+        let openBottom = max(openTop, containerSize.height - safeBottom)
+        let idealCenterY = (openTop + openBottom) * 0.5
+        let minY = max(0.0, min(containerSize.height - sensorH, idealCenterY - sensorH * 0.5))
+        let minX = (containerSize.width - sensorW) * 0.5
+        let sensorRect = CGRect(x: minX, y: minY, width: sensorW, height: sensorH)
+
+        let cropRect: CGRect
+        if captureMode == .video {
+            cropRect = sensorRect
+        } else {
+            let targetRatio = 1.0 / targetAspectRatio.landscapeRatio
+            let currentRatio = sensorRect.width / sensorRect.height
+            if abs(currentRatio - targetRatio) < 0.01 {
+                cropRect = sensorRect
+            } else if currentRatio > targetRatio {
+                let newWidth = sensorRect.height * targetRatio
+                cropRect = CGRect(
+                    x: sensorRect.minX + (sensorRect.width - newWidth) * 0.5,
+                    y: sensorRect.minY,
+                    width: newWidth,
+                    height: sensorRect.height
+                )
+            } else {
+                let newHeight = sensorRect.width / targetRatio
+                cropRect = CGRect(
+                    x: sensorRect.minX,
+                    y: sensorRect.minY + (sensorRect.height - newHeight) * 0.5,
+                    width: sensorRect.width,
+                    height: newHeight
+                )
+            }
+        }
+        return EsperViewfinderFrameGeometry(sensorRect: sensorRect, cropRect: cropRect)
+    }
+}
+
 /// Lock-protected first-write-wins storage for Wide `1x` factory `inverseLUT` probing.
 internal final class WideLutProbeStorage: @unchecked Sendable {
     private let lock = NSLock()
@@ -576,6 +654,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         var hardwareCost: Float
         let baseZoom: CGFloat
         let teleDisplayFactor: CGFloat
+        var previewAspectRatio: CGFloat = 9.0 / 16.0
         let zoomPills: [EsperZoomPill]
         let extrinsics: EsperL1Extrinsics
         var primaryGdcEnabled: Bool = false
@@ -709,6 +788,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     @Published public private(set) var activeLensPair: EsperLensPairId = .wUw
     @Published public private(set) var isMultiCamActive: Bool = false
     @Published public private(set) var activeZoomFactor: CGFloat = 1.0
+    @Published public private(set) var activePreviewAspectRatio: CGFloat = 9.0 / 16.0
     @Published public private(set) var minZoomFactor: CGFloat = 1.0
     @Published public private(set) var maxZoomFactor: CGFloat = 5.0
     @Published public private(set) var availableZoomPills: [EsperZoomPill] = [
@@ -1170,12 +1250,14 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                                 shadowConnection: sConn
                             )
                             let updatedCost = multi.hardwareCost
+                            let updatedRatio = Self.portraitAspectRatio(for: pDev)
                             self.stateLock.lock()
                             self.internalHardwareCost = updatedCost
                             self.stateLock.unlock()
                             DispatchQueue.main.async {
                                 guard self.previewSession === multi else { return }
                                 self.lastHardwareCost = updatedCost
+                                self.activePreviewAspectRatio = updatedRatio
                             }
                         }
                         #endif
@@ -1315,6 +1397,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = minZoom
             self.maxZoomFactor = maxZoom
             self.activeZoomFactor = committedZoom
+            self.activePreviewAspectRatio = (position == .front) ? (3.0 / 4.0) : (9.0 / 16.0)
             self.syncPublishedFlashModeOnMain(committedFlash)
         }
         #endif
@@ -1392,6 +1475,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = minZoom
             self.maxZoomFactor = maxZoom
             self.activeZoomFactor = 1.0
+            self.activePreviewAspectRatio = (next == .front) ? (3.0 / 4.0) : (9.0 / 16.0)
             self.syncPublishedFlashModeOnMain(nextFlash)
         }
         #endif
@@ -2766,6 +2850,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = planMinZoom
             self.maxZoomFactor = planMaxZoom
             self.activeZoomFactor = committedZoom
+            self.activePreviewAspectRatio = plan.previewAspectRatio
             self.syncPublishedFlashModeOnMain(committedFlash)
         }
 
@@ -3253,6 +3338,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         hardwareCost: finalCost,
                         baseZoom: baseZoom,
                         teleDisplayFactor: teleDisplayFactor,
+                        previewAspectRatio: Self.portraitAspectRatio(for: pDev),
                         zoomPills: pills,
                         extrinsics: extrinsics,
                         primaryGdcEnabled: pGdc,
@@ -3313,6 +3399,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 startRunning: startRunning
             )
         }
+    }
+
+    private static func portraitAspectRatio(for device: AVCaptureDevice?) -> CGFloat {
+        guard let device else { return 9.0 / 16.0 }
+        let d = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let w = CGFloat(min(d.width, d.height))
+        let h = CGFloat(max(d.width, d.height))
+        guard w > 0, h > 0 else { return 9.0 / 16.0 }
+        return w / h
     }
 
     private static func deviceSupports4k60(_ device: AVCaptureDevice) -> Bool {
@@ -3449,6 +3544,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             hardwareCost: 0,
             baseZoom: baseZoom,
             teleDisplayFactor: teleDisplayFactor,
+            previewAspectRatio: Self.portraitAspectRatio(for: device),
             zoomPills: zoomPills,
             extrinsics: .identity,
             frontFormatSummary: nil,
@@ -3659,6 +3755,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             hardwareCost: 0,
             baseZoom: 1.0,
             teleDisplayFactor: teleDisplayFactor,
+            previewAspectRatio: Self.portraitAspectRatio(for: device),
             zoomPills: zoomPills,
             extrinsics: .identity,
             frontFormatSummary: finalSummary,
