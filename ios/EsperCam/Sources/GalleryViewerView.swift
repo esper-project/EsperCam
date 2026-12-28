@@ -171,7 +171,17 @@ public struct AssetFullScreenViewer: View {
     @State private var showRedactionOverlay: Bool = true
     @State private var showDetailsSheet: Bool = false
     @State private var showEditorSheet: Bool = false
+    private struct PreparedSharePackage {
+        let rawURL: URL
+        let zipURL: URL
+        let stagingDir: URL
+        let isPhoto: Bool
+        let thumbnail: UIImage?
+    }
+
     @State private var showShareSheet: Bool = false
+    @State private var sharePackage: PreparedSharePackage? = nil
+    @State private var isPreparingShare: Bool = false
     @State private var errorMessage: String?
 
     public init(
@@ -313,16 +323,22 @@ public struct AssetFullScreenViewer: View {
                 // Bottom Action Bar
                 HStack(spacing: 28) {
                     Button {
-                        showShareSheet = true
+                        prepareAndPresentShare()
                     } label: {
                         VStack(spacing: 4) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.title3)
+                            if isPreparingShare {
+                                ProgressView()
+                                    .tint(.white)
+                                    .frame(height: 22)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.title3)
+                            }
                             Text("Share")
                                 .font(.caption2)
                         }
                     }
-                    .disabled(mediaURL == nil)
+                    .disabled(mediaURL == nil || isPreparingShare)
 
                     if isPhoto {
                         Button {
@@ -386,6 +402,7 @@ public struct AssetFullScreenViewer: View {
         .onDisappear {
             detachPlayerObserver()
             player?.pause()
+            cleanupSharePackage()
         }
         .sheet(isPresented: $showDetailsSheet) {
             if let report = report, let url = mediaURL {
@@ -396,7 +413,7 @@ public struct AssetFullScreenViewer: View {
                     captureLeaf0s: captureLeaf0s,
                     onShare: {
                         showDetailsSheet = false
-                        showShareSheet = true
+                        prepareAndPresentShare()
                     },
                     onDismiss: { showDetailsSheet = false }
                 )
@@ -426,11 +443,93 @@ public struct AssetFullScreenViewer: View {
                 )
             }
         }
-        .sheet(isPresented: $showShareSheet) {
-            if let url = mediaURL {
-                ShareSheet(items: [EsperMediaActivityItemSource(url: url)])
+        .sheet(isPresented: $showShareSheet, onDismiss: {
+            cleanupSharePackage()
+        }) {
+            if let pkg = sharePackage {
+                ShareSheet(
+                    items: [
+                        EsperMediaActivityItemSource(
+                            rawURL: pkg.rawURL,
+                            zipURL: pkg.zipURL,
+                            isPhoto: pkg.isPhoto,
+                            thumbnail: pkg.thumbnail
+                        )
+                    ],
+                    onComplete: {
+                        cleanupSharePackage()
+                    }
+                )
             }
         }
+    }
+
+    private func prepareAndPresentShare() {
+        guard !isPreparingShare, let sourceURL = mediaURL else { return }
+        let photoFlag = isPhoto
+        isPreparingShare = true
+        cleanupSharePackage()
+
+        Task { @MainActor in
+            do {
+                let baseDir = try EsperAlbumService.prepareProtectedImportDirectory()
+                let pkg = try await Task.detached(priority: .userInitiated) { () -> PreparedSharePackage in
+                    let stagingDir = baseDir.appendingPathComponent("share_\(UUID().uuidString)", isDirectory: true)
+                    try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    EsperStorageManager.applySensitiveStorageAttributes(to: stagingDir)
+
+                    let displayName = EsperShareArchive.makeDisplayName(for: sourceURL)
+                    let rawURL = stagingDir.appendingPathComponent(displayName)
+                    try FileManager.default.copyItem(at: sourceURL, to: rawURL)
+                    EsperStorageManager.applySensitiveStorageAttributes(to: rawURL)
+
+                    let baseName = (displayName as NSString).deletingPathExtension
+                    let zipURL = stagingDir.appendingPathComponent("\(baseName).zip")
+                    try EsperShareArchive.createArchive(
+                        for: rawURL,
+                        archiveEntryName: displayName,
+                        to: zipURL
+                    )
+
+                    let thumbnail: UIImage?
+                    if photoFlag {
+                        thumbnail = UIImage(contentsOfFile: rawURL.path)
+                    } else {
+                        let asset = AVURLAsset(url: rawURL)
+                        let generator = AVAssetImageGenerator(asset: asset)
+                        generator.appliesPreferredTrackTransform = true
+                        generator.maximumSize = CGSize(width: 512, height: 512)
+                        if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+                            thumbnail = UIImage(cgImage: cgImage)
+                        } else {
+                            thumbnail = nil
+                        }
+                    }
+
+                    return PreparedSharePackage(
+                        rawURL: rawURL,
+                        zipURL: zipURL,
+                        stagingDir: stagingDir,
+                        isPhoto: photoFlag,
+                        thumbnail: thumbnail
+                    )
+                }.value
+
+                self.sharePackage = pkg
+                self.isPreparingShare = false
+                self.showShareSheet = true
+            } catch {
+                self.isPreparingShare = false
+                self.errorMessage = "Failed to prepare share package: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cleanupSharePackage() {
+        if let dir = sharePackage?.stagingDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        sharePackage = nil
     }
 
     private func refreshOrientationMetadata(for url: URL) async {

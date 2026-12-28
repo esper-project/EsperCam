@@ -3,6 +3,8 @@ import UIKit
 import AVFoundation
 import Photos
 import CryptoKit
+import LinkPresentation
+import UniformTypeIdentifiers
 import EsperCore
 import EsperCapture
 import EsperSensors
@@ -45,6 +47,8 @@ public final class CaptureViewModel: ObservableObject {
 
     @Published public var showGallery: Bool = false
     @Published public var showMediaPicker: Bool = false
+    @Published public var showFileImporter: Bool = false
+    @Published public var importErrorAlertMessage: String? = nil
     @Published public var showInfoSheet: Bool = false
     @Published public private(set) var isOnboardingPresentation: Bool = false
     @Published public var showViewer: Bool = false
@@ -881,6 +885,43 @@ public final class CaptureViewModel: ObservableObject {
         showMediaPicker = true
     }
 
+    public func presentFileImporter() {
+        errorMessage = nil
+        importErrorAlertMessage = nil
+        showFileImporter = true
+    }
+
+    public func handleImportedFileURL(_ url: URL) {
+        guard !isImporting else { return }
+        isImporting = true
+        errorMessage = nil
+        importErrorAlertMessage = nil
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let tempDir = try EsperAlbumService.prepareProtectedImportDirectory()
+                let preparedURL = try await Task.detached(priority: .userInitiated) { () -> URL in
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    return try EsperImportValidator.prepareForVerification(sourceURL: url, into: tempDir)
+                }.value
+                await self.evaluateImportedMedia(at: preparedURL, assetLocalId: nil)
+            } catch {
+                self.isImporting = false
+                if let importErr = error as? EsperImportError {
+                    self.importErrorAlertMessage = importErr.localizedDescription
+                } else {
+                    self.importErrorAlertMessage = "This file couldn’t be opened: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     public func handleMediaPickerDismissed() {
         isMediaPickerDismissed = true
         processPendingImportIfNeeded()
@@ -1124,37 +1165,83 @@ public final class CaptureViewModel: ObservableObject {
 // MARK: - Share Sheet Helpers
 
 final class EsperMediaActivityItemSource: NSObject, UIActivityItemSource {
-    private let url: URL
+    private let rawURL: URL
+    private let zipURL: URL
+    private let isPhoto: Bool
+    private let thumbnail: UIImage?
+    private let displayTitle: String
 
-    init(url: URL) {
-        self.url = url
+    init(rawURL: URL, zipURL: URL, isPhoto: Bool, thumbnail: UIImage? = nil) {
+        self.rawURL = rawURL
+        self.zipURL = zipURL
+        self.isPhoto = isPhoto
+        self.thumbnail = thumbnail
+        self.displayTitle = isPhoto ? "Esper Sealed Photo" : "Esper Sealed Video"
         super.init()
     }
 
+    private func usesRawFile(for activityType: UIActivity.ActivityType?) -> Bool {
+        guard let activityType else { return false }
+        if activityType == .airDrop {
+            return true
+        }
+        return activityType.rawValue.contains("SaveToFiles")
+    }
+
     func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
-        url
+        zipURL
     }
 
     func activityViewController(
         _ activityViewController: UIActivityViewController,
         itemForActivityType activityType: UIActivity.ActivityType?
     ) -> Any? {
-        url
+        usesRawFile(for: activityType) ? rawURL : zipURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        dataTypeIdentifierForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        if usesRawFile(for: activityType) {
+            return isPhoto ? UTType.jpeg.identifier : UTType.mpeg4Movie.identifier
+        }
+        return UTType.zip.identifier
     }
 
     func activityViewController(
         _ activityViewController: UIActivityViewController,
         subjectForActivityType activityType: UIActivity.ActivityType?
     ) -> String {
-        "Esper Verified Media"
+        displayTitle
+    }
+
+    func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
+        let metadata = LPLinkMetadata()
+        metadata.title = displayTitle
+        metadata.originalURL = zipURL
+        if let thumbnail {
+            let provider = NSItemProvider(object: thumbnail)
+            metadata.imageProvider = provider
+            metadata.iconProvider = provider
+        }
+        return metadata
     }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
+    var onComplete: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let completion = onComplete
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
@@ -1307,6 +1394,37 @@ struct ContentView: View {
                     viewModel.errorMessage = "Import failed: \(err.localizedDescription)"
                 }
             )
+        }
+        .fileImporter(
+            isPresented: $viewModel.showFileImporter,
+            allowedContentTypes: [.zip, .jpeg, .mpeg4Movie, .quickTimeMovie],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                viewModel.handleImportedFileURL(url)
+            case .failure(let error):
+                viewModel.importErrorAlertMessage = "This file couldn’t be opened: \(error.localizedDescription)"
+            }
+        }
+        .onOpenURL { url in
+            viewModel.handleImportedFileURL(url)
+        }
+        .alert(
+            "Can’t Open File",
+            isPresented: Binding(
+                get: { viewModel.importErrorAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        viewModel.importErrorAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.importErrorAlertMessage ?? "")
         }
         .fullScreenCover(isPresented: $viewModel.showGallery) {
             GalleryViewerView(

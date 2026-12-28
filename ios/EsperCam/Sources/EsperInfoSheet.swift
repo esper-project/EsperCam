@@ -76,8 +76,8 @@ public struct EsperGuideCardOverlay: View {
 
                 GuideCardPage(
                     title: "Share & Check Any File",
-                    bodyText: "Send the original file to keep its seal. Tap Upload anytime to check someone else’s.",
-                    footnote: nil
+                    bodyText: "Share from Esper to keep your seal intact.",
+                    footnote: "Got a ZIP? Tap Share → Esper (or Upload) to verify it."
                 ) {
                     ShareVerifyHero()
                 }
@@ -357,37 +357,51 @@ private struct ShareVerifyHero: View {
                 )
                 .frame(width: 144, height: 144)
 
-            HStack(spacing: 18) {
-                heroMiniTile(icon: "square.and.arrow.up", label: "Share", tint: .blue)
-                heroMiniTile(icon: "arrow.up.doc", label: "Upload", tint: .orange)
-            }
-            .padding(.top, 16)
+            HStack(spacing: 8) {
+                heroMiniTile(label: "ZIP") {
+                    Image(systemName: "doc.zipper")
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundColor(.orange)
+                }
 
-            Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 28, weight: .semibold))
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(Color.white, Color.green)
-                .background(Circle().fill(Color(white: 0.08)).padding(2))
-                .offset(y: -36)
+                Image(systemName: "arrow.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.white.opacity(0.45))
+
+                heroMiniTile(label: "Share") {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+
+                Image(systemName: "arrow.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.white.opacity(0.45))
+
+                heroMiniTile(label: "Esper") {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(Color.white, Color.green)
+                }
+            }
         }
     }
 
-    private func heroMiniTile(icon: String, label: String, tint: Color) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundColor(tint)
+    private func heroMiniTile<Icon: View>(label: String, @ViewBuilder icon: () -> Icon) -> some View {
+        VStack(spacing: 5) {
+            icon()
             Text(label)
                 .font(.caption2.weight(.semibold))
-                .foregroundColor(.white.opacity(0.78))
+                .foregroundColor(.white.opacity(0.82))
         }
-        .frame(width: 72, height: 72)
+        .frame(width: 58, height: 62)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(Color.white.opacity(0.08))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 1.25)
         )
     }

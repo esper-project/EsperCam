@@ -1,4 +1,5 @@
 import XCTest
+import Compression
 import CoreVideo
 import CoreMedia
 import CryptoKit
@@ -3517,5 +3518,266 @@ final class CaptureAndTelemetryTests: XCTestCase {
         pref.markCompleted(in: defaults)
         XCTAssertTrue(pref.hasCompleted(in: defaults))
         XCTAssertFalse(pref.shouldPresentAutomatically(in: defaults))
+    }
+
+    // MARK: - Share Archive & Import Validator Tests
+
+    private struct SyntheticZipEntrySpec {
+        let name: String
+        let payload: Data
+        let method: UInt16
+        let flags: UInt16
+        let crcOverride: UInt32?
+        let externalAttributes: UInt32
+        let uncompSizeOverride: UInt32?
+
+        init(
+            name: String,
+            payload: Data,
+            method: UInt16 = 0,
+            flags: UInt16 = 0x0800,
+            crcOverride: UInt32? = nil,
+            externalAttributes: UInt32 = 0o100644 << 16,
+            uncompSizeOverride: UInt32? = nil
+        ) {
+            self.name = name
+            self.payload = payload
+            self.method = method
+            self.flags = flags
+            self.crcOverride = crcOverride
+            self.externalAttributes = externalAttributes
+            self.uncompSizeOverride = uncompSizeOverride
+        }
+    }
+
+    private func buildSyntheticZip(entries: [SyntheticZipEntrySpec]) throws -> Data {
+        func append16(_ d: inout Data, _ v: UInt16) {
+            withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) }
+        }
+        func append32(_ d: inout Data, _ v: UInt32) {
+            withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) }
+        }
+
+        var archive = Data()
+        var centralDir = Data()
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let localOffset = UInt32(archive.count)
+            let storedBytes: Data
+            if entry.method == 8 {
+                var compressed = Data()
+                let filter = try OutputFilter(.compress, using: .zlib) { chunk in
+                    if let chunk { compressed.append(chunk) }
+                }
+                try filter.write(entry.payload)
+                try filter.finalize()
+                storedBytes = compressed
+            } else {
+                storedBytes = entry.payload
+            }
+            let crc = entry.crcOverride ?? EsperCRC32.compute(entry.payload)
+            let uncompSize = entry.uncompSizeOverride ?? UInt32(entry.payload.count)
+            let compSize = UInt32(storedBytes.count)
+
+            append32(&archive, 0x0403_4B50)
+            append16(&archive, 20)
+            append16(&archive, entry.flags)
+            append16(&archive, entry.method)
+            append16(&archive, 0)
+            append16(&archive, 0)
+            append32(&archive, crc)
+            append32(&archive, compSize)
+            append32(&archive, uncompSize)
+            append16(&archive, UInt16(nameData.count))
+            append16(&archive, 0)
+            archive.append(nameData)
+            archive.append(storedBytes)
+
+            append32(&centralDir, 0x0201_4B50)
+            append16(&centralDir, 0x0314)
+            append16(&centralDir, 20)
+            append16(&centralDir, entry.flags)
+            append16(&centralDir, entry.method)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append32(&centralDir, crc)
+            append32(&centralDir, compSize)
+            append32(&centralDir, uncompSize)
+            append16(&centralDir, UInt16(nameData.count))
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append32(&centralDir, entry.externalAttributes)
+            append32(&centralDir, localOffset)
+            centralDir.append(nameData)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        archive.append(centralDir)
+        append32(&archive, 0x0605_4B50)
+        append16(&archive, 0)
+        append16(&archive, 0)
+        append16(&archive, UInt16(entries.count))
+        append16(&archive, UInt16(entries.count))
+        append32(&archive, UInt32(centralDir.count))
+        append32(&archive, cdOffset)
+        append16(&archive, 0)
+        return archive
+    }
+
+    func testShareArchiveRoundTripPreservesSealedJpegBitIdentically() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_rt_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
+        let leaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: 1_000_000)
+        let signed = try EsperCore.capturePhoto(
+            input: PhotoInput(
+                jpegBytes: rawJpeg,
+                leaf0Cbor: leaf0,
+                deviceModel: "iPhone15,4",
+                cryptoSuiteId: signer.cryptoSuiteId
+            ),
+            signer: signer,
+            tMin: tMin
+        )
+
+        let srcURL = tempDir.appendingPathComponent("Esper_Test.jpg")
+        let zipURL = tempDir.appendingPathComponent("Esper_Test.zip")
+        try signed.write(to: srcURL)
+        try EsperShareArchive.createArchive(for: srcURL, archiveEntryName: "Esper_Test.jpg", to: zipURL)
+
+        let extractDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        let preparedURL = try EsperImportValidator.prepareForVerification(sourceURL: zipURL, into: extractDir)
+        XCTAssertEqual(preparedURL.pathExtension.lowercased(), "jpg")
+
+        let extractedBytes = try Data(contentsOf: preparedURL)
+        XCTAssertEqual(SHA256.hash(data: extractedBytes), SHA256.hash(data: signed))
+
+        let report = await EsperCore.verify(at: preparedURL, allowTestRoots: true, verifyRedacted: true)
+        XCTAssertEqual(report.authenticityStatus, "VERIFIED_EXACT")
+        XCTAssertEqual(report.mediaClassification, .authentic)
+    }
+
+    func testShareArchiveExtractsDeflateCompressedZipAndIgnoresMacOSJunk() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_deflate_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let jpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 320, height: 240)
+        let zipData = try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "Esper_Photo.jpg", payload: jpeg, method: 8),
+            SyntheticZipEntrySpec(name: "__MACOSX/._Esper_Photo.jpg", payload: Data("junk".utf8), method: 0),
+            SyntheticZipEntrySpec(name: ".DS_Store", payload: Data("ds".utf8), method: 0)
+        ])
+        let zipURL = tempDir.appendingPathComponent("deflate.zip")
+        try zipData.write(to: zipURL)
+
+        let prepared = try EsperImportValidator.prepareForVerification(sourceURL: zipURL, into: tempDir.appendingPathComponent("out"))
+        XCTAssertEqual(prepared.pathExtension.lowercased(), "jpg")
+        XCTAssertEqual(try Data(contentsOf: prepared), jpeg)
+    }
+
+    func testImportValidatorRejectsUnsupportedAndSpoofedFilesFailClosed() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_validate_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+
+        // PNG renamed as .jpg
+        let fakeJpg = tempDir.appendingPathComponent("spoof.jpg")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]).write(to: fakeJpg)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: fakeJpg, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+
+        // HEIC renamed as .mp4
+        let fakeMp4 = tempDir.appendingPathComponent("spoof.mp4")
+        try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]).write(to: fakeMp4)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: fakeMp4, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedHeic)
+        }
+
+        // PDF
+        let pdf = tempDir.appendingPathComponent("doc.pdf")
+        try Data("%PDF-1.7\nhello".utf8).write(to: pdf)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: pdf, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+
+        // Empty file
+        let empty = tempDir.appendingPathComponent("empty.jpg")
+        try Data().write(to: empty)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: empty, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .emptyFile)
+        }
+    }
+
+    func testShareArchiveRejectsMaliciousOrMalformedZipsFailClosed() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_neg_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        let jpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 160, height: 120)
+
+        // Path traversal
+        let traversalURL = tempDir.appendingPathComponent("traversal.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "../evil.jpg", payload: jpeg)
+        ]).write(to: traversalURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: traversalURL, into: outDir))
+
+        // Corrupt CRC-32
+        let badCrcURL = tempDir.appendingPathComponent("badcrc.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "ok.jpg", payload: jpeg, crcOverride: 0xDEAD_BEEF)
+        ]).write(to: badCrcURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: badCrcURL, into: outDir))
+
+        // Encrypted entry
+        let encURL = tempDir.appendingPathComponent("encrypted.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "ok.jpg", payload: jpeg, flags: 0x0801)
+        ]).write(to: encURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: encURL, into: outDir))
+
+        // Multiple files
+        let multiURL = tempDir.appendingPathComponent("multi.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "a.jpg", payload: jpeg),
+            SyntheticZipEntrySpec(name: "b.jpg", payload: jpeg)
+        ]).write(to: multiURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: multiURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .multipleFilesInArchive)
+        }
+
+        // Empty ZIP
+        let emptyZipURL = tempDir.appendingPathComponent("empty.zip")
+        try buildSyntheticZip(entries: []).write(to: emptyZipURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: emptyZipURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .emptyArchive)
+        }
+
+        // ZIP containing spoofed PNG renamed .jpg
+        let spoofZipURL = tempDir.appendingPathComponent("spoof.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(
+                name: "spoof.jpg",
+                payload: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+            )
+        ]).write(to: spoofZipURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: spoofZipURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
     }
 }

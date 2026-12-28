@@ -487,8 +487,18 @@ public struct CameraViewfinderView: View {
                     .scaleEffect(thumbnailPopScale)
                 }
 
-                Button {
-                    viewModel.presentMediaPicker()
+                Menu {
+                    Button {
+                        viewModel.presentMediaPicker()
+                    } label: {
+                        Label("Photo Library", systemImage: "photo.on.rectangle")
+                    }
+
+                    Button {
+                        viewModel.presentFileImporter()
+                    } label: {
+                        Label("Files", systemImage: "folder")
+                    }
                 } label: {
                     Image(systemName: "arrow.up.doc")
                         .font(.system(size: 17, weight: .semibold))
@@ -502,8 +512,9 @@ public struct CameraViewfinderView: View {
                             }
                         }
                 }
+                .disabled(viewModel.isImporting || viewModel.captureState != .idle)
                 .accessibilityLabel("Upload media to verify")
-                .accessibilityHint("Choose a photo or video to verify its Esper seal.")
+                .accessibilityHint("Choose a photo, video, or ZIP from Photo Library or Files.")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
