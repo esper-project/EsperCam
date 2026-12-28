@@ -662,17 +662,22 @@ private struct GalleryPagedViewer: View {
     let isOccludedByExternalViewer: Bool
     let onClose: () -> Void
 
-    @State private var currentAssetId: String = ""
+    private struct LoadedPageMetadata {
+        var mediaURL: URL?
+        var report: VerificationReport?
+        var isPhoto: Bool
+        var hasRedactions: Bool
+        var errorMessage: String?
+    }
+
+    @State private var currentAssetId: String
     @State private var isChromeVisible: Bool = true
     @State private var activePageZoomScale: CGFloat = 1.0
     @State private var dragOffset: CGSize = .zero
     @State private var isDraggingDown: Bool = false
 
-    @State private var activeReport: VerificationReport?
-    @State private var activeMediaURL: URL?
-    @State private var activeIsPhoto: Bool = true
+    @State private var metadataByAssetId: [String: LoadedPageMetadata] = [:]
     @State private var activeShowRedactionOverlay: Bool = true
-    @State private var activeHasRedactions: Bool = false
     @State private var showDetailsSheet: Bool = false
     @State private var showEditorSheet: Bool = false
     @State private var showShareSheet: Bool = false
@@ -683,8 +688,54 @@ private struct GalleryPagedViewer: View {
 
     @State private var pageRefreshTokens: [String: UInt64] = [:]
 
+    init(
+        selectedAssetId: Binding<String?>,
+        albumService: EsperAlbumService,
+        storageManager: EsperStorageManager,
+        allowDevTestRoots: Bool,
+        isDeveloperMode: Bool,
+        externalImportNonce: UInt64,
+        isOccludedByExternalViewer: Bool,
+        onClose: @escaping () -> Void
+    ) {
+        self._selectedAssetId = selectedAssetId
+        self.albumService = albumService
+        self.storageManager = storageManager
+        self.allowDevTestRoots = allowDevTestRoots
+        self.isDeveloperMode = isDeveloperMode
+        self.externalImportNonce = externalImportNonce
+        self.isOccludedByExternalViewer = isOccludedByExternalViewer
+        self.onClose = onClose
+        let initialId = selectedAssetId.wrappedValue ?? albumService.albumAssets.first?.localIdentifier ?? ""
+        self._currentAssetId = State(initialValue: initialId)
+    }
+
     private var currentAsset: PHAsset? {
         albumService.albumAssets.first { $0.localIdentifier == currentAssetId }
+    }
+
+    private var activeMetadata: LoadedPageMetadata? {
+        metadataByAssetId[currentAssetId]
+    }
+
+    private var activeReport: VerificationReport? {
+        activeMetadata?.report
+    }
+
+    private var activeMediaURL: URL? {
+        activeMetadata?.mediaURL
+    }
+
+    private var activeIsPhoto: Bool {
+        activeMetadata?.isPhoto ?? (currentAsset?.mediaType == .image)
+    }
+
+    private var activeHasRedactions: Bool {
+        activeMetadata?.hasRedactions ?? false
+    }
+
+    private var activeErrorMessage: String? {
+        activeMetadata?.errorMessage
     }
 
     private var dragProgress: CGFloat {
@@ -755,12 +806,14 @@ private struct GalleryPagedViewer: View {
                                 }
                             }
                         },
-                        onActiveMetadataUpdated: { url, report, isPhoto, hasRedactions in
-                            guard asset.localIdentifier == currentAssetId else { return }
-                            activeMediaURL = url
-                            activeReport = report
-                            activeIsPhoto = isPhoto
-                            activeHasRedactions = hasRedactions
+                        onMetadataUpdated: { assetId, url, report, isPhoto, hasRedactions, errorMsg in
+                            metadataByAssetId[assetId] = LoadedPageMetadata(
+                                mediaURL: url,
+                                report: report,
+                                isPhoto: isPhoto,
+                                hasRedactions: hasRedactions,
+                                errorMessage: errorMsg
+                            )
                         }
                     )
                     .tag(asset.localIdentifier)
@@ -782,19 +835,17 @@ private struct GalleryPagedViewer: View {
             }
         }
         .onAppear {
-            if let initial = selectedAssetId {
-                currentAssetId = initial
-            } else if let first = albumService.albumAssets.first?.localIdentifier {
-                currentAssetId = first
+            if currentAssetId.isEmpty {
+                if let initial = selectedAssetId {
+                    currentAssetId = initial
+                } else if let first = albumService.albumAssets.first?.localIdentifier {
+                    currentAssetId = first
+                }
             }
         }
         .onChange(of: currentAssetId) { _, newId in
             selectedAssetId = newId
             activePageZoomScale = 1.0
-            activeReport = nil
-            activeMediaURL = nil
-            activeHasRedactions = false
-            activeIsPhoto = (albumService.albumAssets.first { $0.localIdentifier == newId }?.mediaType == .image)
             activeShowRedactionOverlay = true
         }
         .onChange(of: albumService.albumAssets.map(\.localIdentifier)) { _, ids in
@@ -843,11 +894,11 @@ private struct GalleryPagedViewer: View {
                     allowDevTestRoots: allowDevTestRoots,
                     onComplete: { _, newAssetId, _ in
                         showEditorSheet = false
+                        let targetId = newAssetId ?? currentAssetId
+                        metadataByAssetId[targetId] = nil
+                        pageRefreshTokens[targetId] = (pageRefreshTokens[targetId] ?? 0) &+ 1
                         if let newAssetId = newAssetId {
-                            pageRefreshTokens[newAssetId] = (pageRefreshTokens[newAssetId] ?? 0) &+ 1
                             currentAssetId = newAssetId
-                        } else {
-                            pageRefreshTokens[currentAssetId] = (pageRefreshTokens[currentAssetId] ?? 0) &+ 1
                         }
                     },
                     onCancel: { showEditorSheet = false }
@@ -927,6 +978,18 @@ private struct GalleryPagedViewer: View {
                     SealBadgeView(report: report, compact: true) {
                         showDetailsSheet = true
                     }
+                } else if activeErrorMessage != nil {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundColor(.yellow)
+                        Text("Unavailable")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
                 } else {
                     HStack(spacing: 6) {
                         ProgressView()
@@ -1064,7 +1127,7 @@ private struct GalleryPagedViewer: View {
                     storageManager: storage,
                     albumService: album
                 )
-                activeMediaURL = resolved
+                updateCachedMediaURL(resolved, for: asset)
                 action()
             } catch {
                 alertMessage = error.localizedDescription
@@ -1092,7 +1155,7 @@ private struct GalleryPagedViewer: View {
                         storageManager: storage,
                         albumService: album
                     )
-                    activeMediaURL = sourceURL
+                    updateCachedMediaURL(sourceURL, for: asset)
                 }
                 let pkg = try await GalleryMediaHelpers.prepareSharePackage(
                     sourceURL: sourceURL,
@@ -1121,6 +1184,7 @@ private struct GalleryPagedViewer: View {
                 let confirmed = try await albumService.deleteAssets([asset])
                 if confirmed {
                     storage.deleteMaster(forAssetLocalId: deletedId)
+                    metadataByAssetId.removeValue(forKey: deletedId)
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     if let nextId = nextId {
                         withAnimation(.easeInOut(duration: 0.22)) {
@@ -1135,6 +1199,18 @@ private struct GalleryPagedViewer: View {
             }
             isDeleting = false
         }
+    }
+
+    private func updateCachedMediaURL(_ url: URL, for asset: PHAsset) {
+        var entry = metadataByAssetId[asset.localIdentifier] ?? LoadedPageMetadata(
+            mediaURL: nil,
+            report: nil,
+            isPhoto: asset.mediaType == .image,
+            hasRedactions: false,
+            errorMessage: nil
+        )
+        entry.mediaURL = url
+        metadataByAssetId[asset.localIdentifier] = entry
     }
 
     private func cleanupSharePackage() {
@@ -1163,11 +1239,12 @@ private struct GalleryMediaPage: View {
     let onZoomChanged: (CGFloat) -> Void
     let onDismissDragChanged: (CGSize) -> Void
     let onDismissDragEnded: (CGSize, CGFloat) -> Void
-    let onActiveMetadataUpdated: (URL?, VerificationReport?, Bool, Bool) -> Void
+    let onMetadataUpdated: (String, URL?, VerificationReport?, Bool, Bool, String?) -> Void
 
     @State private var mediaURL: URL?
     @State private var displayImage: UIImage?
     @State private var report: VerificationReport?
+    @State private var isLoading: Bool = false
     @State private var player: AVPlayer?
     @State private var timeObserverToken: Any?
     @State private var observedPlayer: AVPlayer?
@@ -1281,12 +1358,17 @@ private struct GalleryMediaPage: View {
                 let updated = await EsperCore.verify(at: url, allowTestRoots: allowDevTestRoots, verifyRedacted: true)
                 guard !Task.isCancelled else { return }
                 self.report = updated
-                publishMetadataIfActive()
+                publishMetadata()
             }
         }
         .onChange(of: isActive) { _, active in
             if active {
-                publishMetadataIfActive()
+                publishMetadata()
+                if report == nil && errorMessage == nil && !isLoading {
+                    Task {
+                        await loadPage()
+                    }
+                }
             } else {
                 player?.pause()
             }
@@ -1317,13 +1399,16 @@ private struct GalleryMediaPage: View {
         }
     }
 
-    private func publishMetadataIfActive() {
-        guard isActive else { return }
+    private func publishMetadata() {
         let hasRedactions = !(summary?.redactionMap.isEmpty ?? true)
-        onActiveMetadataUpdated(mediaURL, report, isPhoto, hasRedactions)
+        onMetadataUpdated(asset.localIdentifier, mediaURL, report, isPhoto, hasRedactions, errorMessage)
     }
 
     private func loadPage() async {
+        guard !isLoading else { return }
+        isLoading = true
+        defer { isLoading = false }
+
         // 1. Seed display image immediately from thumbnail cache (0 ms perceived latency).
         if displayImage == nil,
            let cached = albumService.cachedThumbnail(for: asset, targetSize: GalleryMediaHelpers.gridThumbnailTargetSize) {
@@ -1375,7 +1460,7 @@ private struct GalleryMediaPage: View {
                 self.configurePlayer(for: resolvedURL)
             }
 
-            publishMetadataIfActive()
+            publishMetadata()
 
             let verifiedReport = await EsperCore.verify(
                 at: resolvedURL,
@@ -1384,10 +1469,12 @@ private struct GalleryMediaPage: View {
             )
             guard !Task.isCancelled else { return }
             self.report = verifiedReport
-            publishMetadataIfActive()
+            self.errorMessage = nil
+            publishMetadata()
         } catch {
             guard !Task.isCancelled else { return }
             self.errorMessage = error.localizedDescription
+            publishMetadata()
         }
     }
 
