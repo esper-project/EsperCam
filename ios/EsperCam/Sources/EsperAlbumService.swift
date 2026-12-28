@@ -1,6 +1,7 @@
 import Foundation
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 import EsperStorage
 
 /// Errors thrown by `EsperAlbumService` during Photos library auto-save or raw export.
@@ -56,22 +57,34 @@ public final class EsperAlbumService: ObservableObject {
 
     /// Saves signed JPEG `Data` directly to the `Esper` album in `PHPhotoLibrary`.
     ///
-    /// **CRITICAL Detail #4 (Raw Photo Save):** Always passes the final signed `Data` bytes directly to
-    /// `PHAssetCreationRequest.addResource(with: .photo, data: signedData, options:)` — NEVER via `UIImage`,
-    /// which would strip the `APP11` JUMBF manifest.
+    /// **CRITICAL Detail #4 (Raw Photo Save):** Writes the final signed bytes to a temporary `.jpg` file
+    /// and imports via `PHAssetCreationRequest.addResource(with: .photo, fileURL:options:)` with
+    /// `uniformTypeIdentifier = UTType.jpeg.identifier` and `shouldMoveFile = false`.
+    /// On iOS, `addResource(with: .photo, data:options:)` re-encodes JPEGs (even when `UTType.jpeg` is set)
+    /// and strips `APP11` JUMBF segments; `fileURL:` preserves the signed JPEG byte-for-byte.
     @discardableResult
     public func savePhoto(signedData: Data) async throws -> String {
         guard await ensureAuthorization() else {
             throw EsperAlbumError.permissionDenied
         }
         let album = try await ensureEsperAlbum()
-        var createdLocalId: String?
 
+        let tempDir = try Self.prepareProtectedImportDirectory()
+        let tempURL = tempDir.appendingPathComponent("save_\(UUID().uuidString).jpg")
+        try signedData.write(to: tempURL, options: .atomic)
+        EsperStorageManager.applySensitiveStorageAttributes(to: tempURL)
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+
+        var createdLocalId: String?
         try await PHPhotoLibrary.shared().performChanges {
             let creationRequest = PHAssetCreationRequest.forAsset()
             let options = PHAssetResourceCreationOptions()
             options.originalFilename = "Esper_\(Int(Date().timeIntervalSince1970)).jpg"
-            creationRequest.addResource(with: .photo, data: signedData, options: options)
+            options.uniformTypeIdentifier = UTType.jpeg.identifier
+            options.shouldMoveFile = false
+            creationRequest.addResource(with: .photo, fileURL: tempURL, options: options)
 
             if let placeholder = creationRequest.placeholderForCreatedAsset {
                 createdLocalId = placeholder.localIdentifier
@@ -294,3 +307,4 @@ public final class EsperAlbumService: ObservableObject {
         throw EsperAlbumError.albumCreationFailed
     }
 }
+
