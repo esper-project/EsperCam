@@ -12,7 +12,7 @@ target/
 DerivedData/
 *.xcuserstate
 xcuserdata/
-.agents/
+.agents/teamwork/
 .cache/
 .tmp/
 tools/lab/.venv/

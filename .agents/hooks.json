@@ -1,0 +1,39 @@
+{
+  "esper-edit-tracker": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./hooks/track_edits.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "esper-stop-checks": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -B ./hooks/stop_checks.py",
+        "timeout": 25
+      }
+    ]
+  },
+  "esper-pre-commit-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./hooks/pre_commit_guard.py",
+            "timeout": 25
+          }
+        ]
+      }
+    ]
+  }
+}
