@@ -1154,4 +1154,14 @@ final class EsperKitTests: XCTestCase {
         XCTAssertNil(storage.resolveMasterURL(for: nil, assetLocalId: "asset-external-1"))
         XCTAssertEqual(storage.resolveMasterURL(for: nil, assetLocalId: "asset-keep-1")?.path, keepPhotoURL.path)
     }
+
+    func testDeviceModelMarketingNameMappingAndFallback() {
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone15,4"), "iPhone 15")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone17,1"), "iPhone 16 Pro")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "arm64"), "iOS Simulator")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "x86_64"), "iOS Simulator")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "UnknownDevice"), "Unknown Device")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: ""), "Unknown Device")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone99,9"), "iPhone99,9")
+    }
 }

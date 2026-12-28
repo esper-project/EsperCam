@@ -830,6 +830,7 @@ private struct GalleryPagedViewer: View {
                     },
                     onDismiss: { showDetailsSheet = false }
                 )
+                .presentationDragIndicator(.visible)
             }
         }
         .sheet(isPresented: $showEditorSheet) {
@@ -1704,6 +1705,7 @@ public struct AssetFullScreenViewer: View {
                     },
                     onDismiss: { showDetailsSheet = false }
                 )
+                .presentationDragIndicator(.visible)
             }
         }
         .sheet(isPresented: $showEditorSheet) {
