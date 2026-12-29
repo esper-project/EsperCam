@@ -4138,4 +4138,86 @@ final class CaptureAndTelemetryTests: XCTestCase {
             XCTFail("Expected rebootCameraPipeline attempt 2 after resetForForegroundResume cleared in-flight flag")
         }
     }
+
+    func testTimeWindowFormatterSmartCrossDayAndCrossYearRanges() {
+        let locale = Locale(identifier: "en_GB")
+        let utc = TimeZone(secondsFromGMT: 0)!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        func ms(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> UInt64 {
+            let comps = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+            return UInt64((calendar.date(from: comps)!.timeIntervalSince1970 * 1000.0).rounded())
+        }
+
+        // Missing both timestamps
+        XCTAssertEqual(
+            EsperTimeWindowFormatter.formatCapturedWindow(
+                tMinMillis: nil,
+                tMaxMillis: nil,
+                locale: locale,
+                timeZone: utc
+            ),
+            "Time unavailable"
+        )
+
+        // Only T_max present
+        let onlyMax = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: nil,
+            tMaxMillis: ms(2026, 12, 29, 11, 28),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(onlyMax.contains("29 Dec 2026"), "Unexpected onlyMax: \(onlyMax)")
+        XCTAssertTrue(onlyMax.contains("11:28"), "Unexpected onlyMax: \(onlyMax)")
+        XCTAssertFalse(onlyMax.contains("–"), "Unexpected range separator: \(onlyMax)")
+
+        // Within 60 s: single date/time
+        let shortWin = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 29, 11, 28),
+            tMaxMillis: ms(2026, 12, 29, 11, 28) + 45_000,
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(shortWin.contains("29 Dec 2026"), "Unexpected shortWin: \(shortWin)")
+        XCTAssertTrue(shortWin.contains("11:28"), "Unexpected shortWin: \(shortWin)")
+        XCTAssertFalse(shortWin.contains("–"), "Unexpected range separator: \(shortWin)")
+
+        // Same day: end shows time only
+        let sameDay = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 28, 19, 0),
+            tMaxMillis: ms(2026, 12, 28, 21, 15),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(sameDay.contains("28 Dec 2026"), "Unexpected sameDay: \(sameDay)")
+        XCTAssertTrue(sameDay.contains("19:00"), "Unexpected sameDay: \(sameDay)")
+        XCTAssertTrue(sameDay.contains("– 21:15"), "Unexpected sameDay: \(sameDay)")
+        XCTAssertEqual(sameDay.components(separatedBy: "28 Dec").count - 1, 1, "Repeated day in \(sameDay)")
+
+        // Next day, same year: start omits year, end includes full date + year
+        let nextDay = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 28, 19, 0),
+            tMaxMillis: ms(2026, 12, 29, 11, 28),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(nextDay.contains("28 Dec"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertTrue(nextDay.contains("19:00"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertTrue(nextDay.contains("29 Dec 2026"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertTrue(nextDay.contains("11:28"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertEqual(nextDay.components(separatedBy: "2026").count - 1, 1, "Expected year once in \(nextDay)")
+
+        // Cross-year: both dates include year
+        let crossYear = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 31, 23, 40),
+            tMaxMillis: ms(2027, 1, 1, 0, 15),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(crossYear.contains("31 Dec 2026"), "Unexpected crossYear: \(crossYear)")
+        XCTAssertTrue(crossYear.contains("23:40"), "Unexpected crossYear: \(crossYear)")
+        XCTAssertTrue(crossYear.contains("1 Jan 2027"), "Unexpected crossYear: \(crossYear)")
+        XCTAssertTrue(crossYear.contains("00:15"), "Unexpected crossYear: \(crossYear)")
+    }
 }

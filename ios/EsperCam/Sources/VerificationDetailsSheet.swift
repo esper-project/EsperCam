@@ -792,19 +792,10 @@ public struct VerificationDetailsSheet: View {
     }
 
     private var capturedInfo: RowInfo {
-        let title: String
-        if let tMin = report.tMin, tMin > 0 {
-            let startStr = formatLocalReadable(tMin)
-            if let tMax = report.tMax, tMax > tMin, (tMax - tMin) > 60_000 {
-                title = "\(startStr) – \(formatLocalTimeOnly(tMax))"
-            } else {
-                title = startStr
-            }
-        } else if let tMax = report.tMax, tMax > 0 {
-            title = formatLocalReadable(tMax)
-        } else {
-            title = "Time unavailable"
-        }
+        let title = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: report.tMin,
+            tMaxMillis: report.tMax
+        )
 
         if !summary.tMinVerifiedOffline {
             return RowInfo(
@@ -915,22 +906,6 @@ public struct VerificationDetailsSheet: View {
             result.append("Failure Reason: \(reason)")
         }
         return result.joined(separator: "\n")
-    }
-
-    private func formatLocalReadable(_ millis: UInt64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(millis) / 1000.0)
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
-    }
-
-    private func formatLocalTimeOnly(_ millis: UInt64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(millis) / 1000.0)
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
     }
 
     private func formatIsoUtc(_ millis: UInt64?) -> String {

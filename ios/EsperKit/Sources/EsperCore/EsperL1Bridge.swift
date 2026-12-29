@@ -323,6 +323,59 @@ public struct EsperImuWarmupSnapshot: Equatable, Sendable {
     }
 }
 
+/// Formats a captured `[T_min, T_max]` proof window for compact, unambiguous local display.
+public enum EsperTimeWindowFormatter {
+    public static func formatCapturedWindow(
+        tMinMillis: UInt64?,
+        tMaxMillis: UInt64?,
+        locale: Locale = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = locale
+        calendar.timeZone = timeZone
+
+        let fullFormatter = DateFormatter()
+        fullFormatter.locale = locale
+        fullFormatter.timeZone = timeZone
+        fullFormatter.dateStyle = .medium
+        fullFormatter.timeStyle = .short
+
+        guard let tMin = tMinMillis, tMin > 0 else {
+            if let tMax = tMaxMillis, tMax > 0 {
+                let end = Date(timeIntervalSince1970: TimeInterval(tMax) / 1000.0)
+                return fullFormatter.string(from: end)
+            }
+            return "Time unavailable"
+        }
+
+        let start = Date(timeIntervalSince1970: TimeInterval(tMin) / 1000.0)
+        guard let tMax = tMaxMillis, tMax > tMin, (tMax - tMin) > 60_000 else {
+            return fullFormatter.string(from: start)
+        }
+
+        let end = Date(timeIntervalSince1970: TimeInterval(tMax) / 1000.0)
+        if calendar.isDate(start, inSameDayAs: end) {
+            let timeFormatter = DateFormatter()
+            timeFormatter.locale = locale
+            timeFormatter.timeZone = timeZone
+            timeFormatter.dateStyle = .none
+            timeFormatter.timeStyle = .short
+            return "\(fullFormatter.string(from: start)) – \(timeFormatter.string(from: end))"
+        }
+
+        if calendar.component(.year, from: start) == calendar.component(.year, from: end) {
+            let dayTimeFormatter = DateFormatter()
+            dayTimeFormatter.locale = locale
+            dayTimeFormatter.timeZone = timeZone
+            dayTimeFormatter.setLocalizedDateFormatFromTemplate("dMMMjm")
+            return "\(dayTimeFormatter.string(from: start)) – \(fullFormatter.string(from: end))"
+        }
+
+        return "\(fullFormatter.string(from: start)) – \(fullFormatter.string(from: end))"
+    }
+}
+
 /// Result returned by C-ABI `esper_l1_evaluate_leaf0`.
 public struct EsperL1EvalResult: Equatable, Hashable, Sendable {
     public let verdictCode: UInt8
