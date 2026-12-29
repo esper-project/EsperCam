@@ -9,7 +9,8 @@ use esper_telemetry::{
 };
 use esper_types::{
     CameraFacing, CanonicalCbor, CaptureStatus, FrontExtV1, Leaf0Flags, Leaf0Payload, RearExtV1,
-    TileMap6x4, TileState, LEAF0_MAX_BYTES, LEAF0_SCHEMA_VER, LENS_PAIR_W_UW, TILE_COUNT,
+    TileMap6x4, TileState, LEAF0_MAX_BYTES, LEAF0_SCHEMA_VER, LENS_PAIR_TELE_W, LENS_PAIR_UW_W,
+    LENS_PAIR_W_UW, TILE_COUNT,
 };
 
 /// Exact IEEE-754 f32 -> binary16 encoder for synthetic `DepthFloat16` conformance fixtures.
@@ -570,4 +571,141 @@ fn test_non_finite_distortion_center_and_ref_dims_fail_closed_calibration() {
         rear_neg_ref.decode_flags().unwrap().capture_status,
         CaptureStatus::CalibrationViolation
     );
+}
+
+fn make_synthetic_rear_3d_pair() -> (Vec<u8>, Vec<u8>, Intrinsics, Intrinsics, Extrinsics) {
+    let w = 960usize;
+    let h = 540usize;
+    let k = Intrinsics {
+        fx: 700.0,
+        fy: 700.0,
+        cx: 480.0,
+        cy: 270.0,
+    };
+    let extrinsics = Extrinsics {
+        r_mat: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        t_meters: [0.018, 0.0, 0.0],
+    };
+    let mut primary = vec![0u8; w * h];
+    let mut shadow_3d = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            primary[y * w + x] = sample_synthetic_bilinear(x as f64, y as f64);
+            let z = if x >= (w / 3) && y >= (h / 4) && y < (3 * h / 4) {
+                0.40
+            } else {
+                3.0
+            };
+            let disp = k.fx * extrinsics.t_meters[0] / z;
+            shadow_3d[y * w + x] = sample_synthetic_bilinear((x as f64) - disp, y as f64);
+        }
+    }
+    (primary, shadow_3d, k, k, extrinsics)
+}
+
+#[test]
+fn test_tele_w_pair_succeeds_without_ultrawide_gdc() {
+    let (primary, shadow_3d, k_p, k_s, extrinsics) = make_synthetic_rear_3d_pair();
+    let leaf0 = process_rear_photo(&RearPhotoInput {
+        capture_us: 200_000,
+        lens_pair_id: LENS_PAIR_TELE_W,
+        zoom_d10: 30,
+        hardware_multi_cam_available: true,
+        multi_cam_supported_mode: true,
+        shadow_sensor_dropped: false,
+        primary_gdc_enabled: false,
+        shadow_gdc_enabled: false,
+        imu_hardware_available: true,
+        imu_samples_present: true,
+        pair_skew_us: 1_000,
+        imu_excess_skew_us: 200,
+        primary_y: YPlaneView {
+            data: &primary,
+            width: 960,
+            height: 540,
+            stride: 960,
+        },
+        shadow_y: YPlaneView {
+            data: &shadow_3d,
+            width: 960,
+            height: 540,
+            stride: 960,
+        },
+        k_p,
+        k_s,
+        extrinsics,
+        wide_inverse_lut: &[],
+        wide_distortion_center: (0.0, 0.0),
+        wide_lut_ref_w: 0.0,
+        wide_lut_ref_h: 0.0,
+    });
+    let flags = leaf0.decode_flags().unwrap();
+    assert_eq!(flags.lens_pair_id, LENS_PAIR_TELE_W);
+    assert!(!flags.ultrawide_gdc_on());
+    assert_eq!(flags.capture_status, CaptureStatus::Valid);
+
+    let eval = evaluate_leaf0_payload(&leaf0).unwrap();
+    assert_eq!(eval.verdict, Verdict::Verified3D);
+    assert_ne!(eval.reason, "ULTRAWIDE_GDC_DISABLED");
+}
+
+#[test]
+fn test_uw_w_and_w_uw_still_fail_closed_without_ultrawide_gdc() {
+    let (primary, shadow_3d, k_p, k_s, extrinsics) = make_synthetic_rear_3d_pair();
+    let cases = [(LENS_PAIR_UW_W, false, true), (LENS_PAIR_W_UW, true, false)];
+    for (pair_id, p_gdc, s_gdc) in cases {
+        let stereo = analyze_rear_stereo(&RearStereoInput {
+            lens_pair_id: pair_id,
+            zoom_d10: 10,
+            primary_gdc_enabled: p_gdc,
+            shadow_gdc_enabled: s_gdc,
+            primary_y: YPlaneView {
+                data: &primary,
+                width: 960,
+                height: 540,
+                stride: 960,
+            },
+            shadow_y: YPlaneView {
+                data: &shadow_3d,
+                width: 960,
+                height: 540,
+                stride: 960,
+            },
+            k_p,
+            k_s,
+            extrinsics,
+            wide_inverse_lut: &[],
+            wide_distortion_center: (0.0, 0.0),
+            wide_lut_ref_w: 0.0,
+            wide_lut_ref_h: 0.0,
+        });
+        assert_eq!(stereo.status, CaptureStatus::CalibrationViolation);
+        assert!(!stereo.ultrawide_gdc_on);
+
+        let fake_valid_uw_off = Leaf0Payload::from_rear(
+            200_000,
+            500,
+            Leaf0Flags {
+                facing: CameraFacing::Rear,
+                capture_status: CaptureStatus::Valid,
+                flag_bit4: false,
+                flag_bit5: false,
+                lens_pair_id: pair_id,
+            },
+            RearExtV1 {
+                zoom_d10: 10,
+                n_matches: 100,
+                epi_ok_pct: 95,
+                sigma_perp_urad: 200,
+                tau_epi_urad: 675,
+                p_nonplanar_bp: 5_000,
+                center_p_nonplanar_bp: 5_000,
+                tile_map_6x4: TileMap6x4::default(),
+            },
+        )
+        .unwrap();
+        let eval = evaluate_leaf0_payload(&fake_valid_uw_off).unwrap();
+        assert_eq!(eval.verdict, Verdict::Inconclusive);
+        assert_eq!(eval.reason, "ULTRAWIDE_GDC_DISABLED");
+    }
 }

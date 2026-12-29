@@ -325,17 +325,6 @@ internal final class EsperAnalysisCoalescer: @unchecked Sendable {
     }
 }
 
-/// Pure routing helper preserved for Layer 1 MultiCam output validation.
-public struct EsperOutputRoutingDecision: Equatable, Sendable {
-    public let pushToAnalysis: Bool
-    public let pushToSegmentWriter: Bool
-
-    public init(pushToAnalysis: Bool, pushToSegmentWriter: Bool) {
-        self.pushToAnalysis = pushToAnalysis
-        self.pushToSegmentWriter = pushToSegmentWriter
-    }
-}
-
 /// Ordered AVFoundation session teardown invariant to avoid tearing down synchronized outputs
 /// or a still-attached `AVCaptureVideoPreviewLayer` during Front <-> Rear transitions.
 public enum EsperSessionTeardownStep: String, Equatable, Sendable {
@@ -432,10 +421,178 @@ public struct EsperCameraTransitionState: Equatable, Sendable {
         let safeDeviceMax = (deviceMaxZoom.isFinite && deviceMaxZoom >= safeMin) ? deviceMaxZoom : safeMin
         let safeFormatMax = (formatMaxZoom.isFinite && formatMaxZoom >= safeMin) ? formatMaxZoom : safeDeviceMax
         let upper = max(safeMin, min(safeDeviceMax, safeFormatMax))
-        let safeBase = (baseZoom.isFinite && baseZoom >= 0.5) ? baseZoom : 1.0
+        let safeBase = (baseZoom.isFinite && baseZoom >= 0.1) ? baseZoom : 1.0
         let safeDisplay = (displayZoom.isFinite && displayZoom > 0.0) ? displayZoom : safeMin
         let rawTarget = safeDisplay / safeBase
         return max(safeMin, min(upper, rawTarget))
+    }
+}
+
+/// Independent per-camera flash mode preferences. Front defaults to `.off`; Rear defaults to `.auto`.
+public struct EsperFlashPreferenceState: Equatable, Sendable {
+    public var rear: EsperFlashMode
+    public var front: EsperFlashMode
+
+    public init(rear: EsperFlashMode = .auto, front: EsperFlashMode = .off) {
+        self.rear = rear
+        self.front = front
+    }
+
+    public func mode(for position: CameraPosition) -> EsperFlashMode {
+        position == .front ? front : rear
+    }
+
+    public mutating func set(_ mode: EsperFlashMode, for position: CameraPosition) {
+        if position == .front {
+            front = mode
+        } else {
+            rear = mode
+        }
+    }
+}
+
+/// Tracks whether the user has completed the one-time first-launch onboarding cards.
+public struct EsperOnboardingPreference: Sendable {
+    public static let defaultsKey = "esperHasSeenOnboardingV1"
+    private let key: String
+
+    public init(key: String = Self.defaultsKey) {
+        self.key = key
+    }
+
+    public func hasCompleted(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: key)
+    }
+
+    public func shouldPresentAutomatically(in defaults: UserDefaults = .standard) -> Bool {
+        !hasCompleted(in: defaults)
+    }
+
+    public func markCompleted(in defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: key)
+    }
+}
+
+/// Pure exponential zoom scaling and optical-stop detent helpers for one-handed camera zoom.
+public enum EsperZoomMath {
+    /// Maps a vertical or horizontal drag delta (`deltaPoints`) to an exponential zoom factor so
+    /// every octave (`0.5× -> 1×`, `1× -> 2×`, `2× -> 4×`) requires equal physical finger travel.
+    public static func exponentialZoom(
+        baseZoom: CGFloat,
+        deltaPoints: CGFloat,
+        pointsPerDoubling: CGFloat = 140.0,
+        minZoom: CGFloat,
+        maxZoom: CGFloat
+    ) -> CGFloat {
+        let safeMin = (minZoom.isFinite && minZoom > 0.0) ? minZoom : 1.0
+        let safeMax = (maxZoom.isFinite && maxZoom >= safeMin) ? maxZoom : safeMin
+        let safeBase = (baseZoom.isFinite && baseZoom > 0.0) ? max(safeMin, min(safeMax, baseZoom)) : safeMin
+        let safeScale = (pointsPerDoubling.isFinite && pointsPerDoubling >= 1.0) ? pointsPerDoubling : 140.0
+        guard deltaPoints.isFinite else {
+            return safeBase
+        }
+        let exponent = Double(deltaPoints / safeScale)
+        let clampedExp = max(-8.0, min(8.0, exponent))
+        let raw = safeBase * CGFloat(pow(2.0, clampedExp))
+        guard raw.isFinite else {
+            return deltaPoints >= 0 ? safeMax : safeMin
+        }
+        return max(safeMin, min(safeMax, raw))
+    }
+
+    /// Returns the optical stop crossed between `previousZoom` and `newZoom`, if any.
+    public static func crossedOpticalStop(
+        previousZoom: CGFloat,
+        newZoom: CGFloat,
+        stops: [CGFloat]
+    ) -> CGFloat? {
+        guard previousZoom.isFinite, newZoom.isFinite, previousZoom != newZoom else {
+            return nil
+        }
+        for stop in stops where stop.isFinite {
+            if (previousZoom < stop && newZoom >= stop) || (previousZoom > stop && newZoom <= stop) {
+                return stop
+            }
+        }
+        return nil
+    }
+}
+
+/// Pure full-screen viewfinder sensor and center-crop geometry matching `cropJpegToAspectRatio`.
+public struct EsperViewfinderFrameGeometry: Equatable, Sendable {
+    public let sensorRect: CGRect
+    public let cropRect: CGRect
+
+    public init(sensorRect: CGRect, cropRect: CGRect) {
+        self.sensorRect = sensorRect
+        self.cropRect = cropRect
+    }
+
+    public var isCropped: Bool {
+        abs(cropRect.width - sensorRect.width) > 1.0 || abs(cropRect.height - sensorRect.height) > 1.0
+    }
+
+    /// Computes pixel-aligned `sensorRect` (edge-to-edge width, optically centered between chrome)
+    /// and `cropRect` (exact center-crop matching `EsperCaptureController.cropJpegToAspectRatio`).
+    /// `sensorAspectRatio` is portrait `width / height` (e.g., `9/16` for 1080p Rear, `3/4` for 4:3 Front).
+    public static func compute(
+        containerSize: CGSize,
+        topChromeHeight: CGFloat,
+        bottomDeckHeight: CGFloat,
+        sensorAspectRatio: CGFloat,
+        targetAspectRatio: EsperAspectRatio,
+        captureMode: EsperCaptureMode
+    ) -> EsperViewfinderFrameGeometry {
+        guard containerSize.width > 0, containerSize.height > 0 else {
+            return EsperViewfinderFrameGeometry(sensorRect: .zero, cropRect: .zero)
+        }
+        let safeSensorRatio: CGFloat = (sensorAspectRatio.isFinite && sensorAspectRatio > 0.1 && sensorAspectRatio < 10.0)
+            ? sensorAspectRatio
+            : (9.0 / 16.0)
+
+        var sensorW = containerSize.width
+        var sensorH = sensorW / safeSensorRatio
+        if sensorH > containerSize.height {
+            sensorH = containerSize.height
+            sensorW = sensorH * safeSensorRatio
+        }
+
+        let safeTop = max(0, min(containerSize.height, topChromeHeight))
+        let safeBottom = max(0, min(containerSize.height - safeTop, bottomDeckHeight))
+        let openTop = safeTop
+        let openBottom = max(openTop, containerSize.height - safeBottom)
+        let idealCenterY = (openTop + openBottom) * 0.5
+        let minY = max(0.0, min(containerSize.height - sensorH, idealCenterY - sensorH * 0.5))
+        let minX = (containerSize.width - sensorW) * 0.5
+        let sensorRect = CGRect(x: minX, y: minY, width: sensorW, height: sensorH)
+
+        let cropRect: CGRect
+        if captureMode == .video {
+            cropRect = sensorRect
+        } else {
+            let targetRatio = 1.0 / targetAspectRatio.landscapeRatio
+            let currentRatio = sensorRect.width / sensorRect.height
+            if abs(currentRatio - targetRatio) < 0.01 {
+                cropRect = sensorRect
+            } else if currentRatio > targetRatio {
+                let newWidth = sensorRect.height * targetRatio
+                cropRect = CGRect(
+                    x: sensorRect.minX + (sensorRect.width - newWidth) * 0.5,
+                    y: sensorRect.minY,
+                    width: newWidth,
+                    height: sensorRect.height
+                )
+            } else {
+                let newHeight = sensorRect.width / targetRatio
+                cropRect = CGRect(
+                    x: sensorRect.minX,
+                    y: sensorRect.minY + (sensorRect.height - newHeight) * 0.5,
+                    width: sensorRect.width,
+                    height: newHeight
+                )
+            }
+        }
+        return EsperViewfinderFrameGeometry(sensorRect: sensorRect, cropRect: cropRect)
     }
 }
 
@@ -481,7 +638,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private let telemetryQueue = DispatchQueue(label: "org.esper.capture.telemetryQueue", qos: .userInteractive)
     private let analysisQueue = DispatchQueue(label: "org.esper.capture.analysisQueue", qos: .userInitiated)
     private let audioOutputQueue = DispatchQueue(label: "org.esper.capture.audioOutputQueue", qos: .userInitiated)
-    private let stillEncodingQueue = DispatchQueue(label: "org.esper.capture.stillEncodingQueue", qos: .userInitiated)
     #if canImport(CoreImage)
     private static let sharedCiContext = CIContext(options: [.cacheIntermediates: false])
     #endif
@@ -498,11 +654,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var shadowInputPort: AVCaptureInput.Port?
     private var primaryVideoConnection: AVCaptureConnection?
     private var shadowVideoConnection: AVCaptureConnection?
-    private var shadowDeviceClock: CMClock?
     private var audioOutput: AVCaptureAudioDataOutput?
     private var photoOutput: AVCapturePhotoOutput?
-    private let photoDelegateLock = NSLock()
-    private var activePhotoDelegates: [UUID: EsperPhotoCaptureDelegate] = [:]
+    private let stillPhotoPipeline = EsperStillPhotoPipeline()
 
     #if os(iOS)
     private struct SessionTransitionRequest: Sendable {
@@ -522,11 +676,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         var hardwareCost: Float
         let baseZoom: CGFloat
         let teleDisplayFactor: CGFloat
+        var previewAspectRatio: CGFloat = 9.0 / 16.0
         let zoomPills: [EsperZoomPill]
         let extrinsics: EsperL1Extrinsics
-        var extrinsicRawData: Data = Data()
-        var primaryDeviceType: String = ""
-        var shadowDeviceType: String = ""
         var primaryGdcEnabled: Bool = false
         var shadowGdcEnabled: Bool = false
         let frontFormatSummary: String?
@@ -538,7 +690,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let shadowInputPort: AVCaptureInput.Port?
         let primaryVideoConnection: AVCaptureConnection?
         let shadowVideoConnection: AVCaptureConnection?
-        let shadowDeviceClock: CMClock?
         let primaryVideoOutput: AVCaptureVideoDataOutput?
         let shadowVideoOutput: AVCaptureVideoDataOutput?
         let audioInput: AVCaptureDeviceInput?
@@ -553,10 +704,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var dataOutputSynchronizer: AVCaptureDataOutputSynchronizer?
     private weak var registeredPreviewLayer: AVCaptureVideoPreviewLayer?
     private var activeMultiCamPreviewPort: AVCaptureInput.Port?
-    private var subjectAreaObserver: NSObjectProtocol?
-    private var audioRouteObserver: NSObjectProtocol?
-    private var audioInterruptionObserver: NSObjectProtocol?
-    private var deviceOrientationObserver: NSObjectProtocol?
     private var sessionRuntimeErrorObserver: NSObjectProtocol?
     private var sessionInterruptedObserver: NSObjectProtocol?
     private var sessionInterruptionEndedObserver: NSObjectProtocol?
@@ -603,7 +750,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var internalPosition: CameraPosition = .back
     private var internalLensType: LensType = .wide
     private var internalLensPair: EsperLensPairId = .wUw
+    private var flashPreferences = EsperFlashPreferenceState()
     private var internalFlashMode: EsperFlashMode = .auto
+    private var isSyncingFlashModeForPosition: Bool = false
     private var internalAspectRatio: EsperAspectRatio = .fourThree
     private var internalCaptureMode: EsperCaptureMode = .photo
     private var internalIs4k60Mode: Bool = false
@@ -631,7 +780,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var hasTeleBack: Bool = false
 
     private var activeSegmentWriter: EsperFmp4SegmentWriter?
-    private var activeCoreSession: CaptureSession?
 
     // Transient single-window Rear copied luma planes (zero CVPixelBuffer retention).
     // Matched asynchronously across Primary and Shadow delegates and zeroized right after Leaf 0 serialization.
@@ -650,10 +798,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var latestImuMetrics: EsperImuWindowMetrics = .unavailable
     internal let analysisCoalescer = EsperAnalysisCoalescer()
 
-    // On-demand single-frame JPEG continuation used on shutter press when PhotoOutput is absent (Rear MultiCam).
-    private var pendingStillJpegContinuation: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?
-    private var pendingStillJpegToken: UUID?
-
     private var activeAudioChannelCount: Int = 1
     private var activeAudioSampleRate: Double = 48000
     private var audioBlankUntilNs: UInt64 = 0
@@ -666,6 +810,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     @Published public private(set) var activeLensPair: EsperLensPairId = .wUw
     @Published public private(set) var isMultiCamActive: Bool = false
     @Published public private(set) var activeZoomFactor: CGFloat = 1.0
+    @Published public private(set) var activePreviewAspectRatio: CGFloat = 9.0 / 16.0
     @Published public private(set) var minZoomFactor: CGFloat = 1.0
     @Published public private(set) var maxZoomFactor: CGFloat = 5.0
     @Published public private(set) var availableZoomPills: [EsperZoomPill] = [
@@ -673,12 +818,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     ]
     @Published public var flashMode: EsperFlashMode = .auto {
         didSet {
+            guard !isSyncingFlashModeForPosition else { return }
             stateLock.lock()
+            let pos = transitionState.desiredPosition
+            flashPreferences.set(flashMode, for: pos)
             internalFlashMode = flashMode
             let rec = internalIsRecording
             stateLock.unlock()
             #if os(iOS) && !targetEnvironment(simulator)
-            if rec {
+            if rec && pos == .back {
                 syncTorchForRecording(active: true)
             }
             #endif
@@ -728,6 +876,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     @Published public private(set) var isFlippingCamera: Bool = false
     @Published public private(set) var isSessionInterrupted: Bool = false
     @Published public private(set) var screenFlashActive: Bool = false
+    @Published public private(set) var shutterBlinkToken: UInt64 = 0
     @Published public private(set) var lastHardwareCost: Float = 0.0
     @Published public private(set) var isSessionRunning: Bool = false
     @Published public private(set) var lastFocusPointOfInterest: CGPoint? = nil
@@ -735,10 +884,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     public init(engine: EsperCaptureEngine = EsperCaptureEngine()) {
         self.engine = engine
         super.init()
-        self.engine.onDemandStillJpegProvider = { [weak self] in
-            guard let self else { return nil }
-            return await self.captureNextPrimaryStillJpeg()?.data
-        }
         #if os(iOS) && !targetEnvironment(simulator)
         if Thread.isMainThread {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
@@ -759,10 +904,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     deinit {
         analysisCoalescer.cancelPendingAndWakeWaiters()
         #if os(iOS)
-        if let obs = subjectAreaObserver { NotificationCenter.default.removeObserver(obs) }
-        if let obs = audioRouteObserver { NotificationCenter.default.removeObserver(obs) }
-        if let obs = audioInterruptionObserver { NotificationCenter.default.removeObserver(obs) }
-        if let obs = deviceOrientationObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = sessionRuntimeErrorObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = sessionInterruptedObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = sessionInterruptionEndedObserver { NotificationCenter.default.removeObserver(obs) }
@@ -1132,12 +1273,14 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                                 shadowConnection: sConn
                             )
                             let updatedCost = multi.hardwareCost
+                            let updatedRatio = Self.portraitAspectRatio(for: pDev)
                             self.stateLock.lock()
                             self.internalHardwareCost = updatedCost
                             self.stateLock.unlock()
                             DispatchQueue.main.async {
                                 guard self.previewSession === multi else { return }
                                 self.lastHardwareCost = updatedCost
+                                self.activePreviewAspectRatio = updatedRatio
                             }
                         }
                         #endif
@@ -1266,6 +1409,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             currentDisplayZoom = max(minZoom, min(maxZoom, currentDisplayZoom))
         }
         let committedZoom = currentDisplayZoom
+        let committedFlash = flashPreferences.mode(for: position)
+        internalFlashMode = committedFlash
         stateLock.unlock()
         engine.activeCameraPosition = position
         DispatchQueue.main.async {
@@ -1275,6 +1420,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = minZoom
             self.maxZoomFactor = maxZoom
             self.activeZoomFactor = committedZoom
+            self.activePreviewAspectRatio = (position == .front) ? (3.0 / 4.0) : (9.0 / 16.0)
+            self.syncPublishedFlashModeOnMain(committedFlash)
         }
         #endif
     }
@@ -1288,6 +1435,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         latestLiveSnapshot = nil
         let liveCb = onLiveTelemetryUpdated
         currentDisplayZoom = 1.0
+        let nextFlash = flashPreferences.mode(for: next)
+        internalFlashMode = nextFlash
         if next == .front {
             internalMinZoomFactor = 1.0
             internalMaxZoomFactor = 1.0
@@ -1301,6 +1450,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.isFlippingCamera = true
             self.activePosition = next
             self.activeZoomFactor = 1.0
+            self.syncPublishedFlashModeOnMain(nextFlash)
             if next == .front {
                 self.availableZoomPills = [EsperZoomPill(id: "1x", label: "1×", factor: 1.0)]
                 self.minZoomFactor = 1.0
@@ -1335,6 +1485,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let maxZoom: CGFloat = (next == .front) ? 1.0 : 5.0
         internalMinZoomFactor = minZoom
         internalMaxZoomFactor = maxZoom
+        let nextFlash = flashPreferences.mode(for: next)
+        internalFlashMode = nextFlash
         stateLock.unlock()
         liveCb?(nil)
 
@@ -1346,8 +1498,26 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = minZoom
             self.maxZoomFactor = maxZoom
             self.activeZoomFactor = 1.0
+            self.activePreviewAspectRatio = (next == .front) ? (3.0 / 4.0) : (9.0 / 16.0)
+            self.syncPublishedFlashModeOnMain(nextFlash)
         }
         #endif
+    }
+
+    private func syncPublishedFlashModeOnMain(_ mode: EsperFlashMode) {
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.isSyncingFlashModeForPosition = true
+            if self.flashMode != mode {
+                self.flashMode = mode
+            }
+            self.isSyncingFlashModeForPosition = false
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 
     private func clearFlipOverlayIfNeeded() {
@@ -1394,6 +1564,37 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         return (activeAudioChannelCount, activeAudioSampleRate)
     }
 
+    /// Builds deduplicated Rear optical/digital zoom pills (avoids duplicate `2×` pills on 2× Telephoto iPhones).
+    public static func buildRearZoomPills(
+        hasUltraWide: Bool,
+        hasTelephoto: Bool,
+        teleDisplayFactor: CGFloat
+    ) -> [EsperZoomPill] {
+        let safeTele = (teleDisplayFactor.isFinite && teleDisplayFactor > 1.0) ? teleDisplayFactor : 3.0
+        var pills: [EsperZoomPill] = []
+        if hasUltraWide {
+            pills.append(EsperZoomPill(id: "0.5x", label: ".5", factor: 0.5))
+        }
+        pills.append(EsperZoomPill(id: "1x", label: "1×", factor: 1.0))
+        if !hasTelephoto || safeTele > 2.25 {
+            pills.append(EsperZoomPill(id: "2x", label: "2×", factor: 2.0))
+        }
+        if hasTelephoto {
+            let teleLabel: String = abs(safeTele.rounded() - safeTele) < 0.05
+                ? "\(Int(safeTele.rounded()))×"
+                : String(format: "%.1f×", safeTele)
+            pills.append(EsperZoomPill(id: "tele", label: teleLabel, factor: safeTele))
+        }
+        return pills
+    }
+
+    /// Computes dynamic maximum display zoom factor (`1×` Front, `5×` Wide+UW/single, `2× tele` up to `15×` on Pro).
+    public static func maxDisplayZoom(for position: CameraPosition, teleDisplayFactor: CGFloat) -> CGFloat {
+        guard position == .back else { return 1.0 }
+        let safeTele = (teleDisplayFactor.isFinite && teleDisplayFactor > 1.0) ? teleDisplayFactor : 1.0
+        return min(15.0, max(5.0, safeTele * 2.0))
+    }
+
     public func setZoomFactor(_ displayFactor: CGFloat, animated: Bool = false) {
         stateLock.lock()
         let pos = internalPosition
@@ -1410,8 +1611,10 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let hasTele = hasTeleBack
         let teleZoom = activeTeleSwitchDisplayZoom
         currentDisplayZoom = clampedDisplay
-        let nextPair = RearTelemetryScheduler.selectLensPair(
-            zoomFactor: clampedDisplay >= teleZoom - 0.1 ? clampedDisplay : (clampedDisplay < 0.9 ? 0.5 : 1.0),
+        let nextPair = RearTelemetryScheduler.selectLensPairWithHysteresis(
+            zoomFactor: clampedDisplay,
+            currentPair: oldPair,
+            teleSwitchDisplayZoom: teleZoom,
             hasUltraWide: hasUW,
             hasWide: hasW,
             hasTelephoto: hasTele
@@ -1423,16 +1626,19 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
 
         #if os(iOS) && !targetEnvironment(simulator)
-        if pos == .back && mode == .photo && !isRec && !is4k60 && hasW && nextPair != .none && nextPair != oldPair {
+        if pos == .back && mode == .photo && !isRec && !is4k60 && hasW && nextPair != oldPair {
             configureSession(position: .back, startRunning: true)
             return
         }
         if pos == .back && mode == .photo && !isRec {
+            let fallbackPair: EsperLensPairId = nextPair != .none
+                ? nextPair
+                : (is4k60 ? ((hasUW && hasW) ? .wUw : ((hasTele && hasW) ? .teleW : .none)) : .none)
             engine.updatePhotoFallbackContext(
                 EsperCaptureEngine.PhotoFallbackTelemetryContext(
-                    hardwareMultiCamAvailable: AVCaptureMultiCamSession.isMultiCamSupported && hasUW && hasW,
+                    hardwareMultiCamAvailable: AVCaptureMultiCamSession.isMultiCamSupported && ((hasUW && hasW) || (hasTele && hasW)),
                     multiCamSupportedMode: !is4k60,
-                    lensPair: nextPair != .none ? nextPair : (is4k60 && hasUW && hasW ? .wUw : .none),
+                    lensPair: fallbackPair,
                     zoomD10: RearTelemetryScheduler.zoomD10(for: clampedDisplay),
                     trueDepthAvailable: false
                 )
@@ -1456,7 +1662,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             do {
                 try device.lockForConfiguration()
                 if animated {
-                    device.ramp(toVideoZoomFactor: targetDeviceZoom, withRate: 12.0)
+                    device.ramp(toVideoZoomFactor: targetDeviceZoom, withRate: 16.0)
                 } else {
                     device.videoZoomFactor = targetDeviceZoom
                 }
@@ -1507,7 +1713,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     public func attachRecording(session: CaptureSession, writer: EsperFmp4SegmentWriter) {
         stateLock.lock()
-        activeCoreSession = session
         activeSegmentWriter = writer
         internalIsRecording = true
         let position = internalPosition
@@ -1525,7 +1730,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     public func detachRecording() {
         syncTorchForRecording(active: false)
         stateLock.lock()
-        activeCoreSession = nil
         activeSegmentWriter = nil
         internalIsRecording = false
         stateLock.unlock()
@@ -1559,7 +1763,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
     public func shouldUseSoftwareScreenFlash(for position: CameraPosition) -> Bool {
         stateLock.lock()
-        let fm = internalFlashMode
+        let fm = flashPreferences.mode(for: position)
         #if os(iOS) && !targetEnvironment(simulator)
         let pOut = photoOutput
         let pDev = primaryDevice
@@ -1585,6 +1789,12 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
     }
 
+    public func triggerShutterBlink() {
+        DispatchQueue.main.async {
+            self.shutterBlinkToken &+= 1
+        }
+    }
+
     public func stopRunning() {
         #if canImport(AVFoundation)
         sessionQueue.async { [weak self] in
@@ -1592,7 +1802,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             let session = self.previewSession
             if session.isRunning {
                 session.stopRunning()
-                self.drainActivePhotoDelegates(
+                self.stillPhotoPipeline.cancelAll(
                     withError: EsperError.CaptureError(reason: "Capture session stopped during still capture")
                 )
                 DispatchQueue.main.async {
@@ -2040,152 +2250,41 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         #endif
     }
 
-    // MARK: - On-Demand Still JPEG Request (Rear MultiCam)
-
-    private func captureNextPrimaryStillJpeg() async -> (data: Data, ptsNs: UInt64)? {
-        await withCheckedContinuation { continuation in
-            let requestToken = UUID()
-            stateLock.lock()
-            let prev = pendingStillJpegContinuation
-            pendingStillJpegContinuation = continuation
-            pendingStillJpegToken = requestToken
-            stateLock.unlock()
-            prev?.resume(returning: nil)
-
-            telemetryQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let timedOut: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?
-                if self.pendingStillJpegToken == requestToken {
-                    timedOut = self.pendingStillJpegContinuation
-                    self.pendingStillJpegContinuation = nil
-                    self.pendingStillJpegToken = nil
-                } else {
-                    timedOut = nil
-                }
-                self.stateLock.unlock()
-                timedOut?.resume(returning: nil)
-            }
-        }
-    }
+    // MARK: - Unified Hardware Still JPEG Capture (`AVCapturePhotoOutput`)
 
     #if os(iOS)
-    /// Captures one hardware still JPEG serialized on `sessionQueue`, routing either through
-    /// `AVCapturePhotoOutput` (front / single-camera fallback) or the active Rear MultiCam primary feed.
+    /// Captures one hardware still JPEG through the unified `EsperStillPhotoPipeline` serialized on
+    /// `sessionQueue`. When hardware flash fires, binds `shutterPtsNs` to the pre-capture host time so
+    /// Layer 1 Leaf 0 remains anchored to the clean pre-flash 1.0 s window.
     public func captureHardwareStillJpeg(
         flashMode: EsperFlashMode = .auto
     ) async throws -> (data: Data, shutterPtsNs: UInt64) {
         #if targetEnvironment(simulator)
         throw EsperError.CaptureError(reason: "Hardware still photo capture is unavailable in the iOS Simulator")
         #else
-        enum CaptureRoute {
-            case captured(Data, UInt64)
-            case useMultiCamPrimary
+        let currentPhotoOutput = stateLock.withLock { photoOutput }
+        let session = sessionLock.withLock { activeSession }
+
+        guard let output = currentPhotoOutput else {
+            throw EsperError.CaptureError(reason: "Hardware photo output is unavailable for active session")
         }
 
-        let route: CaptureRoute = try await withCheckedThrowingContinuation { continuation in
-            sessionQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: EsperError.CaptureError(reason: "Capture controller deallocated"))
-                    return
-                }
-
-                self.stateLock.lock()
-                let isTransitioning = self.transitionState.isTransitioning
-                let currentPhotoOutput = self.photoOutput
-                self.stateLock.unlock()
-
-                guard !isTransitioning else {
-                    continuation.resume(throwing: EsperError.CaptureError(reason: "Camera transition in progress"))
-                    return
-                }
-
-                self.sessionLock.lock()
-                let session = self.activeSession
-                self.sessionLock.unlock()
-
-                guard session.isRunning else {
-                    continuation.resume(throwing: EsperError.CaptureError(reason: "Capture session is not running"))
-                    return
-                }
-
-                if let output = currentPhotoOutput,
-                   let conn = output.connection(with: .video),
-                   conn.isActive,
-                   conn.isEnabled {
-                    let settings: AVCapturePhotoSettings
-                    if output.availablePhotoCodecTypes.contains(.jpeg) {
-                        settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-                    } else {
-                        settings = AVCapturePhotoSettings()
-                    }
-                    settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
-                    let avFlash: AVCaptureDevice.FlashMode
-                    switch flashMode {
-                    case .auto: avFlash = .auto
-                    case .on: avFlash = .on
-                    case .off: avFlash = .off
-                    }
-                    if output.supportedFlashModes.contains(avFlash) {
-                        settings.flashMode = avFlash
-                    }
-
-                    let effectiveClock = session.synchronizationClock ?? conn.inputPorts.first?.clock
-                    let delegateId = UUID()
-                    let delegate = EsperPhotoCaptureDelegate(withTimestampCompletion: { [weak self] result in
-                        if let self {
-                            self.photoDelegateLock.lock()
-                            self.activePhotoDelegates.removeValue(forKey: delegateId)
-                            self.photoDelegateLock.unlock()
-                        }
-                        switch result {
-                        case .success(let (photoBytes, photoTimestamp)):
-                            let shutterPtsNs = Self.extractHardwareTimestampNs(
-                                from: photoTimestamp,
-                                sourceClock: effectiveClock
-                            ) ?? Self.currentHostTimeNs()
-                            continuation.resume(returning: .captured(photoBytes, shutterPtsNs))
-                        case .failure(let error):
-                            continuation.resume(throwing: error)
-                        }
-                    })
-
-                    self.photoDelegateLock.lock()
-                    self.activePhotoDelegates[delegateId] = delegate
-                    self.photoDelegateLock.unlock()
-                    output.capturePhoto(with: settings, delegate: delegate)
-                } else {
-                    continuation.resume(returning: .useMultiCamPrimary)
-                }
+        let captured = try await stillPhotoPipeline.captureStill(
+            output: output,
+            session: session,
+            flashMode: flashMode,
+            sessionQueue: sessionQueue,
+            isTransitioning: { [weak self] in
+                self?.isTransitionActiveSnapshot() ?? true
+            },
+            onWillCapture: { [weak self] in
+                self?.triggerShutterBlink()
             }
-        }
-
-        let captured: (data: Data, shutterPtsNs: UInt64)
-        switch route {
-        case .captured(let data, let shutterPtsNs):
-            captured = (data, shutterPtsNs)
-        case .useMultiCamPrimary:
-            guard let still = await captureNextPrimaryStillJpeg() else {
-                throw EsperError.CaptureError(reason: "Timed out awaiting MultiCam primary frame")
-            }
-            captured = (still.data, still.ptsNs)
-        }
+        )
         let effectiveShutterNs = engine.currentPreFlashShutterTimestampNs() ?? captured.shutterPtsNs
         await awaitPreShutterAnalysisIfNeeded(shutterUs: effectiveShutterNs / 1_000)
-        return captured
+        return (data: captured.data, shutterPtsNs: captured.shutterPtsNs)
         #endif
-    }
-    #endif
-
-    #if canImport(AVFoundation)
-    private func drainActivePhotoDelegates(withError error: Error) {
-        photoDelegateLock.lock()
-        let pending = Array(activePhotoDelegates.values)
-        activePhotoDelegates.removeAll()
-        photoDelegateLock.unlock()
-        for delegate in pending {
-            delegate.cancelWithError(error)
-        }
     }
     #endif
 
@@ -2468,9 +2567,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         sessionGeneration &+= 1
         let generation = sessionGeneration
         internalIsTransitioning = true
-        let cancelledStillCont = pendingStillJpegContinuation
-        pendingStillJpegContinuation = nil
-        pendingStillJpegToken = nil
         let oldSyncBox = SynchronizerBox(dataOutputSynchronizer)
         let oldPOut = primaryVideoOutput
         let oldSOut = shadowVideoOutput
@@ -2486,7 +2582,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         shadowInputPort = nil
         primaryVideoConnection = nil
         shadowVideoConnection = nil
-        shadowDeviceClock = nil
         audioInput = nil
         primaryVideoOutput = nil
         shadowVideoOutput = nil
@@ -2500,9 +2595,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         stateLock.unlock()
         liveCb?(nil)
 
-        cancelledStillCont?.resume(returning: nil)
         activeMultiCamPreviewPort = nil
-        engine.setPhotoOutput(nil)
         engine.updatePhotoFallbackContext(.unavailable)
 
         sessionLock.lock()
@@ -2522,7 +2615,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 depthOutput: oldDOut,
                 audioOutput: oldAOut
             )
-            self.drainActivePhotoDelegates(
+            self.stillPhotoPipeline.cancelAll(
                 withError: EsperError.CaptureError(reason: "Camera transition interrupted in-flight still capture")
             )
             self.clearTransientWindowBuffers()
@@ -2652,9 +2745,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 #endif
                 stateLock.lock()
                 let is4k60 = internalIs4k60Mode
+                let targetZoom = currentDisplayZoom
                 stateLock.unlock()
-                let preferredDev = fallbackWorkingPlan.primaryDevice
+                let fallbackTriple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+                let fallbackDualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+                let fallbackDual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
+                let preferredDev = fallbackTriple ?? fallbackDualWide ?? fallbackDual
+                    ?? fallbackWorkingPlan.primaryDevice
                     ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                let fallbackBaseZoom = preferredDev.map(Self.videoBaseZoom(for:)) ?? 1.0
                 let hwMulti = fallbackWorkingPlan.hardwareMultiCamAvailable
                 let pills = fallbackWorkingPlan.zoomPills
                 let teleFactor = fallbackWorkingPlan.teleDisplayFactor
@@ -2672,6 +2771,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         hwMultiAvailable: hwMulti,
                         zoomPills: pills,
                         teleDisplayFactor: teleFactor,
+                        initialDisplayZoom: targetZoom,
+                        baseZoom: fallbackBaseZoom,
                         diagnosticMessage: msg,
                         startRunning: shouldRun
                     )
@@ -2750,7 +2851,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         shadowInputPort = plan.shadowInputPort
         primaryVideoConnection = plan.primaryVideoConnection
         shadowVideoConnection = plan.shadowVideoConnection
-        shadowDeviceClock = plan.shadowDeviceClock
         audioInput = plan.audioInput
         primaryVideoOutput = plan.primaryVideoOutput
         shadowVideoOutput = plan.shadowVideoOutput
@@ -2768,7 +2868,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         sessionStartedHostUs = Self.currentHostTimeUs()
         let transitionCompletedCb = onSessionTransitionCompleted
         let planMinZoom = plan.zoomPills.first?.factor ?? 1.0
-        let planMaxZoom: CGFloat = plan.position == .front ? 1.0 : 5.0
+        let planMaxZoom = Self.maxDisplayZoom(for: plan.position, teleDisplayFactor: plan.teleDisplayFactor)
         internalMinZoomFactor = planMinZoom
         internalMaxZoomFactor = planMaxZoom
         if plan.position == .front {
@@ -2777,6 +2877,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             currentDisplayZoom = max(planMinZoom, min(planMaxZoom, currentDisplayZoom))
         }
         let committedZoom = currentDisplayZoom
+        let committedFlash = flashPreferences.mode(for: plan.position)
+        internalFlashMode = committedFlash
         let planIs4k60 = internalIs4k60Mode
         let followUpAfterCommit = transitionState.completeTransition(committedPosition: plan.position)
         internalIsTransitioning = isTransitionActiveLocked()
@@ -2784,10 +2886,11 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
 
         activeMultiCamPreviewPort = plan.isMultiCam ? plan.primaryInputPort : nil
         engine.activeCameraPosition = plan.position
-        engine.setPhotoOutput(plan.photoOutput)
         let fallbackPair: EsperLensPairId = plan.activePair != .none
             ? plan.activePair
-            : (planIs4k60 && plan.hardwareMultiCamAvailable ? .wUw : .none)
+            : (planIs4k60 && plan.hardwareMultiCamAvailable
+                ? (hasUltraWideBack && hasWideBack ? .wUw : (hasTeleBack && hasWideBack ? .teleW : .none))
+                : .none)
         engine.updatePhotoFallbackContext(
             EsperCaptureEngine.PhotoFallbackTelemetryContext(
                 hardwareMultiCamAvailable: plan.hardwareMultiCamAvailable,
@@ -2818,6 +2921,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.minZoomFactor = planMinZoom
             self.maxZoomFactor = planMaxZoom
             self.activeZoomFactor = committedZoom
+            self.activePreviewAspectRatio = plan.previewAspectRatio
+            self.syncPublishedFlashModeOnMain(committedFlash)
         }
 
         if plan.startRunning && !builtSession.isRunning {
@@ -2982,6 +3087,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let uwDev = discovery.devices.first { $0.deviceType == .builtInUltraWideCamera }
         let wDev = discovery.devices.first { $0.deviceType == .builtInWideAngleCamera }
         let teleDev = discovery.devices.first { $0.deviceType == .builtInTelephotoCamera }
+        let tripleDev = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+        let dualWideDev = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+        let dualDev = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
 
         stateLock.lock()
         hasUltraWideBack = uwDev != nil
@@ -2992,37 +3100,59 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let mode = internalCaptureMode
         stateLock.unlock()
 
-        var pills: [EsperZoomPill] = []
-        let teleDisplayFactor: CGFloat = 3.0
+        let teleDisplayFactor: CGFloat
+        if let triple = tripleDev, triple.virtualDeviceSwitchOverVideoZoomFactors.count >= 2 {
+            let s0 = max(1.0, triple.virtualDeviceSwitchOverVideoZoomFactors[0].doubleValue)
+            let s1 = triple.virtualDeviceSwitchOverVideoZoomFactors[1].doubleValue
+            let ratio = CGFloat(s1 / s0)
+            teleDisplayFactor = (ratio.isFinite && ratio > 1.5) ? ratio : 3.0
+        } else if let dual = dualDev, let s0 = dual.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue {
+            let ratio = CGFloat(s0)
+            teleDisplayFactor = (ratio.isFinite && ratio > 1.5) ? ratio : 3.0
+        } else {
+            teleDisplayFactor = 3.0
+        }
+        let pills: [EsperZoomPill]
         if position == .front {
             pills = [EsperZoomPill(id: "1x", label: "1×", factor: 1.0)]
         } else {
-            if uwDev != nil {
-                pills.append(EsperZoomPill(id: "0.5x", label: ".5", factor: 0.5))
-            }
-            pills.append(EsperZoomPill(id: "1x", label: "1×", factor: 1.0))
-            pills.append(EsperZoomPill(id: "2x", label: "2×", factor: 2.0))
-            if teleDev != nil {
-                pills.append(EsperZoomPill(id: "3x", label: "3×", factor: teleDisplayFactor))
-            }
+            pills = Self.buildRearZoomPills(
+                hasUltraWide: uwDev != nil,
+                hasTelephoto: teleDev != nil,
+                teleDisplayFactor: teleDisplayFactor
+            )
         }
 
-        let hwMultiAvailable = AVCaptureMultiCamSession.isMultiCamSupported && uwDev != nil && wDev != nil
+        let hasAnyRearMultiPair = (uwDev != nil && wDev != nil) || (teleDev != nil && wDev != nil)
+        let hwMultiAvailable = AVCaptureMultiCamSession.isMultiCamSupported && hasAnyRearMultiPair
+        let photoFallbackDevice = tripleDev ?? dualWideDev ?? dualDev ?? wDev ?? uwDev ?? teleDev
+        let photoFallbackBaseZoom = photoFallbackDevice.map(Self.videoBaseZoom(for:)) ?? 1.0
         if position == .back {
             if mode == .video {
+                let virtualCandidate = tripleDev ?? dualWideDev ?? dualDev
+                let chosenVideoDevice: AVCaptureDevice?
+                if let virtualCandidate, !is4k60 || Self.deviceSupports4k60(virtualCandidate) {
+                    chosenVideoDevice = virtualCandidate
+                } else {
+                    chosenVideoDevice = wDev ?? uwDev ?? teleDev
+                }
+                let videoBaseZoom = chosenVideoDevice.map(Self.videoBaseZoom(for:)) ?? 1.0
                 return buildSingleCameraFallbackPlanOnSessionQueue(
-                    preferredDevice: wDev ?? uwDev ?? teleDev,
+                    preferredDevice: chosenVideoDevice,
                     is4k60: is4k60,
                     hwMultiAvailable: hwMultiAvailable,
                     zoomPills: pills,
                     teleDisplayFactor: teleDisplayFactor,
+                    initialDisplayZoom: targetZoom,
+                    baseZoom: videoBaseZoom,
                     diagnosticMessage: nil,
                     startRunning: startRunning
                 )
             }
             ensureWideInverseLutCachedOnSessionQueue()
             let selected = RearTelemetryScheduler.selectLensPair(
-                zoomFactor: targetZoom >= teleDisplayFactor - 0.1 && teleDev != nil ? targetZoom : (targetZoom < 0.9 ? 0.5 : 1.0),
+                zoomFactor: targetZoom,
+                teleSwitchDisplayZoom: teleDisplayFactor,
                 hasUltraWide: uwDev != nil,
                 hasWide: wDev != nil,
                 hasTelephoto: teleDev != nil
@@ -3035,11 +3165,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 let pairAllowed = supportedMultiCamSets.contains { $0.contains(pDev) && $0.contains(sDev) }
                 if !pairAllowed {
                     return buildSingleCameraFallbackPlanOnSessionQueue(
-                        preferredDevice: wDev ?? uwDev ?? teleDev,
+                        preferredDevice: photoFallbackDevice,
                         is4k60: is4k60,
                         hwMultiAvailable: hwMultiAvailable,
                         zoomPills: pills,
                         teleDisplayFactor: teleDisplayFactor,
+                        initialDisplayZoom: targetZoom,
+                        baseZoom: photoFallbackBaseZoom,
                         diagnosticMessage: "Pair \(sel.pairId.label) unsupported in supportedMultiCamDeviceSets (\(supportedMultiCamSets.count))",
                         startRunning: startRunning
                     )
@@ -3192,6 +3324,20 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         extrinsics = .identity
                     }
 
+                    let photoOut = AVCapturePhotoOutput()
+                    var addedPhotoOut: AVCapturePhotoOutput?
+                    if multi.canAddOutput(photoOut) {
+                        multi.addOutputWithNoConnections(photoOut)
+                        let photoConn = AVCaptureConnection(inputPorts: [pPort], output: photoOut)
+                        if multi.canAddConnection(photoConn) {
+                            multi.addConnection(photoConn)
+                            EsperStillPhotoPipeline.configurePhotoConnectionOrientation(photoConn)
+                            addedPhotoOut = photoOut
+                        } else {
+                            multi.removeOutput(photoOut)
+                        }
+                    }
+
                     let audioPair = attachAudioTrack(to: multi, useExplicitConnection: true)
                     inConfigBlock = false
                     multi.commitConfiguration()
@@ -3232,15 +3378,19 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         for input in multi.inputs { multi.removeInput(input) }
                         multi.commitConfiguration()
                         return buildSingleCameraFallbackPlanOnSessionQueue(
-                            preferredDevice: wDev ?? uwDev ?? teleDev,
+                            preferredDevice: photoFallbackDevice,
                             is4k60: is4k60,
                             hwMultiAvailable: hwMultiAvailable,
                             zoomPills: pills,
                             teleDisplayFactor: teleDisplayFactor,
+                            initialDisplayZoom: targetZoom,
+                            baseZoom: photoFallbackBaseZoom,
                             diagnosticMessage: msg,
                             startRunning: startRunning
                         )
                     }
+
+                    EsperStillPhotoPipeline.configureSceneMonitoring(addedPhotoOut)
 
                     let pGdc = pDev.isGeometricDistortionCorrectionSupported
                         ? pDev.isGeometricDistortionCorrectionEnabled
@@ -3260,6 +3410,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         hardwareCost: finalCost,
                         baseZoom: baseZoom,
                         teleDisplayFactor: teleDisplayFactor,
+                        previewAspectRatio: Self.portraitAspectRatio(for: pDev),
                         zoomPills: pills,
                         extrinsics: extrinsics,
                         primaryGdcEnabled: pGdc,
@@ -3273,12 +3424,11 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         shadowInputPort: sPort,
                         primaryVideoConnection: pConn,
                         shadowVideoConnection: sConn,
-                        shadowDeviceClock: sPort.clock,
                         primaryVideoOutput: pOut,
                         shadowVideoOutput: sOut,
                         audioInput: audioPair?.input,
                         audioOutput: audioPair?.output,
-                        photoOutput: nil,
+                        photoOutput: addedPhotoOut,
                         depthOutput: nil,
                         dataOutputSynchronizer: nil,
                         diagnosticMessage: nil
@@ -3292,11 +3442,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                     Self.logger.error("\(msg, privacy: .public)")
                     #endif
                     return buildSingleCameraFallbackPlanOnSessionQueue(
-                        preferredDevice: wDev ?? uwDev ?? teleDev,
+                        preferredDevice: photoFallbackDevice,
                         is4k60: is4k60,
                         hwMultiAvailable: hwMultiAvailable,
                         zoomPills: pills,
                         teleDisplayFactor: teleDisplayFactor,
+                        initialDisplayZoom: targetZoom,
+                        baseZoom: photoFallbackBaseZoom,
                         diagnosticMessage: msg,
                         startRunning: startRunning
                     )
@@ -3304,11 +3456,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             }
 
             return buildSingleCameraFallbackPlanOnSessionQueue(
-                preferredDevice: wDev ?? uwDev ?? teleDev,
+                preferredDevice: photoFallbackDevice,
                 is4k60: is4k60,
                 hwMultiAvailable: hwMultiAvailable,
                 zoomPills: pills,
                 teleDisplayFactor: teleDisplayFactor,
+                initialDisplayZoom: targetZoom,
+                baseZoom: photoFallbackBaseZoom,
                 diagnosticMessage: nil,
                 startRunning: startRunning
             )
@@ -3323,18 +3477,51 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
     }
 
+    private static func portraitAspectRatio(for device: AVCaptureDevice?) -> CGFloat {
+        guard let device else { return 9.0 / 16.0 }
+        let d = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let w = CGFloat(min(d.width, d.height))
+        let h = CGFloat(max(d.width, d.height))
+        guard w > 0, h > 0 else { return 9.0 / 16.0 }
+        return w / h
+    }
+
+    private static func deviceSupports4k60(_ device: AVCaptureDevice) -> Bool {
+        device.formats.contains { fmt in
+            let d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            return d.width >= 3840 && fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60.0 }
+        }
+    }
+
+    private static func videoBaseZoom(for device: AVCaptureDevice) -> CGFloat {
+        if device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera {
+            let wideSwitch = CGFloat(device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
+            return (wideSwitch.isFinite && wideSwitch > 0.1) ? (1.0 / wideSwitch) : 0.5
+        }
+        if device.deviceType == .builtInUltraWideCamera {
+            return 0.5
+        }
+        return 1.0
+    }
+
     private func buildSingleCameraFallbackPlanOnSessionQueue(
         preferredDevice: AVCaptureDevice?,
         is4k60: Bool,
         hwMultiAvailable: Bool,
         zoomPills: [EsperZoomPill],
         teleDisplayFactor: CGFloat,
+        initialDisplayZoom: CGFloat = 1.0,
+        baseZoom: CGFloat = 1.0,
         diagnosticMessage: String?,
         startRunning: Bool
     ) -> BuiltSessionPlan {
         let session = AVCaptureSession()
         session.beginConfiguration()
-        session.sessionPreset = is4k60 ? .hd4K3840x2160 : .high
+        if is4k60 && session.canSetSessionPreset(.hd4K3840x2160) {
+            session.sessionPreset = .hd4K3840x2160
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        }
         guard let device = preferredDevice ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let input = try? AVCaptureDeviceInput(device: device) else {
             session.commitConfiguration()
@@ -3361,7 +3548,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 shadowInputPort: nil,
                 primaryVideoConnection: nil,
                 shadowVideoConnection: nil,
-                shadowDeviceClock: nil,
                 primaryVideoOutput: nil,
                 shadowVideoOutput: nil,
                 audioInput: nil,
@@ -3392,6 +3578,18 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             device.unlockForConfiguration()
         }
 
+        let initDevZoom = EsperCameraTransitionState.clampedDeviceZoom(
+            displayZoom: initialDisplayZoom,
+            baseZoom: baseZoom,
+            deviceMinZoom: device.minAvailableVideoZoomFactor,
+            deviceMaxZoom: device.maxAvailableVideoZoomFactor,
+            formatMaxZoom: device.activeFormat.videoMaxZoomFactor
+        )
+        if (try? device.lockForConfiguration()) != nil {
+            device.videoZoomFactor = initDevZoom
+            device.unlockForConfiguration()
+        }
+
         let vOut = AVCaptureVideoDataOutput()
         vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
         vOut.alwaysDiscardsLateVideoFrames = true
@@ -3408,12 +3606,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         var addedPhotoOut: AVCapturePhotoOutput?
         if session.canAddOutput(pOut) {
             session.addOutput(pOut)
+            if let conn = pOut.connection(with: .video) {
+                EsperStillPhotoPipeline.configurePhotoConnectionOrientation(conn)
+            }
             addedPhotoOut = pOut
         }
 
         let audioPair = attachAudioTrack(to: session, useExplicitConnection: false)
         session.commitConfiguration()
-        Self.configurePhotoOutputSceneMonitoring(addedPhotoOut)
+        EsperStillPhotoPipeline.configureSceneMonitoring(addedPhotoOut)
         return BuiltSessionPlan(
             position: .back,
             startRunning: startRunning,
@@ -3424,8 +3625,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             activePair: .none,
             activeLens: .wide,
             hardwareCost: 0,
-            baseZoom: 1.0,
+            baseZoom: baseZoom,
             teleDisplayFactor: teleDisplayFactor,
+            previewAspectRatio: Self.portraitAspectRatio(for: device),
             zoomPills: zoomPills,
             extrinsics: .identity,
             frontFormatSummary: nil,
@@ -3437,7 +3639,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             shadowInputPort: nil,
             primaryVideoConnection: nil,
             shadowVideoConnection: nil,
-            shadowDeviceClock: nil,
             primaryVideoOutput: vOut,
             shadowVideoOutput: nil,
             audioInput: audioPair?.input,
@@ -3496,7 +3697,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 shadowInputPort: nil,
                 primaryVideoConnection: nil,
                 shadowVideoConnection: nil,
-                shadowDeviceClock: nil,
                 primaryVideoOutput: nil,
                 shadowVideoOutput: nil,
                 audioInput: nil,
@@ -3580,6 +3780,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             if pOut.isDepthDataDeliverySupported {
                 pOut.isDepthDataDeliveryEnabled = false
             }
+            if let conn = pOut.connection(with: .video) {
+                EsperStillPhotoPipeline.configurePhotoConnectionOrientation(conn)
+            }
             addedPhotoOut = pOut
         }
 
@@ -3623,7 +3826,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             device.unlockForConfiguration()
         }
         session.commitConfiguration()
-        Self.configurePhotoOutputSceneMonitoring(addedPhotoOut)
+        EsperStillPhotoPipeline.configureSceneMonitoring(addedPhotoOut)
 
         let finalSummary = configuredSync ? summaryStr : (tdAvailable ? "NO_DEPTH_OUT" : "NO_TD")
         return BuiltSessionPlan(
@@ -3638,6 +3841,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             hardwareCost: 0,
             baseZoom: 1.0,
             teleDisplayFactor: teleDisplayFactor,
+            previewAspectRatio: Self.portraitAspectRatio(for: device),
             zoomPills: zoomPills,
             extrinsics: .identity,
             frontFormatSummary: finalSummary,
@@ -3649,7 +3853,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             shadowInputPort: nil,
             primaryVideoConnection: nil,
             shadowVideoConnection: nil,
-            shadowDeviceClock: nil,
             primaryVideoOutput: vOut,
             shadowVideoOutput: nil,
             audioInput: audioPair?.input,
@@ -3776,20 +3979,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: return 1
         default: return 2
         }
-    }
-
-    /// Enables `.auto` scene monitoring at the photo output's `maxPhotoQualityPrioritization`
-    /// so iOS evaluates multi-frame stabilization before marking a scene as `isFlashScene`.
-    private static func configurePhotoOutputSceneMonitoring(_ photoOutput: AVCapturePhotoOutput?) {
-        guard let photoOutput else { return }
-        let monitor = photoOutput.availablePhotoCodecTypes.contains(.jpeg)
-            ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-            : AVCapturePhotoSettings()
-        if photoOutput.supportedFlashModes.contains(.auto) {
-            monitor.flashMode = .auto
-        }
-        monitor.photoQualityPrioritization = photoOutput.maxPhotoQualityPrioritization
-        photoOutput.photoSettingsForSceneMonitoring = monitor
     }
 
     /// Caps front TrueDepth within `[minFps, maxFps]` (`[24, 30] fps`) and disables Auto-FPS,
@@ -4003,39 +4192,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             intrinsics: intrinsics,
             intrinsicsFromAttachment: fromAttachment
         )
-    }
-
-    private static func encodeJpegFromPixelBuffer(_ pb: CVPixelBuffer) -> Data? {
-        #if canImport(CoreImage)
-        let ciImage = CIImage(cvPixelBuffer: pb).oriented(.right)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        return sharedCiContext.jpegRepresentation(
-            of: ciImage,
-            colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.94]
-        )
-        #else
-        return nil
-        #endif
-    }
-
-    private func enqueueStillJpegEncoding(
-        _ continuation: CheckedContinuation<(data: Data, ptsNs: UInt64)?, Never>?,
-        sampleBuffer: CMSampleBuffer,
-        ptsNs: UInt64
-    ) {
-        guard let continuation else { return }
-        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            stillEncodingQueue.async {
-                if let jpeg = Self.encodeJpegFromPixelBuffer(pb) {
-                    continuation.resume(returning: (data: jpeg, ptsNs: ptsNs))
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
-        } else {
-            continuation.resume(returning: nil)
-        }
     }
 
     private final class ZeroizableRearPayload: @unchecked Sendable {
@@ -4346,7 +4502,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.unlock()
 
         let sanitizedBlock = Self.applyAudioTransientBlanking(block: rawBlock, blankUntilNs: blankUntil)
-        engine.pushAudioPcmBlock(sanitizedBlock)
         writer?.appendAudioSampleBuffer(sampleBuffer, telemetryBlock: sanitizedBlock)
     }
 
@@ -4356,9 +4511,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.lock()
         lastPrimaryFrameHostUs = frameArrivalHostUs
         let writer = activeSegmentWriter
-        let stillCont = pendingStillJpegContinuation
-        pendingStillJpegContinuation = nil
-        pendingStillJpegToken = nil
         let isVideoOrRec = (internalCaptureMode == .video) || internalIsRecording
         if !isVideoOrRec {
             windowPrimaryFrameCount += 1
@@ -4372,7 +4524,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             from: sampleBuffer,
             sourceClock: previewSession.synchronizationClock
         ) ?? Self.currentHostTimeNs()
-        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer, ptsNs: framePtsNs)
 
         // Video Mode is telemetry-blind: skip Layer 1 window evaluation.
         guard !isVideoOrRec else {
@@ -4546,9 +4697,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.lock()
         lastPrimaryFrameHostUs = frameArrivalHostUs
         let writer = activeSegmentWriter
-        let stillCont = pendingStillJpegContinuation
-        pendingStillJpegContinuation = nil
-        pendingStillJpegToken = nil
         let isVideoOrRec = (internalCaptureMode == .video) || internalIsRecording
         let pDev = primaryDevice
         if !isVideoOrRec {
@@ -4557,7 +4705,6 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         stateLock.unlock()
 
         writer?.appendVideoSampleBuffer(sampleBuffer)
-        enqueueStillJpegEncoding(stillCont, sampleBuffer: sampleBuffer, ptsNs: pPtsNs)
 
         guard !isVideoOrRec else {
             return
@@ -4733,12 +4880,8 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             stateLock.lock()
             lastPrimaryFrameHostUs = frameArrivalHostUs
             let writer = activeSegmentWriter
-            let stillCont = pendingStillJpegContinuation
-            pendingStillJpegContinuation = nil
-            pendingStillJpegToken = nil
             stateLock.unlock()
             writer?.appendVideoSampleBuffer(vSync.sampleBuffer)
-            enqueueStillJpegEncoding(stillCont, sampleBuffer: vSync.sampleBuffer, ptsNs: vNs ?? Self.currentHostTimeNs())
         }
 
         let dUs: UInt64?

@@ -3,6 +3,8 @@ import UIKit
 import AVFoundation
 import Photos
 import CryptoKit
+import LinkPresentation
+import UniformTypeIdentifiers
 import EsperCore
 import EsperCapture
 import EsperSensors
@@ -26,24 +28,51 @@ public enum CaptureState: Equatable {
     case finalizing
 }
 
+/// Standalone media item opened directly from Files, Share Sheet ("Share → Esper"),
+/// Photo Library Upload, or the Dev Mode toast.
+public struct ImportedViewerItem: Identifiable, Equatable {
+    public let id: UUID
+    public let url: URL
+    public let assetLocalId: String?
+    public let report: VerificationReport?
+
+    public init(id: UUID = UUID(), url: URL, assetLocalId: String? = nil, report: VerificationReport? = nil) {
+        self.id = id
+        self.url = url
+        self.assetLocalId = assetLocalId
+        self.report = report
+    }
+
+    public static func == (lhs: ImportedViewerItem, rhs: ImportedViewerItem) -> Bool {
+        lhs.id == rhs.id && lhs.url == rhs.url && lhs.assetLocalId == rhs.assetLocalId
+    }
+}
+
 // MARK: - CaptureViewModel
 
 /// Root coordinator wiring `EsperCaptureController`, `EsperSensorManager` (100 Hz),
 /// `EsperSecurityManager`, `EsperStorageManager`, and `EsperAlbumService`.
 @MainActor
 public final class CaptureViewModel: ObservableObject {
-    @Published public var permissionState: PermissionState = .checking
+    @Published public var permissionState: PermissionState = .checking {
+        didSet {
+            if permissionState == .granted {
+                scheduleFirstLaunchOnboardingIfNeeded()
+            }
+        }
+    }
     @Published public var captureState: CaptureState = .idle
     @Published public var recordingSeconds: Int = 0
-    @Published public var segmentCount: Int = 0
-    @Published public var isSecureEnclave: Bool = false
-    @Published public var hasMultiCam: Bool = false
     @Published public var attestationStatus: EsperAttestationStatus = .notEnrolled
 
     @Published public var showGallery: Bool = false
     @Published public var showMediaPicker: Bool = false
+    @Published public var showFileImporter: Bool = false
+    @Published public var importErrorAlertMessage: String? = nil
     @Published public var showInfoSheet: Bool = false
-    @Published public var showViewer: Bool = false
+    @Published public private(set) var isOnboardingPresentation: Bool = false
+    @Published public var activeImportedItem: ImportedViewerItem? = nil
+    @Published public private(set) var externalImportNonce: UInt64 = 0
     @Published public var isImporting: Bool = false
     @Published public var errorMessage: String?
     @Published public var activePipelineAlert: EsperPipelineAlert?
@@ -51,9 +80,15 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var recoveryStatusBanner: String?
     @Published public var isThermalBannerActive: Bool = false
 
-    @Published public var viewerMediaURL: URL?
-    @Published public var viewerAssetLocalId: String?
-    @Published public var viewerReport: VerificationReport?
+    public var showViewer: Bool {
+        activeImportedItem != nil
+    }
+
+    public var isModalHostPresented: Bool {
+        showGallery || activeImportedItem != nil
+    }
+
+    private var latestImportRequestId: UInt64 = 0
     public var pendingImportedSelection: (url: URL, assetLocalId: String?)?
     public var isMediaPickerDismissed: Bool = true
     private var activeScreenFlashCount: Int = 0
@@ -67,12 +102,18 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var isAnonymousMode: Bool = false
     @Published public var isDeveloperMode: Bool {
         didSet {
+            #if DEBUG
             UserDefaults.standard.set(isDeveloperMode, forKey: Self.developerModeDefaultsKey)
             if isDeveloperMode {
                 startLiveTelemetryPollingIfNeeded()
             } else {
                 stopLiveTelemetryPolling()
             }
+            #else
+            if isDeveloperMode {
+                isDeveloperMode = false
+            }
+            #endif
         }
     }
 
@@ -83,7 +124,11 @@ public final class CaptureViewModel: ObservableObject {
     @Published public var lastPhotoURL: URL?
     @Published public private(set) var isCapturingPhoto: Bool = false
 
+    #if DEBUG
     private static let developerModeDefaultsKey = "esperDeveloperModeEnabled"
+    #endif
+    private let onboardingPreference = EsperOnboardingPreference()
+    private var onboardingTask: Task<Void, Never>?
     private var liveTelemetryTask: Task<Void, Never>?
     private var isEvaluatingLiveTelemetry: Bool = false
 
@@ -129,25 +174,16 @@ public final class CaptureViewModel: ObservableObject {
         #endif
     }
 
-    public var hasRearCamera: Bool {
-        #if targetEnvironment(simulator)
-        return false
-        #else
-        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
-        #endif
-    }
-
     public init() {
         #if DEBUG
-        let defaultDevMode = true
-        #else
-        let defaultDevMode = false
-        #endif
         if UserDefaults.standard.object(forKey: Self.developerModeDefaultsKey) != nil {
             self.isDeveloperMode = UserDefaults.standard.bool(forKey: Self.developerModeDefaultsKey)
         } else {
-            self.isDeveloperMode = defaultDevMode
+            self.isDeveloperMode = true
         }
+        #else
+        self.isDeveloperMode = false
+        #endif
 
         checkHardwareSecurity()
 
@@ -239,7 +275,6 @@ public final class CaptureViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.stopHealthWatchdog()
-                EsperAlbumService.cleanupTemporaryImports()
             }
         }
         #endif
@@ -258,12 +293,49 @@ public final class CaptureViewModel: ObservableObject {
         }
         healthWatchdogTask?.cancel()
         recoveryTask?.cancel()
+        onboardingTask?.cancel()
+    }
+
+    public func presentInfoCards() {
+        onboardingTask?.cancel()
+        onboardingTask = nil
+        onboardingPreference.markCompleted()
+        isOnboardingPresentation = false
+        showInfoSheet = true
+    }
+
+    public func dismissInfoCards() {
+        onboardingTask?.cancel()
+        onboardingTask = nil
+        if isOnboardingPresentation {
+            onboardingPreference.markCompleted()
+        }
+        isOnboardingPresentation = false
+        showInfoSheet = false
+    }
+
+    private func scheduleFirstLaunchOnboardingIfNeeded() {
+        guard onboardingPreference.shouldPresentAutomatically(),
+              !showInfoSheet,
+              onboardingTask == nil else {
+            return
+        }
+        onboardingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.onboardingTask = nil
+            guard self.permissionState == .granted,
+                  self.onboardingPreference.shouldPresentAutomatically(),
+                  !self.showInfoSheet else {
+                return
+            }
+            self.isOnboardingPresentation = true
+            self.showInfoSheet = true
+        }
     }
 
     private func checkHardwareSecurity() {
         #if !targetEnvironment(simulator) && !os(macOS)
-        self.isSecureEnclave = SecureEnclave.isAvailable
-        self.hasMultiCam = AVCaptureMultiCamSession.isMultiCamSupported
         #if DEBUG
         let allowDevAttest = true
         #else
@@ -272,8 +344,6 @@ public final class CaptureViewModel: ObservableObject {
         let signer = securityManager.createSigner(testMode: false, ephemeral: false, allowDevAttestation: allowDevAttest)
         self.attestationStatus = signer.attestationStatus(allowDevEnv: allowDevAttest)
         #else
-        self.isSecureEnclave = false
-        self.hasMultiCam = false
         self.attestationStatus = .mockTestMode
         #endif
     }
@@ -361,9 +431,9 @@ public final class CaptureViewModel: ObservableObject {
     public func continueWithSimulatorMode() {
         #if DEBUG
         self.useSimulatedFeedOverride = true
-        #endif
         self.permissionState = .granted
         startLiveTelemetryPollingIfNeeded()
+        #endif
     }
 
     public func startLiveTelemetryPollingIfNeeded() {
@@ -410,7 +480,6 @@ public final class CaptureViewModel: ObservableObject {
         do {
             let paths = try storageManager.createSessionPaths(isProfile2: isAnonymousMode)
             self.currentPaths = paths
-            self.segmentCount = 0
             self.recordingSeconds = 0
             self.lastPhotoReport = nil
             self.lastPhotoLeaf0 = nil
@@ -475,12 +544,6 @@ public final class CaptureViewModel: ObservableObject {
                 analysisWidth: analysisWidth,
                 analysisHeight: analysisHeight,
                 fps: 30,
-                onSegmentSealed: { [weak self] count in
-                    Task { @MainActor [weak self] in
-                        guard let self = self, self.captureState == .recording else { return }
-                        self.segmentCount = count
-                    }
-                },
                 audioChannelCount: audioCfg.channels,
                 audioSampleRate: audioCfg.sampleRate,
                 sessionId: paths.sessionId
@@ -534,8 +597,7 @@ public final class CaptureViewModel: ObservableObject {
 
         do {
             if let writer = writer {
-                let total = await writer.finish()
-                self.segmentCount = max(self.segmentCount, total)
+                _ = await writer.finish()
                 if let captureErr = writer.captureError {
                     _ = try? session.stop()
                     self.activeSession = nil
@@ -594,17 +656,8 @@ public final class CaptureViewModel: ObservableObject {
                 )
             }
 
-            let report = await EsperCore.verify(
-                at: paths.finalizedURL,
-                allowTestRoots: isSimulator || allowDevTestRoots,
-                verifyRedacted: true
-            )
-            self.viewerMediaURL = paths.finalizedURL
-            self.viewerAssetLocalId = savedAssetId
-            self.viewerReport = report
             self.captureState = .idle
             self.healthMonitor.setRecording(false)
-            self.showViewer = true
         } catch {
             if paths.isProfile2 {
                 EsperEphemeralKeyStore.destroyKey(sessionId: paths.sessionId)
@@ -717,6 +770,7 @@ public final class CaptureViewModel: ObservableObject {
                     cryptoSuiteId: signer.cryptoSuiteId
                 )
             } else {
+                captureController.triggerShutterBlink()
                 let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
                 signedJpeg = try engine.capturePhoto(
                     signer: signer,
@@ -729,6 +783,7 @@ public final class CaptureViewModel: ObservableObject {
                 )
             }
             #else
+            captureController.triggerShutterBlink()
             let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
             signedJpeg = try engine.capturePhoto(
                 signer: signer,
@@ -847,6 +902,84 @@ public final class CaptureViewModel: ObservableObject {
         showMediaPicker = true
     }
 
+    public func presentFileImporter() {
+        errorMessage = nil
+        importErrorAlertMessage = nil
+        showFileImporter = true
+    }
+
+    public func openImportedViewer(url: URL, assetLocalId: String? = nil, report: VerificationReport? = nil) {
+        if let previous = activeImportedItem, previous.url != url {
+            EsperAlbumService.cleanupTemporaryImportIfOwned(previous.url)
+        }
+        activeImportedItem = ImportedViewerItem(url: url, assetLocalId: assetLocalId, report: report)
+    }
+
+    public func dismissImportedViewer() {
+        guard let old = activeImportedItem else { return }
+        activeImportedItem = nil
+        EsperAlbumService.cleanupTemporaryImportIfOwned(old.url)
+    }
+
+    public func dismissGallery() {
+        showGallery = false
+    }
+
+    public func handleImportedFileURL(_ url: URL) {
+        latestImportRequestId &+= 1
+        let reqId = latestImportRequestId
+
+        showInfoSheet = false
+        showMediaPicker = false
+        showFileImporter = false
+        externalImportNonce &+= 1
+        isImporting = true
+        errorMessage = nil
+        importErrorAlertMessage = nil
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let tempDir = try EsperAlbumService.prepareProtectedImportDirectory()
+                let preparedURL = try await Task.detached(priority: .userInitiated) { () -> URL in
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                        if let inboxURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+                            .appendingPathComponent("Inbox", isDirectory: true)
+                            .resolvingSymlinksInPath()
+                            .standardizedFileURL {
+                            let parentPath = url.deletingLastPathComponent()
+                                .resolvingSymlinksInPath()
+                                .standardizedFileURL
+                                .path
+                            let inboxPath = inboxURL.path.hasSuffix("/") ? String(inboxURL.path.dropLast()) : inboxURL.path
+                            if parentPath == inboxPath || parentPath.hasPrefix(inboxPath + "/") {
+                                try? FileManager.default.removeItem(at: url)
+                            }
+                        }
+                    }
+                    return try EsperImportValidator.prepareForVerification(sourceURL: url, into: tempDir)
+                }.value
+                guard self.latestImportRequestId == reqId else {
+                    EsperAlbumService.cleanupTemporaryImportIfOwned(preparedURL)
+                    return
+                }
+                await self.evaluateImportedMedia(at: preparedURL, assetLocalId: nil, requestId: reqId)
+            } catch {
+                guard self.latestImportRequestId == reqId else { return }
+                self.isImporting = false
+                if let importErr = error as? EsperImportError {
+                    self.importErrorAlertMessage = importErr.localizedDescription
+                } else {
+                    self.importErrorAlertMessage = "This file couldn’t be opened: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     public func handleMediaPickerDismissed() {
         isMediaPickerDismissed = true
         processPendingImportIfNeeded()
@@ -867,7 +1000,14 @@ public final class CaptureViewModel: ObservableObject {
         }
     }
 
-    public func evaluateImportedMedia(at url: URL, assetLocalId: String? = nil) async {
+    public func evaluateImportedMedia(at url: URL, assetLocalId: String? = nil, requestId: UInt64? = nil) async {
+        let reqId: UInt64
+        if let provided = requestId {
+            reqId = provided
+        } else {
+            latestImportRequestId &+= 1
+            reqId = latestImportRequestId
+        }
         isImporting = true
         errorMessage = nil
 
@@ -877,11 +1017,15 @@ public final class CaptureViewModel: ObservableObject {
             allowTestRoots: isSimulator || allowDevTestRoots,
             verifyRedacted: true
         )
-        self.viewerMediaURL = targetURL
-        self.viewerAssetLocalId = assetLocalId
-        self.viewerReport = report
-        self.isImporting = false
-        self.showViewer = true
+        guard latestImportRequestId == reqId else {
+            EsperAlbumService.cleanupTemporaryImportIfOwned(url)
+            return
+        }
+        if url != targetURL {
+            EsperAlbumService.cleanupTemporaryImportIfOwned(url)
+        }
+        openImportedViewer(url: targetURL, assetLocalId: assetLocalId, report: report)
+        isImporting = false
     }
 
     // MARK: - Self-Healing Pipeline Recovery & Alert Escalation
@@ -1090,37 +1234,83 @@ public final class CaptureViewModel: ObservableObject {
 // MARK: - Share Sheet Helpers
 
 final class EsperMediaActivityItemSource: NSObject, UIActivityItemSource {
-    private let url: URL
+    private let rawURL: URL
+    private let zipURL: URL
+    private let isPhoto: Bool
+    private let thumbnail: UIImage?
+    private let displayTitle: String
 
-    init(url: URL) {
-        self.url = url
+    init(rawURL: URL, zipURL: URL, isPhoto: Bool, thumbnail: UIImage? = nil) {
+        self.rawURL = rawURL
+        self.zipURL = zipURL
+        self.isPhoto = isPhoto
+        self.thumbnail = thumbnail
+        self.displayTitle = isPhoto ? "Esper Sealed Photo" : "Esper Sealed Video"
         super.init()
     }
 
+    private func usesRawFile(for activityType: UIActivity.ActivityType?) -> Bool {
+        guard let activityType else { return false }
+        if activityType == .airDrop {
+            return true
+        }
+        return activityType.rawValue.contains("SaveToFiles")
+    }
+
     func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
-        url
+        zipURL
     }
 
     func activityViewController(
         _ activityViewController: UIActivityViewController,
         itemForActivityType activityType: UIActivity.ActivityType?
     ) -> Any? {
-        url
+        usesRawFile(for: activityType) ? rawURL : zipURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        dataTypeIdentifierForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        if usesRawFile(for: activityType) {
+            return isPhoto ? UTType.jpeg.identifier : UTType.mpeg4Movie.identifier
+        }
+        return UTType.zip.identifier
     }
 
     func activityViewController(
         _ activityViewController: UIActivityViewController,
         subjectForActivityType activityType: UIActivity.ActivityType?
     ) -> String {
-        "Esper Verified Media"
+        displayTitle
+    }
+
+    func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
+        let metadata = LPLinkMetadata()
+        metadata.title = displayTitle
+        metadata.originalURL = zipURL
+        if let thumbnail {
+            let provider = NSItemProvider(object: thumbnail)
+            metadata.imageProvider = provider
+            metadata.iconProvider = provider
+        }
+        return metadata
     }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
+    var onComplete: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let completion = onComplete
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
@@ -1197,50 +1387,71 @@ private struct PermissionDeniedView: View {
 
 struct ContentView: View {
     @StateObject private var viewModel = CaptureViewModel()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            switch viewModel.permissionState {
-            case .checking:
-                ZStack {
-                    Color.black.ignoresSafeArea()
-                    ProgressView("Initializing Esper...")
-                        .tint(.white)
-                        .foregroundColor(.white)
+        ZStack {
+            Group {
+                switch viewModel.permissionState {
+                case .checking:
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        ProgressView("Initializing Esper...")
+                            .tint(.white)
+                            .foregroundColor(.white)
+                    }
+                case .notDetermined:
+                    PermissionsPromptView(
+                        onRequest: { Task { await viewModel.requestPermissions() } },
+                        onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                    )
+                case .denied(let camera, let audio):
+                    PermissionDeniedView(
+                        cameraDenied: camera,
+                        audioDenied: audio,
+                        onOpenSettings: { viewModel.openSettings() },
+                        onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                    )
+                case .granted:
+                    CameraViewfinderView(
+                        viewModel: viewModel,
+                        captureController: viewModel.captureController,
+                        albumService: viewModel.albumService
+                    )
                 }
-            case .notDetermined:
-                PermissionsPromptView(
-                    onRequest: { Task { await viewModel.requestPermissions() } },
-                    onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+            }
+
+            if viewModel.showInfoSheet {
+                EsperGuideCardOverlay(
+                    isOnboarding: viewModel.isOnboardingPresentation,
+                    showDeveloperFooter: viewModel.isDeveloperMode && !viewModel.isOnboardingPresentation,
+                    attestationStatusLabel: viewModel.attestationStatus.displayLabel,
+                    onReenrollAppAttest: viewModel.isSimulator ? nil : {
+                        Task { await viewModel.reenrollAppAttest() }
+                    },
+                    onDismiss: {
+                        viewModel.dismissInfoCards()
+                    }
                 )
-            case .denied(let camera, let audio):
-                PermissionDeniedView(
-                    cameraDenied: camera,
-                    audioDenied: audio,
-                    onOpenSettings: { viewModel.openSettings() },
-                    onSimulatorBypass: { viewModel.continueWithSimulatorMode() }
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .scale(scale: 0.94))
                 )
-            case .granted:
-                CameraViewfinderView(
-                    viewModel: viewModel,
-                    captureController: viewModel.captureController,
-                    albumService: viewModel.albumService
-                )
+                .zIndex(10)
+            }
+            if viewModel.isImporting && !viewModel.isModalHostPresented {
+                OpeningMediaHUD()
+                    .transition(.opacity)
+                    .zIndex(20)
             }
         }
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.84),
+            value: viewModel.showInfoSheet
+        )
         .task {
             await viewModel.checkPermissions()
-        }
-        .sheet(isPresented: $viewModel.showInfoSheet) {
-            EsperInfoSheet(
-                isDeveloperMode: $viewModel.isDeveloperMode,
-                attestationStatusLabel: viewModel.attestationStatus.displayLabel,
-                onReenrollAppAttest: viewModel.isSimulator ? nil : {
-                    Task { await viewModel.reenrollAppAttest() }
-                }
-            ) {
-                viewModel.showInfoSheet = false
-            }
         }
         .sheet(
             isPresented: $viewModel.showMediaPicker,
@@ -1258,31 +1469,49 @@ struct ContentView: View {
                 }
             )
         }
-        .fullScreenCover(isPresented: $viewModel.showGallery) {
-            GalleryViewerView(
-                albumService: viewModel.albumService,
-                storageManager: viewModel.storageManager,
-                allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
-                isDeveloperMode: viewModel.isDeveloperMode,
-                onDismiss: { viewModel.showGallery = false }
-            )
-        }
-        .fullScreenCover(isPresented: $viewModel.showViewer) {
-            if let url = viewModel.viewerMediaURL {
-                AssetFullScreenViewer(
-                    initialURL: url,
-                    initialAssetLocalId: viewModel.viewerAssetLocalId,
-                    initialReport: viewModel.viewerReport,
-                    albumService: viewModel.albumService,
-                    storageManager: viewModel.storageManager,
-                    allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
-                    isDeveloperMode: viewModel.isDeveloperMode,
-                    onDismiss: {
-                        viewModel.showViewer = false
-                        EsperAlbumService.cleanupTemporaryImportIfOwned(url)
-                    }
-                )
+        .fileImporter(
+            isPresented: $viewModel.showFileImporter,
+            allowedContentTypes: [.zip, .jpeg, .mpeg4Movie, .quickTimeMovie],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                viewModel.handleImportedFileURL(url)
+            case .failure(let error):
+                viewModel.importErrorAlertMessage = "This file couldn’t be opened: \(error.localizedDescription)"
             }
+        }
+        .onOpenURL { url in
+            viewModel.handleImportedFileURL(url)
+        }
+        .alert(
+            "Can’t Open File",
+            isPresented: Binding(
+                get: { viewModel.importErrorAlertMessage != nil && !viewModel.isModalHostPresented },
+                set: { isPresented in
+                    if !isPresented {
+                        viewModel.importErrorAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.importErrorAlertMessage ?? "")
+        }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { viewModel.isModalHostPresented },
+                set: { isPresented in
+                    if !isPresented {
+                        viewModel.dismissImportedViewer()
+                        viewModel.dismissGallery()
+                    }
+                }
+            )
+        ) {
+            EsperModalHost(viewModel: viewModel)
         }
         .alert(
             viewModel.activePipelineAlert?.title ?? "",
@@ -1321,6 +1550,97 @@ struct ContentView: View {
             } else {
                 Text(alert.message)
             }
+        }
+    }
+}
+
+// MARK: - Unified Modal Host & Import HUD
+
+private struct OpeningMediaHUD: View {
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.1)
+                Text("Opening & verifying…")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 26)
+            .padding(.vertical, 20)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct EsperModalHost: View {
+    @ObservedObject var viewModel: CaptureViewModel
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if viewModel.showGallery {
+                GalleryViewerView(
+                    albumService: viewModel.albumService,
+                    storageManager: viewModel.storageManager,
+                    allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
+                    isDeveloperMode: viewModel.isDeveloperMode,
+                    externalImportNonce: viewModel.externalImportNonce,
+                    isOccludedByExternalViewer: viewModel.activeImportedItem != nil,
+                    onDismiss: { viewModel.dismissGallery() }
+                )
+                .zIndex(1)
+            }
+
+            if let item = viewModel.activeImportedItem {
+                AssetFullScreenViewer(
+                    initialURL: item.url,
+                    initialAssetLocalId: item.assetLocalId,
+                    initialReport: item.report,
+                    albumService: viewModel.albumService,
+                    storageManager: viewModel.storageManager,
+                    allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
+                    isDeveloperMode: viewModel.isDeveloperMode,
+                    externalImportNonce: viewModel.externalImportNonce,
+                    onDismiss: { viewModel.dismissImportedViewer() }
+                )
+                .id(item.id)
+                .transition(.opacity)
+                .zIndex(20)
+            }
+
+            if viewModel.isImporting {
+                OpeningMediaHUD()
+                    .transition(.opacity)
+                    .zIndex(30)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .animation(.easeInOut(duration: 0.18), value: viewModel.activeImportedItem?.id)
+        .animation(.easeInOut(duration: 0.16), value: viewModel.isImporting)
+        .alert(
+            "Can’t Open File",
+            isPresented: Binding(
+                get: { viewModel.importErrorAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        viewModel.importErrorAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.importErrorAlertMessage ?? "")
         }
     }
 }

@@ -25,6 +25,7 @@ This architectural reset keeps the entire protocol on a **clean-slate v1** wire 
 2. **Stage 3 Deterministic Single-Shot Photo Pipeline (`crates/esper-telemetry`):**
    - Port `tools/lab/stage3_deterministic.py` 1-to-1 using strictly deterministic IEEE-754 `f64` (`libm`), zero dynamic SIFT/RNG libraries:
      - **Rear (`EXT_ID_REAR_V1 = 1`):** Multi-scale deterministic Shi-Tomasi (`960x540` work resolution), pyramid epipolar ZNCC matching (`L1` half-res + `L0` bidirectional sub-pixel), calibrated essential-matrix epipolar orthogonality gate (`epi_ok_pct >= 70%`, `tau_epi = max(2.25 * sigma_perp, 300 urad)`), 300-iteration deterministic SplitMix64 RANSAC homography + 5-iteration Huber IRLS, and a `6x4` spatial tile classification grid.
+       - *Amendment (2026-12-29, `LENS_PAIR_TELE_W` GDC):* Bit 5 (`ultrawide_gdc_on`) is enforced only for pairs that include the UltraWide lens (`LENS_PAIR_UW_W` checks `primary_gdc_enabled`; `LENS_PAIR_W_UW` checks `shadow_gdc_enabled`). `LENS_PAIR_TELE_W` (Telephoto primary + Wide shadow) has no UltraWide lens, so it records `ultrawide_gdc_on = false` honestly and is not rejected with `CalibrationViolation` or `ULTRAWIDE_GDC_DISABLED`. Wire encoding is unchanged.
      - **Front (`EXT_ID_FRONT_V1 = 2`):** Unfiltered TrueDepth `DepthFloat16` rectification, deterministic plane RANSAC + IRLS (`K_SIGMA = 2.25`, `tau_mm = 2.25 * sigma_depth`), and matching `6x4` tile classification grid.
    - **3-Constant Holistic Rule:**
      - If `ext_id == 0` -> `TELEMETRY_ABSENT`.

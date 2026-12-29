@@ -8,8 +8,8 @@ use crate::math::{
     splitmix64, SEED_STAGE3,
 };
 use esper_types::{
-    CaptureStatus, RearExtV1, TileMap6x4, TileState, LENS_PAIR_UW_W, TILE_COLS, TILE_COUNT,
-    TILE_ROWS,
+    CaptureStatus, RearExtV1, TileMap6x4, TileState, LENS_PAIR_UW_W, LENS_PAIR_W_UW, TILE_COLS,
+    TILE_COUNT, TILE_ROWS,
 };
 use libm::{fabs, floor, hypot, round, sqrt};
 
@@ -1236,14 +1236,16 @@ fn empty_rear_result(
 
 /// Executes deterministic Stage 3 Rear stereo analysis on one synchronized Y-plane pair.
 pub fn analyze_rear_stereo(input: &RearStereoInput<'_>) -> RearStereoResult {
-    // Require hardware GDC on whichever lens in the pair is UltraWide
-    let ultrawide_gdc_on = if input.lens_pair_id == LENS_PAIR_UW_W {
-        input.primary_gdc_enabled
-    } else {
-        input.shadow_gdc_enabled
+    // Require hardware GDC only on pairs containing UltraWide (`UW_W`, `W_UW`).
+    // `TELE_W` (Telephoto primary + Wide shadow) has no UltraWide lens, so `ultrawide_gdc_on` is `false` honestly.
+    let requires_ultrawide_gdc = matches!(input.lens_pair_id, LENS_PAIR_UW_W | LENS_PAIR_W_UW);
+    let ultrawide_gdc_on = match input.lens_pair_id {
+        LENS_PAIR_UW_W => input.primary_gdc_enabled,
+        LENS_PAIR_W_UW => input.shadow_gdc_enabled,
+        _ => false,
     };
 
-    if !ultrawide_gdc_on
+    if (requires_ultrawide_gdc && !ultrawide_gdc_on)
         || !input.k_p.is_valid()
         || !input.k_s.is_valid()
         || !input.extrinsics.is_valid()

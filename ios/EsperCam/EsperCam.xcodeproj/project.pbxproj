@@ -16,10 +16,10 @@
 		010007 /* EsperInfoSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020008 /* EsperInfoSheet.swift */; };
 		010008 /* GalleryViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020009 /* GalleryViewerView.swift */; };
 		010009 /* MediaEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000A /* MediaEditorView.swift */; };
-		01000A /* RedactionTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000B /* RedactionTimelineView.swift */; };
 		01000B /* SealBadgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000C /* SealBadgeView.swift */; };
 		01000C /* VerificationDetailsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000D /* VerificationDetailsSheet.swift */; };
 		01000D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 02000E /* Assets.xcassets */; };
+		01000E /* ZoomablePhotoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020012 /* ZoomablePhotoView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -34,13 +34,13 @@
 		020008 /* EsperInfoSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EsperInfoSheet.swift; sourceTree = "<group>"; };
 		020009 /* GalleryViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerView.swift; sourceTree = "<group>"; };
 		02000A /* MediaEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaEditorView.swift; sourceTree = "<group>"; };
-		02000B /* RedactionTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RedactionTimelineView.swift; sourceTree = "<group>"; };
 		02000C /* SealBadgeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SealBadgeView.swift; sourceTree = "<group>"; };
 		02000D /* VerificationDetailsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerificationDetailsSheet.swift; sourceTree = "<group>"; };
 		02000E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		02000F /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		020010 /* EsperCam.Debug.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EsperCam.Debug.entitlements; sourceTree = "<group>"; };
 		020011 /* EsperCam.Release.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EsperCam.Release.entitlements; sourceTree = "<group>"; };
+		020012 /* ZoomablePhotoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoomablePhotoView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -77,9 +77,9 @@
 				020008 /* EsperInfoSheet.swift */,
 				020009 /* GalleryViewerView.swift */,
 				02000A /* MediaEditorView.swift */,
-				02000B /* RedactionTimelineView.swift */,
 				02000C /* SealBadgeView.swift */,
 				02000D /* VerificationDetailsSheet.swift */,
+				020012 /* ZoomablePhotoView.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -189,9 +189,9 @@
 				010007 /* EsperInfoSheet.swift in Sources */,
 				010008 /* GalleryViewerView.swift in Sources */,
 				010009 /* MediaEditorView.swift in Sources */,
-				01000A /* RedactionTimelineView.swift in Sources */,
 				01000B /* SealBadgeView.swift in Sources */,
 				01000C /* VerificationDetailsSheet.swift in Sources */,
+				01000E /* ZoomablePhotoView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -218,7 +218,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
 		};
@@ -242,7 +242,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};
