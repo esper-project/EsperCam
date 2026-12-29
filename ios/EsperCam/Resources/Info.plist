@@ -22,6 +22,8 @@
     <string>1</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>NSCameraUsageDescription</key>
     <string>Esper requires camera access to capture attested video and Layer 1 multi-camera / TrueDepth physical telemetry.</string>
     <key>NSMicrophoneUsageDescription</key>
