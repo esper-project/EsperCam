@@ -262,6 +262,15 @@ public final class EsperPipelineHealthMonitor: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Resets transient interruption, in-flight reboot, and streak state after returning from background.
+    public func resetForForegroundResume() {
+        lock.lock()
+        isSessionInterrupted = false
+        isRebootInFlight = false
+        resetStreaksLocked()
+        lock.unlock()
+    }
+
     public func resetBudgetForManualRetry() {
         lock.lock()
         cameraRebootTimestamps.removeAll(keepingCapacity: false)

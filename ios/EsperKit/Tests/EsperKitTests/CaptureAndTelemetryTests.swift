@@ -3999,4 +3999,143 @@ final class CaptureAndTelemetryTests: XCTestCase {
             EsperShareMessage.verificationInstructions.contains("https://esper-project.github.io/EsperCam/#verify-file")
         )
     }
+
+    func testSensorManagerBackgroundSuspendResumeClearsBufferAndRejectsStaleGeneration() {
+        let sensors = EsperSensorManager()
+        sensors.resetClockAlignment(initialHostTimeNs: 10_000_000_000, initialMotionUptimeNs: 10_000_000_000)
+
+        let accepted = sensors.ingestGyroReading(
+            timestampSeconds: 10.01,
+            x: 0.1,
+            y: 0.0,
+            z: 0.0,
+            referenceHostTimeNs: 10_010_000_000,
+            referenceSystemUptimeNs: 10_010_000_000,
+            referenceBracketSpanNs: 20_000
+        )
+        XCTAssertNotNil(accepted)
+        XCTAssertEqual(sensors.getRecentGyroSamples(limit: 10).count, 1)
+        XCTAssertEqual(sensors.warmupSnapshot().firstSampleHostUs, 10_010_000)
+
+        // A stale stream generation token must be rejected fail-closed.
+        let rejected = sensors.ingestGyroReading(
+            timestampSeconds: 10.02,
+            x: 0.2,
+            y: 0.0,
+            z: 0.0,
+            expectedGeneration: 999
+        )
+        XCTAssertNil(rejected)
+        XCTAssertEqual(sensors.getRecentGyroSamples(limit: 10).count, 1)
+
+        // Background suspend wipes buffered samples and warmup timestamps.
+        sensors.suspendForBackground()
+        XCTAssertTrue(sensors.getRecentGyroSamples(limit: 10).isEmpty)
+        XCTAssertEqual(sensors.currentClockSkewNs, 0)
+        XCTAssertEqual(sensors.warmupSnapshot().streamStartedHostUs, 0)
+        XCTAssertNil(sensors.warmupSnapshot().firstSampleHostUs)
+
+        // Foreground resume keeps buffers clean and resets skew state cleanly.
+        sensors.resumeFromBackground()
+        XCTAssertTrue(sensors.getRecentGyroSamples(limit: 10).isEmpty)
+        XCTAssertEqual(sensors.currentClockSkewNs, 0)
+        XCTAssertNil(sensors.warmupSnapshot().firstSampleHostUs)
+    }
+
+    func testImuWarmupDeferralDefersDuringStartupAndFailsClosedAfterCap() {
+        let startUs: UInt64 = 1_000_000
+        let warming = EsperImuWarmupSnapshot(
+            hardwareAvailable: true,
+            streamStartedHostUs: startUs,
+            firstSampleHostUs: nil
+        )
+        XCTAssertTrue(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 50_000,
+                warmup: warming
+            )
+        )
+        XCTAssertTrue(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 299_999,
+                warmup: warming
+            )
+        )
+        // Once the 300 ms cap elapses without a sample, stop deferring so missing IMU fails closed.
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 300_000,
+                warmup: warming
+            )
+        )
+
+        // Once the first post-start sample arrives, anchor immediately.
+        let ready = EsperImuWarmupSnapshot(
+            hardwareAvailable: true,
+            streamStartedHostUs: startUs,
+            firstSampleHostUs: startUs + 40_000
+        )
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 40_000,
+                warmup: ready
+            )
+        )
+
+        // Unavailable hardware or nil provider never defers.
+        let noHw = EsperImuWarmupSnapshot(
+            hardwareAvailable: false,
+            streamStartedHostUs: startUs,
+            firstSampleHostUs: nil
+        )
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 10_000,
+                warmup: noHw
+            )
+        )
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 10_000,
+                warmup: nil
+            )
+        )
+    }
+
+    func testPipelineHealthMonitorResetForForegroundResume() {
+        let monitor = EsperPipelineHealthMonitor(
+            policy: EsperPipelineRecoveryPolicy(clockSkewStreakThreshold: 2, maxCameraRebootsPerWindow: 2)
+        )
+        monitor.setSessionInterrupted(true)
+        // Interruption suppresses evaluation.
+        let skewSample = EsperWindowHealthSample(
+            captureStatus: .clockSkewExceeded,
+            facing: .front,
+            pairSkewUs: 12_000,
+            imuExcessSkewUs: 0,
+            imuSampleCount: 100,
+            imuHardwareAvailable: true,
+            isThermalCritical: false
+        )
+        XCTAssertEqual(monitor.evaluateWindowHealth(skewSample), .none)
+
+        // Resetting for foreground resume clears interruption, streaks, and in-flight reboot flags.
+        monitor.resetForForegroundResume()
+        XCTAssertEqual(monitor.evaluateWindowHealth(skewSample), .none) // streak 1/2
+        if case .rebootCameraPipeline(let attempt, _, _, let restartSensors, _) = monitor.evaluateWindowHealth(skewSample) {
+            XCTAssertEqual(attempt, 1)
+            XCTAssertTrue(restartSensors)
+        } else {
+            XCTFail("Expected rebootCameraPipeline on second skew sample after resetForForegroundResume")
+        }
+
+        // Another foreground resume clears isRebootInFlight so future real faults are not suppressed.
+        monitor.resetForForegroundResume()
+        XCTAssertEqual(monitor.evaluateWindowHealth(skewSample), .none) // streak 1/2
+        if case .rebootCameraPipeline(let attempt, _, _, _, _) = monitor.evaluateWindowHealth(skewSample) {
+            XCTAssertEqual(attempt, 2)
+        } else {
+            XCTFail("Expected rebootCameraPipeline attempt 2 after resetForForegroundResume cleared in-flight flag")
+        }
+    }
 }

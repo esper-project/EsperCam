@@ -151,6 +151,8 @@ public final class CaptureViewModel: ObservableObject {
     private var pendingStopRecording: Bool = false
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    private var isBackgroundSuspended: Bool = false
+    private var backgroundSuspendTask: Task<Void, Never>?
     private let healthMonitor = EsperPipelineHealthMonitor()
     private var recoveryTask: Task<Void, Never>?
     private var healthWatchdogTask: Task<Void, Never>?
@@ -197,6 +199,9 @@ public final class CaptureViewModel: ObservableObject {
         }
         captureController.imuPeekStatsProvider = { startUs, endUs in
             mgr.peekWindowStats(startUs: startUs, endUs: endUs)
+        }
+        captureController.imuWarmupSnapshotProvider = {
+            mgr.warmupSnapshot()
         }
         sensorManager.onClockSkewUpdate = { [weak captureController] skewNs in
             captureController?.engine.latestClockSkewNs = skewNs
@@ -253,19 +258,13 @@ public final class CaptureViewModel: ObservableObject {
         sensorManager.startGyroscopeStreaming(frequencyHz: 100.0)
 
         #if canImport(UIKit)
-        let sensor = sensorManager
-        let controller = captureController
         foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
+            forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            sensor.handleForegroundResume()
-            controller.handleForegroundResume()
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.syncThermalStateBanner(isCritical: ProcessInfo.processInfo.thermalState == .critical)
-                self.startHealthWatchdogIfNeeded()
+                self?.handleDidBecomeActive()
             }
         }
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -274,7 +273,7 @@ public final class CaptureViewModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.stopHealthWatchdog()
+                self?.handleDidEnterBackground()
             }
         }
         #endif
@@ -293,8 +292,93 @@ public final class CaptureViewModel: ObservableObject {
         }
         healthWatchdogTask?.cancel()
         recoveryTask?.cancel()
+        backgroundSuspendTask?.cancel()
         onboardingTask?.cancel()
     }
+
+    #if canImport(UIKit)
+    private func handleDidEnterBackground() {
+        stopHealthWatchdog()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        isRecoveringPipeline = false
+        if !isThermalBannerActive {
+            recoveryStatusBanner = nil
+        }
+
+        guard !shouldUseSimulatorFeed else { return }
+        guard !isBackgroundSuspended else { return }
+        isBackgroundSuspended = true
+
+        final class BackgroundTaskBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+            func set(_ id: UIBackgroundTaskIdentifier) {
+                lock.lock()
+                identifier = id
+                lock.unlock()
+            }
+
+            func end() {
+                lock.lock()
+                let id = identifier
+                identifier = .invalid
+                lock.unlock()
+                guard id != .invalid else { return }
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+
+        let bgTask = BackgroundTaskBox()
+        let taskId = UIApplication.shared.beginBackgroundTask(withName: "EsperSuspendCapture") {
+            bgTask.end()
+        }
+        bgTask.set(taskId)
+
+        backgroundSuspendTask?.cancel()
+        backgroundSuspendTask = Task { @MainActor [weak self] in
+            guard let self else {
+                bgTask.end()
+                return
+            }
+            if self.captureState == .recording {
+                await self.stopRecording()
+            }
+            if self.isCapturingPhoto {
+                for _ in 0..<40 {
+                    if !self.isCapturingPhoto { break }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+            }
+            guard self.isBackgroundSuspended, !Task.isCancelled else {
+                bgTask.end()
+                return
+            }
+            self.sensorManager.suspendForBackground()
+            self.captureController.suspendForBackground {
+                bgTask.end()
+            }
+            self.backgroundSuspendTask = nil
+        }
+    }
+
+    private func handleDidBecomeActive() {
+        guard isBackgroundSuspended else { return }
+        isBackgroundSuspended = false
+        backgroundSuspendTask?.cancel()
+        backgroundSuspendTask = nil
+        syncThermalStateBanner(isCritical: ProcessInfo.processInfo.thermalState == .critical)
+
+        guard permissionState == .granted, !shouldUseSimulatorFeed else { return }
+        sensorManager.resumeFromBackground()
+        healthMonitor.resetForForegroundResume()
+        captureController.resumeFromBackground()
+        startHealthWatchdogIfNeeded()
+    }
+    #endif
 
     public func presentInfoCards() {
         onboardingTask?.cancel()
@@ -1119,6 +1203,7 @@ public final class CaptureViewModel: ObservableObject {
                     return
                 }
                 _ = self.sensorManager.restartGyroscopeStreaming()
+                self.captureController.resetTelemetryWindows()
                 self.healthMonitor.markRebootCompleted()
                 self.isRecoveringPipeline = false
                 if !self.isThermalBannerActive {

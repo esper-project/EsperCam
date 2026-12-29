@@ -306,6 +306,23 @@ public struct EsperImuWindowMetrics: Equatable, Sendable {
     }
 }
 
+/// Thread-safe snapshot of CoreMotion stream startup readiness for window-anchor alignment.
+public struct EsperImuWarmupSnapshot: Equatable, Sendable {
+    public let hardwareAvailable: Bool
+    public let streamStartedHostUs: UInt64
+    public let firstSampleHostUs: UInt64?
+
+    public init(
+        hardwareAvailable: Bool,
+        streamStartedHostUs: UInt64,
+        firstSampleHostUs: UInt64?
+    ) {
+        self.hardwareAvailable = hardwareAvailable
+        self.streamStartedHostUs = streamStartedHostUs
+        self.firstSampleHostUs = firstSampleHostUs
+    }
+}
+
 /// Result returned by C-ABI `esper_l1_evaluate_leaf0`.
 public struct EsperL1EvalResult: Equatable, Hashable, Sendable {
     public let verdictCode: UInt8

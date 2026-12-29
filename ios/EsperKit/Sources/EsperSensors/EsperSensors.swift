@@ -68,6 +68,10 @@ public final class EsperSensorManager: @unchecked Sendable {
     private let lock = NSLock()
     private let waiterTimeoutQueue = DispatchQueue(label: "org.esper.sensors.waiterTimeoutQueue", qos: .userInteractive)
     private var isStreaming: Bool = false
+    private var streamGeneration: UInt64 = 0
+    private var shouldResumeAfterBackground: Bool = false
+    private var streamStartedHostUs: UInt64 = 0
+    private var firstSampleHostUs: UInt64? = nil
     private var gyroBuffer: [GyroSample] = []
     private var pendingWindowWaiters: [WindowWaiter] = []
     private var lastTimestampNs: UInt64 = 0
@@ -273,6 +277,25 @@ public final class EsperSensorManager: @unchecked Sendable {
         return (bestHost, bestUptime, bestSpan)
     }
 
+    /// Snapshot of CoreMotion stream startup readiness used to avoid anchoring a fresh 1.0 s window
+    /// before post-start IMU packets cross CoreMotion delivery.
+    public func warmupSnapshot() -> EsperImuWarmupSnapshot {
+        let hwAvail = isAvailable
+        lock.lock()
+        defer { lock.unlock() }
+        return EsperImuWarmupSnapshot(
+            hardwareAvailable: hwAvail,
+            streamStartedHostUs: streamStartedHostUs,
+            firstSampleHostUs: firstSampleHostUs
+        )
+    }
+
+    private func isCurrentStreamGeneration(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isStreaming && streamGeneration == generation
+    }
+
     /// Starts streaming gyroscope samples at the specified rate (defaults to `100 Hz` per Layer 1 spec).
     @discardableResult
     public func startGyroscopeStreaming(frequencyHz: Double = 100.0) -> Bool {
@@ -281,6 +304,7 @@ public final class EsperSensorManager: @unchecked Sendable {
             return false
         }
         let (startupHostNs, startupUptimeNs, startupSpanNs) = Self.sampleAlignedHostAndUptimeNs()
+        let startHostUs = Self.currentHostTimeUs()
 
         lock.lock()
         guard !isStreaming else {
@@ -288,6 +312,11 @@ public final class EsperSensorManager: @unchecked Sendable {
             return true
         }
         isStreaming = true
+        streamGeneration &+= 1
+        let activeGeneration = streamGeneration
+        shouldResumeAfterBackground = false
+        streamStartedHostUs = startHostUs
+        firstSampleHostUs = nil
         requestedFrequencyHz = frequencyHz
         lastTimestampNs = 0
         latestClockSkewNs = 0
@@ -310,7 +339,7 @@ public final class EsperSensorManager: @unchecked Sendable {
         if motionManager.isDeviceMotionAvailable {
             motionManager.deviceMotionUpdateInterval = 1.0 / clampedHz
             motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] data, error in
-                guard let self = self else { return }
+                guard let self = self, self.isCurrentStreamGeneration(activeGeneration) else { return }
                 if error != nil || data == nil {
                     self.stopGyroscopeStreaming()
                     self.onUnavailable?()
@@ -325,14 +354,15 @@ public final class EsperSensorManager: @unchecked Sendable {
                     z: data.rotationRate.z,
                     referenceHostTimeNs: hostNowNs,
                     referenceSystemUptimeNs: uptimeNowNs,
-                    referenceBracketSpanNs: spanNowNs
+                    referenceBracketSpanNs: spanNowNs,
+                    expectedGeneration: activeGeneration
                 )
             }
             return true
         } else if motionManager.isGyroAvailable {
             motionManager.gyroUpdateInterval = 1.0 / clampedHz
             motionManager.startGyroUpdates(to: motionQueue) { [weak self] data, error in
-                guard let self = self else { return }
+                guard let self = self, self.isCurrentStreamGeneration(activeGeneration) else { return }
                 if error != nil || data == nil {
                     self.stopGyroscopeStreaming()
                     self.onUnavailable?()
@@ -347,7 +377,8 @@ public final class EsperSensorManager: @unchecked Sendable {
                     z: data.rotationRate.z,
                     referenceHostTimeNs: hostNowNs,
                     referenceSystemUptimeNs: uptimeNowNs,
-                    referenceBracketSpanNs: spanNowNs
+                    referenceBracketSpanNs: spanNowNs,
+                    expectedGeneration: activeGeneration
                 )
             }
             return true
@@ -355,7 +386,11 @@ public final class EsperSensorManager: @unchecked Sendable {
         #endif
 
         lock.lock()
-        isStreaming = false
+        if streamGeneration == activeGeneration {
+            isStreaming = false
+            streamStartedHostUs = 0
+            firstSampleHostUs = nil
+        }
         lock.unlock()
         onUnavailable?()
         return false
@@ -370,7 +405,8 @@ public final class EsperSensorManager: @unchecked Sendable {
         z: Double,
         referenceHostTimeNs: UInt64? = nil,
         referenceSystemUptimeNs: UInt64? = nil,
-        referenceBracketSpanNs: UInt64? = nil
+        referenceBracketSpanNs: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
     ) -> GyroSample? {
         guard timestampSeconds.isFinite, timestampSeconds > 0 else {
             return nil
@@ -382,6 +418,10 @@ public final class EsperSensorManager: @unchecked Sendable {
         let rawMotionNs = Int64(scaledMotionNs.rounded())
 
         lock.lock()
+        if let expected = expectedGeneration, (expected != streamGeneration || !isStreaming) {
+            lock.unlock()
+            return nil
+        }
         var reanchorWarning: (skewNs: Int64, oldOffsetNs: Int64, newOffsetNs: Int64, count: Int)? = nil
         var updatedSkewNs: Int64? = nil
 
@@ -453,6 +493,9 @@ public final class EsperSensorManager: @unchecked Sendable {
         }
 
         lastTimestampNs = sample.timestampNs
+        if firstSampleHostUs == nil {
+            firstSampleHostUs = sample.timestampNs / 1_000
+        }
         if gyroBuffer.count >= maxBufferCapacity {
             gyroBuffer.removeFirst(gyroBuffer.count - maxBufferCapacity + 1)
         }
@@ -526,7 +569,8 @@ public final class EsperSensorManager: @unchecked Sendable {
         z: Double,
         referenceHostTimeNs: UInt64? = nil,
         referenceSystemUptimeNs: UInt64? = nil,
-        referenceBracketSpanNs: UInt64? = nil
+        referenceBracketSpanNs: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
     ) {
         _ = ingestGyroReading(
             timestampSeconds: timestampSeconds,
@@ -535,7 +579,8 @@ public final class EsperSensorManager: @unchecked Sendable {
             z: z,
             referenceHostTimeNs: referenceHostTimeNs,
             referenceSystemUptimeNs: referenceSystemUptimeNs,
-            referenceBracketSpanNs: referenceBracketSpanNs
+            referenceBracketSpanNs: referenceBracketSpanNs,
+            expectedGeneration: expectedGeneration
         )
     }
 
@@ -560,6 +605,7 @@ public final class EsperSensorManager: @unchecked Sendable {
         lock.lock()
         let wasStreaming = isStreaming
         isStreaming = false
+        streamGeneration &+= 1
 
         if !pendingWindowWaiters.isEmpty {
             let activeWaiters = pendingWindowWaiters.filter { !$0.completed }
@@ -579,20 +625,24 @@ public final class EsperSensorManager: @unchecked Sendable {
         }
 
         lastTimestampNs = 0
+        latestClockSkewNs = 0
+        streamStartedHostUs = 0
+        firstSampleHostUs = nil
         recentClockJumps.removeAll(keepingCapacity: false)
         gyroBuffer.removeAll(keepingCapacity: false)
+        lock.unlock()
 
-        if wasStreaming {
-            #if os(iOS) && canImport(CoreMotion)
+        #if os(iOS) && canImport(CoreMotion)
+        if wasStreaming || motionManager.isDeviceMotionActive || motionManager.isGyroActive {
             if motionManager.isDeviceMotionActive {
                 motionManager.stopDeviceMotionUpdates()
             }
             if motionManager.isGyroActive {
                 motionManager.stopGyroUpdates()
             }
-            #endif
         }
-        lock.unlock()
+        #endif
+        motionQueue.cancelAllOperations()
 
         for delivery in deliveries {
             delivery.queue.async {
@@ -614,8 +664,30 @@ public final class EsperSensorManager: @unchecked Sendable {
         return startGyroscopeStreaming(frequencyHz: freqHz)
     }
 
-    /// Re-anchors host-to-motion clock offset on foreground resume and restores sensor delivery if OS paused updates.
-    public func handleForegroundResume() {
+    /// Cleanly stops CoreMotion before app suspension and records whether to restart on foreground resume.
+    public func suspendForBackground() {
+        lock.lock()
+        shouldResumeAfterBackground = isStreaming || shouldResumeAfterBackground
+        lock.unlock()
+        stopGyroscopeStreaming()
+    }
+
+    /// Always starts a fresh CoreMotion stream generation on foreground resume instead of trusting
+    /// `CMMotionManager.isDeviceMotionActive`, which remains `true` across iOS background suspension.
+    public func resumeFromBackground() {
+        lock.lock()
+        let shouldResume = shouldResumeAfterBackground || isStreaming
+        let freqHz = requestedFrequencyHz > 0.0 ? requestedFrequencyHz : 100.0
+        shouldResumeAfterBackground = false
+        lock.unlock()
+
+        if shouldResume {
+            stopGyroscopeStreaming()
+            resetClockAlignment()
+            _ = startGyroscopeStreaming(frequencyHz: freqHz)
+            return
+        }
+
         let (hostNs, uptimeNs, spanNs) = Self.sampleAlignedHostAndUptimeNs()
         lock.lock()
         let validAnchor = spanNs <= Self.maxReferenceBracketSpanNs
@@ -632,17 +704,16 @@ public final class EsperSensorManager: @unchecked Sendable {
         }
         lastTimestampNs = 0
         latestClockSkewNs = 0
+        streamStartedHostUs = 0
+        firstSampleHostUs = nil
         recentClockJumps.removeAll(keepingCapacity: false)
-        let wasStreaming = isStreaming
-        let freqHz = requestedFrequencyHz
+        gyroBuffer.removeAll(keepingCapacity: false)
         lock.unlock()
+    }
 
-        #if os(iOS) && canImport(CoreMotion)
-        if wasStreaming && !motionManager.isDeviceMotionActive && !motionManager.isGyroActive {
-            stopGyroscopeStreaming()
-            startGyroscopeStreaming(frequencyHz: freqHz)
-        }
-        #endif
+    /// Re-anchors host-to-motion clock offset on foreground resume and restarts sensor delivery cleanly.
+    public func handleForegroundResume() {
+        resumeFromBackground()
     }
 
     private static func usToNs(_ us: UInt64) -> UInt64 {
