@@ -254,12 +254,31 @@ public enum EsperShareArchive {
         succeeded = true
     }
 
+    /// Extracted media file URL paired with its validated original archive entry filename.
+    public struct ExtractedMedia: Equatable, Sendable {
+        public let url: URL
+        public let entryName: String
+
+        public init(url: URL, entryName: String) {
+            self.url = url
+            self.entryName = entryName
+        }
+    }
+
     /// Extracts strictly one non-junk file from `zipURL` into `destinationDirectory` with strict
     /// fail-closed validation (STORE + DEFLATE, CRC-32, traversal/symlink/encryption/bomb guards).
     public static func extractSingleMedia(
         from zipURL: URL,
         to destinationDirectory: URL
     ) throws -> URL {
+        try extractSingleMediaWithMetadata(from: zipURL, to: destinationDirectory).url
+    }
+
+    /// Extracts strictly one non-junk file from `zipURL` and preserves its original archive entry basename.
+    public static func extractSingleMediaWithMetadata(
+        from zipURL: URL,
+        to destinationDirectory: URL
+    ) throws -> ExtractedMedia {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: zipURL.path, isDirectory: &isDir) else {
@@ -536,7 +555,10 @@ public enum EsperShareArchive {
 
         EsperStorageManager.applySensitiveStorageAttributes(to: extractedURL)
         succeeded = true
-        return extractedURL
+        return ExtractedMedia(
+            url: extractedURL,
+            entryName: sanitizeArchiveEntryName(entry.name)
+        )
     }
 
     // MARK: - Helpers
@@ -647,9 +669,46 @@ public enum EsperImportValidator {
         throw EsperImportError.unsupportedFileType
     }
 
+    /// Validated local media URL paired with its sanitized original filename for display.
+    public struct PreparedImport: Equatable, Sendable {
+        public let url: URL
+        public let originalDisplayName: String
+
+        public init(url: URL, originalDisplayName: String) {
+            self.url = url
+            self.originalDisplayName = originalDisplayName
+        }
+    }
+
+    /// Sanitizes an incoming filename for UI display (strips path components, control characters,
+    /// and internal staging names, capping length to 120 characters).
+    public static func sanitizedDisplayFilename(_ rawName: String, fallbackIsPhoto: Bool) -> String {
+        let leaf = (rawName as NSString).lastPathComponent
+        let filteredScalars = leaf.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        var cleaned = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = cleaned.lowercased()
+        let fallback = fallbackIsPhoto ? "Shared Photo" : "Shared Video"
+        if cleaned.isEmpty
+            || lower.hasPrefix("verified_")
+            || lower.hasPrefix("import_")
+            || lower.hasPrefix("extract_") {
+            return fallback
+        }
+        if cleaned.count > 120 {
+            cleaned = String(cleaned.prefix(120))
+        }
+        return cleaned
+    }
+
     /// Validates, safely copies, extracts (if `.zip`), re-validates magic bytes, and normalizes
     /// extension to `.jpg` or `.mp4` inside `directory`. Deletes temp files on any failure.
     public static func prepareForVerification(sourceURL: URL, into directory: URL) throws -> URL {
+        try prepareForVerificationWithMetadata(sourceURL: sourceURL, into: directory).url
+    }
+
+    /// Same fail-closed import pipeline as `prepareForVerification`, preserving the sanitized original filename.
+    public static func prepareForVerificationWithMetadata(sourceURL: URL, into directory: URL) throws -> PreparedImport {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir) else {
@@ -693,19 +752,25 @@ public enum EsperImportValidator {
         let topKind = try detectContainerKind(at: stagedURL)
         let mediaSourceURL: URL
         let mediaKind: EsperImportedFileKind
+        let rawDisplayName: String
 
         if topKind == .zip {
-            let unpacked = try EsperShareArchive.extractSingleMedia(from: stagedURL, to: directory)
-            extractedURL = unpacked
-            let innerKind = try detectContainerKind(at: unpacked)
+            let unpacked = try EsperShareArchive.extractSingleMediaWithMetadata(from: stagedURL, to: directory)
+            extractedURL = unpacked.url
+            let innerKind = try detectContainerKind(at: unpacked.url)
             guard innerKind == .jpeg || innerKind == .mp4 else {
                 throw EsperImportError.unsupportedFileType
             }
-            mediaSourceURL = unpacked
+            mediaSourceURL = unpacked.url
             mediaKind = innerKind
+            let innerExt = (innerKind == .jpeg) ? "jpg" : "mp4"
+            rawDisplayName = unpacked.entryName.isEmpty
+                ? "\(sourceURL.deletingPathExtension().lastPathComponent).\(innerExt)"
+                : unpacked.entryName
         } else {
             mediaSourceURL = stagedURL
             mediaKind = topKind
+            rawDisplayName = sourceURL.lastPathComponent
         }
 
         let targetExt = (mediaKind == .jpeg) ? "jpg" : "mp4"
@@ -717,7 +782,8 @@ public enum EsperImportValidator {
             keepStaged = true
         }
         EsperStorageManager.applySensitiveStorageAttributes(to: normalizedURL)
-        return normalizedURL
+        let displayName = sanitizedDisplayFilename(rawDisplayName, fallbackIsPhoto: mediaKind == .jpeg)
+        return PreparedImport(url: normalizedURL, originalDisplayName: displayName)
     }
 }
 

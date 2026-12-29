@@ -97,9 +97,17 @@ private enum GalleryMediaHelpers {
         return (title, tf.string(from: date))
     }
 
-    static func formattedStandaloneTitle(for url: URL?) -> (title: String, subtitle: String?) {
+    static func formattedStandaloneTitle(for url: URL?, displayName: String? = nil) -> (title: String, subtitle: String?) {
+        let isPhoto: Bool = {
+            guard let ext = url?.pathExtension.lowercased() else { return true }
+            return ext == "jpg" || ext == "jpeg"
+        }()
+        if let displayName {
+            let clean = EsperImportValidator.sanitizedDisplayFilename(displayName, fallbackIsPhoto: isPhoto)
+            return (clean, "Imported")
+        }
         guard let url else { return ("Shared Media", nil) }
-        let name = EsperShareArchive.makeDisplayName(for: url)
+        let name = EsperImportValidator.sanitizedDisplayFilename(url.lastPathComponent, fallbackIsPhoto: isPhoto)
         return (name, "Imported")
     }
 
@@ -1715,6 +1723,7 @@ public struct AssetFullScreenViewer: View {
     public let initialURL: URL?
     public let initialAssetLocalId: String?
     public let initialReport: VerificationReport?
+    public let initialDisplayName: String?
     public let albumService: EsperAlbumService
     public let storageManager: EsperStorageManager
     public let allowDevTestRoots: Bool
@@ -1762,6 +1771,7 @@ public struct AssetFullScreenViewer: View {
         initialURL: URL? = nil,
         initialAssetLocalId: String? = nil,
         initialReport: VerificationReport? = nil,
+        initialDisplayName: String? = nil,
         albumService: EsperAlbumService,
         storageManager: EsperStorageManager,
         allowDevTestRoots: Bool,
@@ -1774,6 +1784,7 @@ public struct AssetFullScreenViewer: View {
         self.initialURL = initialURL
         self.initialAssetLocalId = initialAssetLocalId
         self.initialReport = initialReport
+        self.initialDisplayName = initialDisplayName
         self.albumService = albumService
         self.storageManager = storageManager
         self.allowDevTestRoots = allowDevTestRoots
@@ -2097,7 +2108,7 @@ public struct AssetFullScreenViewer: View {
     private var topBar: some View {
         let header = asset != nil
             ? GalleryMediaHelpers.formattedHeaderDateTime(for: asset)
-            : GalleryMediaHelpers.formattedStandaloneTitle(for: mediaURL ?? initialURL)
+            : GalleryMediaHelpers.formattedStandaloneTitle(for: mediaURL ?? initialURL, displayName: initialDisplayName)
 
         return ZStack(alignment: .top) {
             LinearGradient(
