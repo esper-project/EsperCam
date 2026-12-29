@@ -487,6 +487,7 @@ public struct CameraViewfinderView: View {
                     )
                     .scaleEffect(thumbnailPopScale)
                 }
+                .accessibilityLabel("Esper Gallery")
 
                 Menu {
                     Button {
@@ -533,6 +534,7 @@ public struct CameraViewfinderView: View {
                             .frame(width: 48, height: 48)
                             .background(.ultraThinMaterial, in: Circle())
                     }
+                    .accessibilityLabel("Switch camera")
                 } else {
                     Color.clear.frame(width: 48, height: 48)
                 }
@@ -575,6 +577,19 @@ public struct CameraViewfinderView: View {
             }
         }
         .contentShape(Circle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(isRec ? "Stop recording" : (isVideo ? "Record video" : "Take photo"))
+        .accessibilityAction {
+            guard !isBusy else { return }
+            if captureController.captureMode == .photo {
+                Task { await viewModel.capturePhoto() }
+            } else if viewModel.captureState == .recording {
+                Task { await viewModel.stopRecording() }
+            } else if viewModel.captureState == .idle {
+                Task { await viewModel.startRecording() }
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in

@@ -2228,13 +2228,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         #if targetEnvironment(simulator)
         throw EsperError.CaptureError(reason: "Hardware still photo capture is unavailable in the iOS Simulator")
         #else
-        stateLock.lock()
-        let currentPhotoOutput = photoOutput
-        stateLock.unlock()
-
-        sessionLock.lock()
-        let session = activeSession
-        sessionLock.unlock()
+        let currentPhotoOutput = stateLock.withLock { photoOutput }
+        let session = sessionLock.withLock { activeSession }
 
         guard let output = currentPhotoOutput else {
             throw EsperError.CaptureError(reason: "Hardware photo output is unavailable for active session")

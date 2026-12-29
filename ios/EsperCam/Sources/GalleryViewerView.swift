@@ -799,10 +799,16 @@ private struct GalleryPagedViewer: View {
     @State private var dragOffset: CGSize = .zero
     @State private var isDraggingDown: Bool = false
 
+    private struct RedactionTarget {
+        let sourceURL: URL
+        let initialImage: UIImage?
+        let sourceAsset: PHAsset?
+    }
+
     @State private var metadataByAssetId: [String: LoadedPageMetadata] = [:]
     @State private var activeShowRedactionOverlay: Bool = true
     @State private var showDetailsSheet: Bool = false
-    @State private var isRedactingPhoto: Bool = false
+    @State private var redactionTarget: RedactionTarget? = nil
     @State private var showShareSheet: Bool = false
     @State private var sharePackage: PreparedSharePackage?
     @State private var isPreparingShare: Bool = false
@@ -883,6 +889,10 @@ private struct GalleryPagedViewer: View {
 
     private var contentScale: CGFloat {
         max(0.72, 1.0 - dragProgress * 0.28)
+    }
+
+    private var isRedactingPhoto: Bool {
+        redactionTarget != nil
     }
 
     private var shouldShowChrome: Bool {
@@ -972,11 +982,11 @@ private struct GalleryPagedViewer: View {
             }
 
             // Inline Full-Screen Esper Photo Redaction Overlay (no modal popup sheet)
-            if isRedactingPhoto, let url = activeMediaURL {
+            if let target = redactionTarget {
                 PhotoRedactionOverlay(
-                    sourceURL: url,
-                    initialImage: activeDisplayImage,
-                    sourceAsset: currentAsset,
+                    sourceURL: target.sourceURL,
+                    initialImage: target.initialImage,
+                    sourceAsset: target.sourceAsset,
                     albumService: albumService,
                     storageManager: storageManager,
                     allowDevTestRoots: allowDevTestRoots,
@@ -1006,12 +1016,12 @@ private struct GalleryPagedViewer: View {
                             currentAssetId = newAssetId
                         }
                         withAnimation(.easeOut(duration: 0.20)) {
-                            isRedactingPhoto = false
+                            redactionTarget = nil
                         }
                     },
                     onCancel: {
                         withAnimation(.easeOut(duration: 0.20)) {
-                            isRedactingPhoto = false
+                            redactionTarget = nil
                         }
                     }
                 )
@@ -1044,7 +1054,7 @@ private struct GalleryPagedViewer: View {
         }
         .onChange(of: externalImportNonce) { _, _ in
             showDetailsSheet = false
-            isRedactingPhoto = false
+            redactionTarget = nil
             if showShareSheet {
                 showShareSheet = false
                 cleanupSharePackage()
@@ -1206,9 +1216,15 @@ private struct GalleryPagedViewer: View {
                 // Redact (authentic, unredacted Esper photos only)
                 if activeCanRedact {
                     Button {
+                        let requestedId = currentAssetId
                         ensureFileAvailableThen {
+                            guard currentAssetId == requestedId, let url = activeMediaURL else { return }
                             withAnimation(.easeInOut(duration: 0.20)) {
-                                isRedactingPhoto = true
+                                redactionTarget = RedactionTarget(
+                                    sourceURL: url,
+                                    initialImage: activeDisplayImage,
+                                    sourceAsset: currentAsset
+                                )
                             }
                         }
                     } label: {
@@ -1424,6 +1440,7 @@ private struct GalleryMediaPage: View {
     @State private var bufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
     @State private var photoExifOrientation: UInt32 = 1
     @State private var photoTileGrid: EsperRedactionTileGrid = .uniform
+    @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
     private var isPhoto: Bool {
@@ -1537,6 +1554,9 @@ private struct GalleryMediaPage: View {
         .onChange(of: isActive) { _, active in
             if active {
                 publishMetadata()
+                if let existingPlayer = player, timeObserverToken == nil {
+                    attachPlayerObserver(to: existingPlayer)
+                }
                 if report == nil && errorMessage == nil && !isLoading {
                     Task {
                         await loadPage()
@@ -1555,6 +1575,8 @@ private struct GalleryMediaPage: View {
             player?.pause()
         }
         .onDisappear {
+            previewTask?.cancel()
+            previewTask = nil
             detachPlayerObserver()
             player?.pause()
         }
@@ -1589,12 +1611,13 @@ private struct GalleryMediaPage: View {
         }
 
         // 2. Fetch fast display preview in parallel with master resolution & full decode.
+        previewTask?.cancel()
         if isPhoto {
-            Task { @MainActor in
+            previewTask = Task { @MainActor in
                 if let preview = await albumService.loadDisplayPreview(
                     for: asset,
                     targetSize: GalleryMediaHelpers.displayPreviewTargetSize
-                ) {
+                ), !Task.isCancelled {
                     // Only apply preview if full master decode hasn't already populated a sharper image.
                     if mediaURL == nil || displayImage == nil {
                         displayImage = preview
@@ -1602,11 +1625,13 @@ private struct GalleryMediaPage: View {
                 }
             }
         } else if displayImage == nil {
-            Task { @MainActor in
-                displayImage = await albumService.loadDisplayPreview(
+            previewTask = Task { @MainActor in
+                if let preview = await albumService.loadDisplayPreview(
                     for: asset,
                     targetSize: GalleryMediaHelpers.displayPreviewTargetSize
-                )
+                ), !Task.isCancelled {
+                    displayImage = preview
+                }
             }
         }
 
@@ -1655,7 +1680,13 @@ private struct GalleryMediaPage: View {
     private func configurePlayer(for url: URL) {
         detachPlayerObserver()
         let newPlayer = AVPlayer(url: url)
-        let token = newPlayer.addPeriodicTimeObserver(
+        self.player = newPlayer
+        attachPlayerObserver(to: newPlayer)
+    }
+
+    private func attachPlayerObserver(to targetPlayer: AVPlayer) {
+        detachPlayerObserver()
+        let token = targetPlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { time in
@@ -1667,8 +1698,7 @@ private struct GalleryMediaPage: View {
             }
         }
         self.timeObserverToken = token
-        self.observedPlayer = newPlayer
-        self.player = newPlayer
+        self.observedPlayer = targetPlayer
     }
 
     private func detachPlayerObserver() {
@@ -1709,9 +1739,14 @@ public struct AssetFullScreenViewer: View {
     @State private var bufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
     @State private var photoExifOrientation: UInt32 = 1
     @State private var photoTileGrid: EsperRedactionTileGrid = .uniform
+    private struct StandaloneRedactionTarget {
+        let sourceURL: URL
+        let initialImage: UIImage?
+    }
+
     @State private var showRedactionOverlay: Bool = true
     @State private var showDetailsSheet: Bool = false
-    @State private var isRedactingPhoto: Bool = false
+    @State private var redactionTarget: StandaloneRedactionTarget? = nil
     @State private var showShareSheet: Bool = false
     @State private var sharePackage: PreparedSharePackage?
     @State private var isPreparingShare: Bool = false
@@ -1800,6 +1835,10 @@ public struct AssetFullScreenViewer: View {
         isPhoto
             && report?.mediaClassification == .authentic
             && !(report?.isVerifiedRedactedExact ?? false)
+    }
+
+    private var isRedactingPhoto: Bool {
+        redactionTarget != nil
     }
 
     private var shouldShowChrome: Bool {
@@ -1935,10 +1974,10 @@ public struct AssetFullScreenViewer: View {
             }
 
             // Inline Full-Screen Esper Photo Redaction Overlay (no modal popup sheet)
-            if isRedactingPhoto, let url = mediaURL {
+            if let target = redactionTarget {
                 PhotoRedactionOverlay(
-                    sourceURL: url,
-                    initialImage: loadedImage,
+                    sourceURL: target.sourceURL,
+                    initialImage: target.initialImage,
                     sourceAsset: nil,
                     albumService: albumService,
                     storageManager: storageManager,
@@ -1958,12 +1997,12 @@ public struct AssetFullScreenViewer: View {
                             }
                         }
                         withAnimation(.easeOut(duration: 0.20)) {
-                            self.isRedactingPhoto = false
+                            self.redactionTarget = nil
                         }
                     },
                     onCancel: {
                         withAnimation(.easeOut(duration: 0.20)) {
-                            self.isRedactingPhoto = false
+                            self.redactionTarget = nil
                         }
                     }
                 )
@@ -1988,7 +2027,7 @@ public struct AssetFullScreenViewer: View {
         .onChange(of: externalImportNonce) { _, _ in
             player?.pause()
             showDetailsSheet = false
-            isRedactingPhoto = false
+            redactionTarget = nil
             if showShareSheet {
                 showShareSheet = false
                 cleanupSharePackage()
@@ -2172,8 +2211,12 @@ public struct AssetFullScreenViewer: View {
 
                 if canRedact {
                     Button {
+                        guard let url = mediaURL else { return }
                         withAnimation(.easeInOut(duration: 0.20)) {
-                            isRedactingPhoto = true
+                            redactionTarget = StandaloneRedactionTarget(
+                                sourceURL: url,
+                                initialImage: loadedImage
+                            )
                         }
                     } label: {
                         VStack(spacing: 4) {
@@ -2325,7 +2368,13 @@ public struct AssetFullScreenViewer: View {
     private func configurePlayer(for url: URL) {
         detachPlayerObserver()
         let newPlayer = AVPlayer(url: url)
-        let token = newPlayer.addPeriodicTimeObserver(
+        self.player = newPlayer
+        attachPlayerObserver(to: newPlayer)
+    }
+
+    private func attachPlayerObserver(to targetPlayer: AVPlayer) {
+        detachPlayerObserver()
+        let token = targetPlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { time in
@@ -2337,8 +2386,7 @@ public struct AssetFullScreenViewer: View {
             }
         }
         self.timeObserverToken = token
-        self.observedPlayer = newPlayer
-        self.player = newPlayer
+        self.observedPlayer = targetPlayer
     }
 
     private func detachPlayerObserver() {

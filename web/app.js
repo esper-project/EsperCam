@@ -726,9 +726,10 @@ function renderTileOverlay() {
   el.tileOverlay.appendChild(svg);
 
   if (state.hasRedacted) {
+    const stageW = el.tileOverlay.clientWidth || svgW;
     for (const region of regions) {
       const badge = document.createElement("div");
-      const showPill = region.badgeSpanCols >= 2 && region.badgeRunNormWidth >= 0.21;
+      const showPill = region.badgeSpanCols >= 2 && region.badgeRunNormWidth * stageW >= 96;
       badge.className = showPill ? "redact-badge" : "redact-badge icon-only";
       badge.style.left = `${(region.badgeCenterNorm.x * 100).toFixed(3)}%`;
       badge.style.top = `${(region.badgeCenterNorm.y * 100).toFixed(3)}%`;

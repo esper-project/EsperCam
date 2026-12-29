@@ -431,9 +431,9 @@ public final class CaptureViewModel: ObservableObject {
     public func continueWithSimulatorMode() {
         #if DEBUG
         self.useSimulatedFeedOverride = true
-        #endif
         self.permissionState = .granted
         startLiveTelemetryPollingIfNeeded()
+        #endif
     }
 
     public func startLiveTelemetryPollingIfNeeded() {
@@ -947,6 +947,19 @@ public final class CaptureViewModel: ObservableObject {
                         if accessed {
                             url.stopAccessingSecurityScopedResource()
                         }
+                        if let inboxURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+                            .appendingPathComponent("Inbox", isDirectory: true)
+                            .resolvingSymlinksInPath()
+                            .standardizedFileURL {
+                            let parentPath = url.deletingLastPathComponent()
+                                .resolvingSymlinksInPath()
+                                .standardizedFileURL
+                                .path
+                            let inboxPath = inboxURL.path.hasSuffix("/") ? String(inboxURL.path.dropLast()) : inboxURL.path
+                            if parentPath == inboxPath || parentPath.hasPrefix(inboxPath + "/") {
+                                try? FileManager.default.removeItem(at: url)
+                            }
+                        }
                     }
                     return try EsperImportValidator.prepareForVerification(sourceURL: url, into: tempDir)
                 }.value
@@ -1005,10 +1018,11 @@ public final class CaptureViewModel: ObservableObject {
             verifyRedacted: true
         )
         guard latestImportRequestId == reqId else {
-            if url != targetURL {
-                EsperAlbumService.cleanupTemporaryImportIfOwned(url)
-            }
+            EsperAlbumService.cleanupTemporaryImportIfOwned(url)
             return
+        }
+        if url != targetURL {
+            EsperAlbumService.cleanupTemporaryImportIfOwned(url)
         }
         openImportedViewer(url: targetURL, assetLocalId: assetLocalId, report: report)
         isImporting = false

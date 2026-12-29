@@ -323,16 +323,24 @@ public struct PhotoRedactionOverlay: View {
 
             var replacedOriginalId: String? = nil
             if replaceOriginal, let originalAsset = sourceAsset {
-                let confirmed = try await albumService.deleteAssets([originalAsset])
-                if confirmed {
-                    storageManager.deleteMaster(forAssetLocalId: originalAsset.localIdentifier)
-                    replacedOriginalId = originalAsset.localIdentifier
+                do {
+                    let confirmed = try await albumService.deleteAssets([originalAsset])
+                    if confirmed {
+                        storageManager.deleteMaster(forAssetLocalId: originalAsset.localIdentifier)
+                        replacedOriginalId = originalAsset.localIdentifier
+                    }
+                } catch {
+                    // The redacted photo is already saved; complete without throwing so retries cannot create duplicates.
+                    replacedOriginalId = nil
                 }
             }
 
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isProcessing = false
             onComplete(masterURL, savedAssetId, report, replacedOriginalId)
+        } catch EsperAlbumError.permissionDenied {
+            isProcessing = false
+            errorMessage = "Allow Photos access in iPhone Settings to save redacted photos to your Esper album."
         } catch {
             isProcessing = false
             errorMessage = error.localizedDescription

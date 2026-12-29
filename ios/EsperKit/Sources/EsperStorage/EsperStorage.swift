@@ -182,7 +182,7 @@ public final class EsperStorageManager: @unchecked Sendable {
         }
         defer { try? handle.close() }
 
-        let magic = handle.readData(ofLength: encryptedStreamMagic.count)
+        let magic = try handle.read(upToCount: encryptedStreamMagic.count) ?? Data()
         guard magic == encryptedStreamMagic else {
             throw EphemeralKeyError.decryptionFailed("Missing or invalid encrypted stream header")
         }
@@ -201,7 +201,7 @@ public final class EsperStorageManager: @unchecked Sendable {
         var sawFinalSentinel = false
 
         while true {
-            let headerData = handle.readData(ofLength: 13)
+            let headerData = try handle.read(upToCount: 13) ?? Data()
             if headerData.isEmpty {
                 break
             }
@@ -230,7 +230,7 @@ public final class EsperStorageManager: @unchecked Sendable {
             guard let chunkLen = Int(exactly: length) else {
                 throw EphemeralKeyError.decryptionFailed("Invalid ciphertext chunk length")
             }
-            let combined = handle.readData(ofLength: chunkLen)
+            let combined = try handle.read(upToCount: chunkLen) ?? Data()
             guard combined.count == chunkLen else {
                 throw EphemeralKeyError.decryptionFailed("Unexpected EOF reading ciphertext chunk")
             }
@@ -245,7 +245,7 @@ public final class EsperStorageManager: @unchecked Sendable {
             expectedChunkIndex += 1
             if isFinal {
                 sawFinalSentinel = true
-                let trailing = handle.readData(ofLength: 1)
+                let trailing = try handle.read(upToCount: 1) ?? Data()
                 if !trailing.isEmpty {
                     throw EphemeralKeyError.decryptionFailed("Unexpected trailing bytes after final chunk sentinel")
                 }
@@ -468,8 +468,7 @@ public final class EsperStorageManager: @unchecked Sendable {
         var offset: UInt64 = 0
         while fileSize >= 8 && offset <= fileSize - 8 {
             guard (try? handle.seek(toOffset: offset)) != nil else { break }
-            let header = handle.readData(ofLength: 8)
-            guard header.count == 8 else { break }
+            guard let header = try? handle.read(upToCount: 8), header.count == 8 else { break }
             let size32 = header.subdata(in: 0..<4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
             let boxType = String(data: header.subdata(in: 4..<8), encoding: .ascii)
             if boxType == "moof" {
@@ -477,8 +476,7 @@ public final class EsperStorageManager: @unchecked Sendable {
             }
             let boxSize: UInt64
             if size32 == 1 {
-                let extHeader = handle.readData(ofLength: 8)
-                guard extHeader.count == 8 else { break }
+                guard let extHeader = try? handle.read(upToCount: 8), extHeader.count == 8 else { break }
                 boxSize = extHeader.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).bigEndian }
             } else if size32 == 0 {
                 break

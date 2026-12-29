@@ -67,7 +67,7 @@ public struct EsperGuideCardOverlay: View {
 
                 GuideCardPage(
                     title: "Hide Details, Keep Proof",
-                    bodyText: "Blur faces, hide text, or mute audio later — your Esper seal stays intact.",
+                    bodyText: "Hide faces, text, or private areas in photos later — your Esper seal stays intact.",
                     footnote: nil
                 ) {
                     RedactHero()

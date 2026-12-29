@@ -164,7 +164,7 @@ public enum EsperShareArchive {
         var crc = EsperCRC32.initial()
         var countedSize: UInt64 = 0
         while true {
-            let chunk = readHandle.readData(ofLength: chunkSize)
+            let chunk = try readHandle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             crc = EsperCRC32.update(crc, data: chunk)
             countedSize &+= UInt64(chunk.count)
@@ -183,6 +183,12 @@ public enum EsperShareArchive {
         // Pass 2: write Local File Header + stored payload + Central Directory + EOCD.
         if fm.fileExists(atPath: zipURL.path) {
             try fm.removeItem(at: zipURL)
+        }
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? fm.removeItem(at: zipURL)
+            }
         }
         fm.createFile(atPath: zipURL.path, contents: nil)
         let writeHandle = try FileHandle(forWritingTo: zipURL)
@@ -205,7 +211,7 @@ public enum EsperShareArchive {
 
         try readHandle.seek(toOffset: 0)
         while true {
-            let chunk = readHandle.readData(ofLength: chunkSize)
+            let chunk = try readHandle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             try writeHandle.write(contentsOf: chunk)
         }
@@ -245,6 +251,7 @@ public enum EsperShareArchive {
         try writeHandle.write(contentsOf: eocd)
 
         EsperStorageManager.applySensitiveStorageAttributes(to: zipURL)
+        succeeded = true
     }
 
     /// Extracts strictly one non-junk file from `zipURL` into `destinationDirectory` with strict
@@ -280,7 +287,7 @@ public enum EsperShareArchive {
         let tailLen = min(fileSize, 65557)
         let tailOffset = fileSize - tailLen
         try handle.seek(toOffset: tailOffset)
-        let tailData = handle.readData(ofLength: Int(tailLen))
+        let tailData = try handle.read(upToCount: Int(tailLen)) ?? Data()
         let tailBytes = [UInt8](tailData)
 
         var eocdIndex: Int?
@@ -326,7 +333,7 @@ public enum EsperShareArchive {
         }
 
         try handle.seek(toOffset: cdOffset)
-        let cdData = handle.readData(ofLength: Int(cdSize))
+        let cdData = try handle.read(upToCount: Int(cdSize)) ?? Data()
         guard UInt64(cdData.count) == cdSize else {
             throw EsperImportError.invalidArchive("Truncated central directory")
         }
@@ -414,7 +421,7 @@ public enum EsperShareArchive {
             throw EsperImportError.invalidArchive("Local file header out of bounds")
         }
         try handle.seek(toOffset: localOffset64)
-        let lfhData = handle.readData(ofLength: 30)
+        let lfhData = try handle.read(upToCount: 30) ?? Data()
         guard lfhData.count == 30 else {
             throw EsperImportError.invalidArchive("Truncated local file header")
         }
@@ -458,7 +465,7 @@ public enum EsperShareArchive {
         if entry.method == 0 {
             while remaining > 0 {
                 let toRead = Int(min(remaining, UInt64(chunkSize)))
-                let chunk = handle.readData(ofLength: toRead)
+                let chunk = try handle.read(upToCount: toRead) ?? Data()
                 guard !chunk.isEmpty else {
                     throw EsperImportError.invalidArchive("Unexpected EOF in stored entry")
                 }
@@ -472,13 +479,18 @@ public enum EsperShareArchive {
             }
         } else {
             var writeFailure: Error?
+            let maxAllowed = min(maxImportBytes, UInt64(entry.uncompressedSize))
             let filter = try OutputFilter(.decompress, using: .zlib) { outputChunk in
                 guard writeFailure == nil, let chunk = outputChunk, !chunk.isEmpty else { return }
                 totalWritten &+= UInt64(chunk.count)
-                if totalWritten > maxImportBytes {
-                    writeFailure = EsperImportError.fileTooLarge(
-                        maxMegabytes: Int(maxImportBytes / (1024 * 1024))
-                    )
+                if totalWritten > maxAllowed {
+                    if totalWritten > maxImportBytes {
+                        writeFailure = EsperImportError.fileTooLarge(
+                            maxMegabytes: Int(maxImportBytes / (1024 * 1024))
+                        )
+                    } else {
+                        writeFailure = EsperImportError.invalidArchive("Uncompressed size exceeds header")
+                    }
                     return
                 }
                 crc = EsperCRC32.update(crc, data: chunk)
@@ -491,7 +503,7 @@ public enum EsperShareArchive {
 
             while remaining > 0 {
                 let toRead = Int(min(remaining, UInt64(chunkSize)))
-                let chunk = handle.readData(ofLength: toRead)
+                let chunk = try handle.read(upToCount: toRead) ?? Data()
                 guard !chunk.isEmpty else {
                     throw EsperImportError.invalidArchive("Unexpected EOF in deflated entry")
                 }
@@ -605,7 +617,7 @@ public enum EsperImportValidator {
     public static func detectContainerKind(at url: URL) throws -> EsperImportedFileKind {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let header = handle.readData(ofLength: 12)
+        let header = try handle.read(upToCount: 12) ?? Data()
         if header.isEmpty {
             throw EsperImportError.emptyFile
         }
@@ -647,6 +659,9 @@ public enum EsperImportValidator {
             throw EsperImportError.isDirectory
         }
         let attrs = try fm.attributesOfItem(atPath: sourceURL.path)
+        if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            throw EsperImportError.unsupportedFileType
+        }
         let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         guard fileSize > 0 else {
             throw EsperImportError.emptyFile
@@ -663,16 +678,12 @@ public enum EsperImportValidator {
         let stagedURL = directory.appendingPathComponent("import_\(UUID().uuidString).bin")
         var keepStaged = false
         var extractedURL: URL?
-        var finalURL: URL?
         defer {
             if !keepStaged {
                 try? fm.removeItem(at: stagedURL)
             }
             if let extURL = extractedURL {
                 try? fm.removeItem(at: extURL)
-            }
-            if let outURL = finalURL, !fm.fileExists(atPath: outURL.path) {
-                // Nothing to clean up.
             }
         }
 
@@ -705,7 +716,6 @@ public enum EsperImportValidator {
         } else {
             keepStaged = true
         }
-        finalURL = normalizedURL
         EsperStorageManager.applySensitiveStorageAttributes(to: normalizedURL)
         return normalizedURL
     }

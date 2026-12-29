@@ -1,8 +1,5 @@
 import Foundation
 import CoreGraphics
-#if canImport(CoreImage)
-import CoreImage
-#endif
 #if canImport(ImageIO)
 import ImageIO
 #endif
@@ -141,67 +138,6 @@ public final class EsperEditingManager: Sendable {
     ) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             try self.redactPhoto(sourceURL: sourceURL, wipedTiles: wipedTiles, outputURL: outputURL)
-        }.value
-    }
-
-    /// Standard Edit Mode: crops a JPEG photo using `CoreImage` (drops Esper seal).
-    @discardableResult
-    public func standardCropPhoto(
-        sourceURL: URL,
-        normalizedRect: CGRect,
-        outputURL: URL
-    ) throws -> URL {
-        #if canImport(CoreImage)
-        let data = try Data(contentsOf: sourceURL)
-        guard let ciImage = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
-            throw EsperEditingError.invalidInput("Unable to decode image for crop")
-        }
-        let extent = ciImage.extent
-        let clampedX = max(0, min(1, normalizedRect.origin.x))
-        let clampedY = max(0, min(1, normalizedRect.origin.y))
-        let clampedW = max(0.05, min(1 - clampedX, normalizedRect.width))
-        let clampedH = max(0.05, min(1 - clampedY, normalizedRect.height))
-
-        // CoreImage origin is bottom-left; normalizedRect is top-left UI coordinates
-        let cropRect = CGRect(
-            x: extent.origin.x + clampedX * extent.width,
-            y: extent.origin.y + (1.0 - clampedY - clampedH) * extent.height,
-            width: clampedW * extent.width,
-            height: clampedH * extent.height
-        )
-        let cropped = ciImage.cropped(to: cropRect)
-        let context = CIContext(options: nil)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let outData = context.jpegRepresentation(
-            of: cropped,
-            colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.94]
-        ) else {
-            throw EsperEditingError.exportFailed("Failed to encode cropped JPEG")
-        }
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try FileManager.default.removeItem(at: outputURL)
-        }
-        try outData.write(to: outputURL, options: .atomic)
-        return outputURL
-        #else
-        throw EsperEditingError.unsupportedPlatform
-        #endif
-    }
-
-    /// Async non-blocking variant of `standardCropPhoto(sourceURL:normalizedRect:outputURL:)` for SwiftUI / `@MainActor` callers.
-    @discardableResult
-    public func standardCropPhotoAsync(
-        sourceURL: URL,
-        normalizedRect: CGRect,
-        outputURL: URL
-    ) async throws -> URL {
-        try await Task.detached(priority: .userInitiated) {
-            try self.standardCropPhoto(
-                sourceURL: sourceURL,
-                normalizedRect: normalizedRect,
-                outputURL: outputURL
-            )
         }.value
     }
 

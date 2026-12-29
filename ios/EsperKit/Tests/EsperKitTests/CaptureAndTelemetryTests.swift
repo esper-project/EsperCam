@@ -3807,4 +3807,39 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(resolved, masterURL)
         XCTAssertEqual(try Data(contentsOf: masterURL), mp4Bytes)
     }
+
+    func testImportValidatorRejectsSymlinksAndDeflateSizeMismatchEarly() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_hardening_\(UUID().uuidString)", isDirectory: true)
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("real.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]).write(to: targetURL)
+        let symlinkURL = tempDir.appendingPathComponent("link.jpg")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: symlinkURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+
+        // DEFLATE bomb guard: header declares 16 bytes, compressed stream inflates to 8 KiB.
+        let largePayload = Data(repeating: 0x41, count: 8192)
+        let mismatchZipURL = tempDir.appendingPathComponent("mismatch.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(
+                name: "bomb.jpg",
+                payload: largePayload,
+                method: 8,
+                uncompSizeOverride: 16
+            )
+        ]).write(to: mismatchZipURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: mismatchZipURL, into: outDir)) { err in
+            if case .invalidArchive(let reason) = err as? EsperImportError {
+                XCTAssertTrue(reason.contains("exceeds header"), "Unexpected reason: \(reason)")
+            } else {
+                XCTFail("Expected invalidArchive exceeds header error, got \(err)")
+            }
+        }
+    }
 }
