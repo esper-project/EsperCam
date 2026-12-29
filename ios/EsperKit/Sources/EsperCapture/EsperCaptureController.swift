@@ -1570,19 +1570,20 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         hasTelephoto: Bool,
         teleDisplayFactor: CGFloat
     ) -> [EsperZoomPill] {
+        let safeTele = (teleDisplayFactor.isFinite && teleDisplayFactor > 1.0) ? teleDisplayFactor : 3.0
         var pills: [EsperZoomPill] = []
         if hasUltraWide {
             pills.append(EsperZoomPill(id: "0.5x", label: ".5", factor: 0.5))
         }
         pills.append(EsperZoomPill(id: "1x", label: "1×", factor: 1.0))
-        if !hasTelephoto || teleDisplayFactor > 2.25 {
+        if !hasTelephoto || safeTele > 2.25 {
             pills.append(EsperZoomPill(id: "2x", label: "2×", factor: 2.0))
         }
         if hasTelephoto {
-            let teleLabel: String = abs(teleDisplayFactor.rounded() - teleDisplayFactor) < 0.05
-                ? "\(Int(teleDisplayFactor.rounded()))×"
-                : String(format: "%.1f×", teleDisplayFactor)
-            pills.append(EsperZoomPill(id: "tele", label: teleLabel, factor: teleDisplayFactor))
+            let teleLabel: String = abs(safeTele.rounded() - safeTele) < 0.05
+                ? "\(Int(safeTele.rounded()))×"
+                : String(format: "%.1f×", safeTele)
+            pills.append(EsperZoomPill(id: "tele", label: teleLabel, factor: safeTele))
         }
         return pills
     }
@@ -1625,7 +1626,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         }
 
         #if os(iOS) && !targetEnvironment(simulator)
-        if pos == .back && mode == .photo && !isRec && !is4k60 && hasW && nextPair != .none && nextPair != oldPair {
+        if pos == .back && mode == .photo && !isRec && !is4k60 && hasW && nextPair != oldPair {
             configureSession(position: .back, startRunning: true)
             return
         }

@@ -3900,6 +3900,37 @@ final class CaptureAndTelemetryTests: XCTestCase {
             )?.pairId,
             .teleW
         )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.80,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertNil(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.70,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )
+        )
+        XCTAssertNil(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.0,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )
+        )
 
         // Zoom pill deduplication and formatting
         let pills2xPro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 2.0)
@@ -3908,6 +3939,9 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(pills25Pro.map(\.label), [".5", "1×", "2×", "2.5×"])
         let pills5xPro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 5.0)
         XCTAssertEqual(pills5xPro.map(\.label), [".5", "1×", "2×", "5×"])
+        let pillsNan = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: .nan)
+        XCTAssertEqual(pillsNan.map(\.label), [".5", "1×", "2×", "3×"])
+        XCTAssertEqual(pillsNan.last?.factor, 3.0)
         let pillsSingleLens = EsperCaptureController.buildRearZoomPills(hasUltraWide: false, hasTelephoto: false, teleDisplayFactor: 3.0)
         XCTAssertEqual(pillsSingleLens.map(\.label), ["1×", "2×"])
         let pillsXS = EsperCaptureController.buildRearZoomPills(hasUltraWide: false, hasTelephoto: true, teleDisplayFactor: 2.0)
