@@ -35,16 +35,24 @@ public struct ImportedViewerItem: Identifiable, Equatable {
     public let url: URL
     public let assetLocalId: String?
     public let report: VerificationReport?
+    public let displayName: String?
 
-    public init(id: UUID = UUID(), url: URL, assetLocalId: String? = nil, report: VerificationReport? = nil) {
+    public init(
+        id: UUID = UUID(),
+        url: URL,
+        assetLocalId: String? = nil,
+        report: VerificationReport? = nil,
+        displayName: String? = nil
+    ) {
         self.id = id
         self.url = url
         self.assetLocalId = assetLocalId
         self.report = report
+        self.displayName = displayName
     }
 
     public static func == (lhs: ImportedViewerItem, rhs: ImportedViewerItem) -> Bool {
-        lhs.id == rhs.id && lhs.url == rhs.url && lhs.assetLocalId == rhs.assetLocalId
+        lhs.id == rhs.id && lhs.url == rhs.url && lhs.assetLocalId == rhs.assetLocalId && lhs.displayName == rhs.displayName
     }
 }
 
@@ -242,7 +250,8 @@ public final class CaptureViewModel: ObservableObject {
         }
         captureController.onLiveTelemetryUpdated = { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                self?.finalizedLiveTelemetry = snapshot
+                guard let self, !self.isModalHostPresented else { return }
+                self.finalizedLiveTelemetry = snapshot
             }
         }
         captureController.onSessionTransitionCompleted = { [weak self] in
@@ -992,11 +1001,21 @@ public final class CaptureViewModel: ObservableObject {
         showFileImporter = true
     }
 
-    public func openImportedViewer(url: URL, assetLocalId: String? = nil, report: VerificationReport? = nil) {
+    public func openImportedViewer(
+        url: URL,
+        assetLocalId: String? = nil,
+        report: VerificationReport? = nil,
+        displayName: String? = nil
+    ) {
         if let previous = activeImportedItem, previous.url != url {
             EsperAlbumService.cleanupTemporaryImportIfOwned(previous.url)
         }
-        activeImportedItem = ImportedViewerItem(url: url, assetLocalId: assetLocalId, report: report)
+        activeImportedItem = ImportedViewerItem(
+            url: url,
+            assetLocalId: assetLocalId,
+            report: report,
+            displayName: displayName
+        )
     }
 
     public func dismissImportedViewer() {
@@ -1025,7 +1044,7 @@ public final class CaptureViewModel: ObservableObject {
             guard let self else { return }
             do {
                 let tempDir = try EsperAlbumService.prepareProtectedImportDirectory()
-                let preparedURL = try await Task.detached(priority: .userInitiated) { () -> URL in
+                let prepared = try await Task.detached(priority: .userInitiated) { () -> EsperImportValidator.PreparedImport in
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer {
                         if accessed {
@@ -1045,13 +1064,18 @@ public final class CaptureViewModel: ObservableObject {
                             }
                         }
                     }
-                    return try EsperImportValidator.prepareForVerification(sourceURL: url, into: tempDir)
+                    return try EsperImportValidator.prepareForVerificationWithMetadata(sourceURL: url, into: tempDir)
                 }.value
                 guard self.latestImportRequestId == reqId else {
-                    EsperAlbumService.cleanupTemporaryImportIfOwned(preparedURL)
+                    EsperAlbumService.cleanupTemporaryImportIfOwned(prepared.url)
                     return
                 }
-                await self.evaluateImportedMedia(at: preparedURL, assetLocalId: nil, requestId: reqId)
+                await self.evaluateImportedMedia(
+                    at: prepared.url,
+                    assetLocalId: nil,
+                    requestId: reqId,
+                    displayName: prepared.originalDisplayName
+                )
             } catch {
                 guard self.latestImportRequestId == reqId else { return }
                 self.isImporting = false
@@ -1084,7 +1108,12 @@ public final class CaptureViewModel: ObservableObject {
         }
     }
 
-    public func evaluateImportedMedia(at url: URL, assetLocalId: String? = nil, requestId: UInt64? = nil) async {
+    public func evaluateImportedMedia(
+        at url: URL,
+        assetLocalId: String? = nil,
+        requestId: UInt64? = nil,
+        displayName: String? = nil
+    ) async {
         let reqId: UInt64
         if let provided = requestId {
             reqId = provided
@@ -1108,7 +1137,14 @@ public final class CaptureViewModel: ObservableObject {
         if url != targetURL {
             EsperAlbumService.cleanupTemporaryImportIfOwned(url)
         }
-        openImportedViewer(url: targetURL, assetLocalId: assetLocalId, report: report)
+        let resolvedName = displayName ?? EsperImportValidator.sanitizedDisplayFilename(
+            url.lastPathComponent,
+            fallbackIsPhoto: {
+                let ext = targetURL.pathExtension.lowercased()
+                return ext == "jpg" || ext == "jpeg"
+            }()
+        )
+        openImportedViewer(url: targetURL, assetLocalId: assetLocalId, report: report, displayName: resolvedName)
         isImporting = false
     }
 
@@ -1130,7 +1166,8 @@ public final class CaptureViewModel: ObservableObject {
                 self.syncThermalStateBanner(isCritical: isCritical)
                 self.healthMonitor.setTransitioning(self.captureController.isFlippingCamera)
 
-                if let snap = self.finalizedLiveTelemetry,
+                if !self.isModalHostPresented,
+                   let snap = self.finalizedLiveTelemetry,
                    !EsperCaptureController.isSnapshotFresh(snap, atHostUs: EsperCaptureController.currentHostTimeUs()) {
                     self.finalizedLiveTelemetry = nil
                 }
@@ -1724,6 +1761,7 @@ private struct EsperModalHost: View {
                     initialURL: item.url,
                     initialAssetLocalId: item.assetLocalId,
                     initialReport: item.report,
+                    initialDisplayName: item.displayName,
                     albumService: viewModel.albumService,
                     storageManager: viewModel.storageManager,
                     allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
