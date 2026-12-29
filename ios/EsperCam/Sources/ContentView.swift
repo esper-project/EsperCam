@@ -1285,6 +1285,23 @@ final class EsperMediaActivityItemSource: NSObject, UIActivityItemSource {
         displayTitle
     }
 
+    static func makeActivityItems(
+        rawURL: URL,
+        zipURL: URL,
+        isPhoto: Bool,
+        thumbnail: UIImage? = nil
+    ) -> [Any] {
+        [
+            EsperMediaActivityItemSource(
+                rawURL: rawURL,
+                zipURL: zipURL,
+                isPhoto: isPhoto,
+                thumbnail: thumbnail
+            ),
+            EsperShareCaptionActivityItemSource()
+        ]
+    }
+
     func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
         let metadata = LPLinkMetadata()
         metadata.title = displayTitle
@@ -1295,6 +1312,22 @@ final class EsperMediaActivityItemSource: NSObject, UIActivityItemSource {
             metadata.iconProvider = provider
         }
         return metadata
+    }
+}
+
+final class EsperShareCaptionActivityItemSource: NSObject, UIActivityItemSource {
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        EsperShareMessage.verificationInstructions
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        guard EsperShareMessage.shouldAttachCaption(forActivityTypeRawValue: activityType?.rawValue) else {
+            return nil
+        }
+        return EsperShareMessage.verificationInstructions
     }
 }
 

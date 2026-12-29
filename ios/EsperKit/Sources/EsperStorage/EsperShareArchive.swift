@@ -720,3 +720,32 @@ public enum EsperImportValidator {
         return normalizedURL
     }
 }
+
+/// Minimal recipient verification instructions and activity-type routing for iOS Share Sheet exports.
+public enum EsperShareMessage {
+    public static let onlineVerifierURLString = "https://esper-project.github.io/EsperCam/#verify-file"
+
+    public static let verificationInstructions = """
+    Verify this Esper capture:
+    1. iPhone: tap Share → Esper
+    2. Online: unzip at \(onlineVerifierURLString)
+    """
+
+    /// Returns `false` for file-only / system targets that should receive only the raw media
+    /// file (or would otherwise write an extra `.txt` file or fail to drop cleanly).
+    public static func shouldAttachCaption(forActivityTypeRawValue rawValue: String?) -> Bool {
+        guard let rawValue, !rawValue.isEmpty else { return true }
+        if rawValue == "com.apple.UIKit.activity.AirDrop"
+            || rawValue == "com.apple.UIKit.activity.SaveToCameraRoll"
+            || rawValue == "com.apple.UIKit.activity.CopyToPasteboard"
+            || rawValue == "com.apple.UIKit.activity.Print"
+            || rawValue == "com.apple.UIKit.activity.AssignToContact"
+        {
+            return false
+        }
+        if rawValue.contains("SaveToFiles") || rawValue.contains("AddToiCloudDrive") {
+            return false
+        }
+        return true
+    }
+}

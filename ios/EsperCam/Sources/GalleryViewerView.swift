@@ -354,14 +354,12 @@ public struct GalleryViewerView: View {
         }) {
             if let pkg = gridSharePackage {
                 ShareSheet(
-                    items: [
-                        EsperMediaActivityItemSource(
-                            rawURL: pkg.rawURL,
-                            zipURL: pkg.zipURL,
-                            isPhoto: pkg.isPhoto,
-                            thumbnail: pkg.thumbnail
-                        )
-                    ],
+                    items: EsperMediaActivityItemSource.makeActivityItems(
+                        rawURL: pkg.rawURL,
+                        zipURL: pkg.zipURL,
+                        isPhoto: pkg.isPhoto,
+                        thumbnail: pkg.thumbnail
+                    ),
                     onComplete: {
                         cleanupGridSharePackage()
                     }
@@ -1084,14 +1082,12 @@ private struct GalleryPagedViewer: View {
         }) {
             if let pkg = sharePackage {
                 ShareSheet(
-                    items: [
-                        EsperMediaActivityItemSource(
-                            rawURL: pkg.rawURL,
-                            zipURL: pkg.zipURL,
-                            isPhoto: pkg.isPhoto,
-                            thumbnail: pkg.thumbnail
-                        )
-                    ],
+                    items: EsperMediaActivityItemSource.makeActivityItems(
+                        rawURL: pkg.rawURL,
+                        zipURL: pkg.zipURL,
+                        isPhoto: pkg.isPhoto,
+                        thumbnail: pkg.thumbnail
+                    ),
                     onComplete: {
                         cleanupSharePackage()
                     }
@@ -2059,14 +2055,12 @@ public struct AssetFullScreenViewer: View {
         }) {
             if let pkg = sharePackage {
                 ShareSheet(
-                    items: [
-                        EsperMediaActivityItemSource(
-                            rawURL: pkg.rawURL,
-                            zipURL: pkg.zipURL,
-                            isPhoto: pkg.isPhoto,
-                            thumbnail: pkg.thumbnail
-                        )
-                    ],
+                    items: EsperMediaActivityItemSource.makeActivityItems(
+                        rawURL: pkg.rawURL,
+                        zipURL: pkg.zipURL,
+                        isPhoto: pkg.isPhoto,
+                        thumbnail: pkg.thumbnail
+                    ),
                     onComplete: {
                         cleanupSharePackage()
                     }

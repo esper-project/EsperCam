@@ -3961,4 +3961,42 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,6"), "iPhone XS Max")
         XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,8"), "iPhone XR")
     }
+
+    func testShareCaptionRoutingAndInstructions() {
+        let excluded: [String] = [
+            "com.apple.UIKit.activity.AirDrop",
+            "com.apple.DocumentManagerUICore.SaveToFiles",
+            "com.apple.CloudDocsUI.AddToiCloudDrive",
+            "com.apple.UIKit.activity.SaveToCameraRoll",
+            "com.apple.UIKit.activity.CopyToPasteboard",
+            "com.apple.UIKit.activity.Print",
+            "com.apple.UIKit.activity.AssignToContact",
+        ]
+        for rawType in excluded {
+            XCTAssertFalse(
+                EsperShareMessage.shouldAttachCaption(forActivityTypeRawValue: rawType),
+                "Expected caption excluded for \(rawType)"
+            )
+        }
+
+        let included: [String?] = [
+            "com.apple.UIKit.activity.Message",
+            "com.apple.UIKit.activity.Mail",
+            "net.whatsapp.WhatsApp.ShareExtension",
+            "ph.telegra.Telegraph.Share",
+            nil,
+            "",
+        ]
+        for rawType in included {
+            XCTAssertTrue(
+                EsperShareMessage.shouldAttachCaption(forActivityTypeRawValue: rawType),
+                "Expected caption included for \(String(describing: rawType))"
+            )
+        }
+
+        XCTAssertTrue(EsperShareMessage.verificationInstructions.contains("Share → Esper"))
+        XCTAssertTrue(
+            EsperShareMessage.verificationInstructions.contains("https://esper-project.github.io/EsperCam/#verify-file")
+        )
+    }
 }
