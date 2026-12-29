@@ -728,6 +728,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     /// Non-destructive IMU stats provider queried by the Developer HUD before window finalization.
     public var imuPeekStatsProvider: (@Sendable (UInt64, UInt64) -> EsperImuWindowMetrics)?
 
+    /// Startup readiness snapshot queried before anchoring a fresh 1.0 s window after resume/restart.
+    public var imuWarmupSnapshotProvider: (@Sendable () -> EsperImuWarmupSnapshot)?
+
     /// Emitted whenever a 1.0 s Layer 1 evaluation window completes (for bounded self-healing supervision).
     public var onWindowHealthSample: (@Sendable (EsperWindowHealthSample) -> Void)?
 
@@ -760,6 +763,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     private var internalIsTransitioning: Bool = false
     private var internalIsFlipping: Bool = false
     private var internalIsInterrupted: Bool = false
+    private var internalIsBackgrounded: Bool = false
     private var lastPrimaryFrameHostUs: UInt64 = 0
     private var sessionStartedHostUs: UInt64 = 0
     private var internalIsMultiCamActive: Bool = false
@@ -1375,6 +1379,12 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             }
         }
         stateLock.lock()
+        if internalIsBackgrounded {
+            transitionState.resetImmediate(position: position)
+            internalIsTransitioning = false
+            stateLock.unlock()
+            return
+        }
         let shouldBegin = transitionState.requestConfigure(position: position, startRunning: startRunning)
         internalIsTransitioning = isTransitionActiveLocked()
         stateLock.unlock()
@@ -1429,9 +1439,14 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     public func switchCamera() {
         #if os(iOS) && !targetEnvironment(simulator)
         stateLock.lock()
-        let (shouldBegin, next) = transitionState.toggleCamera(startRunning: true)
+        let (rawShouldBegin, next) = transitionState.toggleCamera(startRunning: true)
+        let isBackgrounded = internalIsBackgrounded
+        if isBackgrounded {
+            transitionState.resetImmediate(position: next)
+        }
+        let shouldBegin = rawShouldBegin && !isBackgrounded
         internalIsTransitioning = isTransitionActiveLocked()
-        internalIsFlipping = true
+        internalIsFlipping = !isBackgrounded
         latestLiveSnapshot = nil
         let liveCb = onLiveTelemetryUpdated
         currentDisplayZoom = 1.0
@@ -1447,7 +1462,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         liveCb?(nil)
 
         DispatchQueue.main.async {
-            self.isFlippingCamera = true
+            self.isFlippingCamera = !isBackgrounded
             self.activePosition = next
             self.activeZoomFactor = 1.0
             self.syncPublishedFlashModeOnMain(nextFlash)
@@ -2145,45 +2160,177 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         )
     }
 
-    /// Resets transient capture windows after returning from background and restarts a stopped session.
-    public func handleForegroundResume() {
+    /// Maximum duration (300 ms) to defer opening the initial 1.0 s window while a newly
+    /// started/restarted CoreMotion stream delivers its first sample. After 300 ms the window
+    /// anchors normally and fails closed if IMU hardware is genuinely stalled.
+    public static let maxImuWarmupDeferralUs: UInt64 = 300_000
+
+    public static func shouldDeferWindowAnchorForImuWarmup(
+        frameHostUs: UInt64,
+        warmup: EsperImuWarmupSnapshot?,
+        maxWarmupUs: UInt64 = maxImuWarmupDeferralUs
+    ) -> Bool {
+        guard let warmup, warmup.hardwareAvailable else { return false }
+        if let firstUs = warmup.firstSampleHostUs, frameHostUs >= firstUs {
+            return false
+        }
+        guard warmup.streamStartedHostUs > 0, frameHostUs >= warmup.streamStartedHostUs else {
+            return false
+        }
+        return (frameHostUs - warmup.streamStartedHostUs) < maxWarmupUs
+    }
+
+    /// Clears transient Layer 1 frame buffers, window anchors, and HUD snapshot (e.g., after a sensor-only restart).
+    public func resetTelemetryWindows() {
         #if os(iOS) && !targetEnvironment(simulator)
         clearTransientWindowBuffers()
         rearScheduler.resetWindow(startUs: nil)
+        #endif
         stateLock.lock()
-        lastPrimaryFrameHostUs = Self.currentHostTimeUs()
         latestLiveSnapshot = nil
-        let transitionCompleteCb = onSessionTransitionCompleted
         let liveCb = onLiveTelemetryUpdated
         stateLock.unlock()
         liveCb?(nil)
+    }
+
+    /// Explicitly tears down the active capture session, synchronizer, and audio session before
+    /// iOS suspends the process so returning from background always starts from a clean slate.
+    public func suspendForBackground(completion: (@Sendable () -> Void)? = nil) {
+        #if os(iOS) && !targetEnvironment(simulator)
+        stateLock.lock()
+        internalIsBackgrounded = true
+        internalIsInterrupted = false
+        sessionGeneration &+= 1
+        internalIsTransitioning = false
+        internalIsFlipping = false
+        transitionState.resetImmediate(position: transitionState.desiredPosition)
+        latestLiveSnapshot = nil
+        lastSessionDiagnostic = nil
+        lastPrimaryFrameHostUs = 0
+        let liveCb = onLiveTelemetryUpdated
+        let interruptionCb = onInterruptionStateChanged
+        stateLock.unlock()
+        liveCb?(nil)
+        interruptionCb?(false)
+
+        DispatchQueue.main.async {
+            self.isSessionInterrupted = false
+            self.isFlippingCamera = false
+            self.isSessionRunning = false
+        }
 
         sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.sessionLock.lock()
-            let session = self.activeSession
-            self.sessionLock.unlock()
-            guard !self.isTransitionActiveSnapshot(),
-                  !self.isInterruptedSnapshot(),
-                  !session.inputs.isEmpty else {
+            guard let self else {
+                completion?()
                 return
             }
-            if !session.isRunning {
-                Self.ensureIntrinsicDeliveryEnabled(on: session)
-                session.startRunning()
-                let running = session.isRunning
-                DispatchQueue.main.async {
-                    guard self.previewSession === session else { return }
-                    self.isSessionRunning = running
+            self.clearSessionNotifications()
+
+            self.stateLock.lock()
+            let oldSyncBox = SynchronizerBox(self.dataOutputSynchronizer)
+            let oldPOut = self.primaryVideoOutput
+            let oldSOut = self.shadowVideoOutput
+            let oldDOut = self.depthOutput
+            let oldAOut = self.audioOutput
+            let isRecNow = self.internalIsRecording
+
+            self.primaryDevice = nil
+            self.shadowDevice = nil
+            self.primaryInput = nil
+            self.shadowInput = nil
+            self.primaryInputPort = nil
+            self.shadowInputPort = nil
+            self.primaryVideoConnection = nil
+            self.shadowVideoConnection = nil
+            self.audioInput = nil
+            self.primaryVideoOutput = nil
+            self.shadowVideoOutput = nil
+            self.audioOutput = nil
+            self.photoOutput = nil
+            self.depthOutput = nil
+            self.dataOutputSynchronizer = nil
+            self.stateLock.unlock()
+
+            self.activeMultiCamPreviewPort = nil
+            self.engine.updatePhotoFallbackContext(.unavailable)
+
+            self.sessionLock.lock()
+            let oldSession = self.activeSession
+            let layer = self.registeredPreviewLayer
+            self.activeSession = AVCaptureSession()
+            self.sessionLock.unlock()
+
+            self.detachPreviewLayerOnMain(layer, from: oldSession) { [weak self] in
+                guard let self else {
+                    completion?()
+                    return
                 }
-                if running {
-                    transitionCompleteCb?()
-                } else {
-                    self.onPipelineFault?(.frameStreamStalled(secondsWithoutFrames: 0))
+                self.tearDownSessionOnSessionQueue(
+                    oldSession,
+                    synchronizerBox: oldSyncBox,
+                    primaryVideoOutput: oldPOut,
+                    shadowVideoOutput: oldSOut,
+                    depthOutput: oldDOut,
+                    audioOutput: oldAOut
+                )
+                self.stillPhotoPipeline.cancelAll(
+                    withError: EsperError.CaptureError(reason: "App entered background")
+                )
+                self.clearTransientWindowBuffers()
+                self.rearScheduler.resetWindow(startUs: nil)
+                if !isRecNow {
+                    self.engine.clearLeaf0RingBuffer()
                 }
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                completion?()
             }
         }
+        #else
+        stateLock.lock()
+        internalIsBackgrounded = true
+        latestLiveSnapshot = nil
+        let liveCb = onLiveTelemetryUpdated
+        stateLock.unlock()
+        liveCb?(nil)
+        completion?()
         #endif
+    }
+
+    /// Rebuilds a fresh capture session and synchronizer after returning from background.
+    public func resumeFromBackground() {
+        #if os(iOS) && !targetEnvironment(simulator)
+        stateLock.lock()
+        internalIsBackgrounded = false
+        internalIsInterrupted = false
+        lastSessionDiagnostic = nil
+        latestLiveSnapshot = nil
+        lastPrimaryFrameHostUs = 0
+        sessionStartedHostUs = Self.currentHostTimeUs()
+        let targetPos = transitionState.desiredPosition
+        let liveCb = onLiveTelemetryUpdated
+        let interruptionCb = onInterruptionStateChanged
+        stateLock.unlock()
+
+        liveCb?(nil)
+        interruptionCb?(false)
+        DispatchQueue.main.async {
+            self.isSessionInterrupted = false
+        }
+
+        clearTransientWindowBuffers()
+        rearScheduler.resetWindow(startUs: nil)
+        configureSession(position: targetPos, startRunning: true)
+        #else
+        stateLock.lock()
+        internalIsBackgrounded = false
+        stateLock.unlock()
+        onSessionTransitionCompleted?()
+        #endif
+    }
+
+    /// Resets transient capture windows after returning from background and restarts a stopped session.
+    public func handleForegroundResume() {
+        resumeFromBackground()
     }
 
     /// Rebuilds the active camera pipeline through the safe 6-phase teardown/configure sequence.
@@ -2564,6 +2711,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         clearSessionNotifications()
 
         stateLock.lock()
+        if internalIsBackgrounded {
+            transitionState.resetImmediate(position: transitionState.desiredPosition)
+            internalIsTransitioning = false
+            internalIsFlipping = false
+            stateLock.unlock()
+            return
+        }
         sessionGeneration &+= 1
         let generation = sessionGeneration
         internalIsTransitioning = true
@@ -2631,6 +2785,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         generation: UInt64
     ) {
         stateLock.lock()
+        if internalIsBackgrounded || sessionGeneration != generation {
+            transitionState.resetImmediate(position: transitionState.desiredPosition)
+            internalIsTransitioning = false
+            internalIsFlipping = false
+            stateLock.unlock()
+            return
+        }
         let queued = takePendingTransitionRequestLocked()
         stateLock.unlock()
         if let queued {
@@ -2673,6 +2834,19 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         generation: UInt64
     ) {
         stateLock.lock()
+        if internalIsBackgrounded || sessionGeneration != generation {
+            transitionState.resetImmediate(position: transitionState.desiredPosition)
+            internalIsTransitioning = false
+            internalIsFlipping = false
+            stateLock.unlock()
+            let builtSession = plan.session
+            detachPreviewLayerOnMain(boundLayer, from: builtSession) { [weak self] in
+                guard let self else { return }
+                var planToTearDown = plan
+                self.tearDownBuiltSessionPlan(&planToTearDown)
+            }
+            return
+        }
         let queued = takePendingTransitionRequestLocked()
         stateLock.unlock()
         if let queued {
@@ -2818,7 +2992,16 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         var mutablePlan = plan
 
         stateLock.lock()
-        guard sessionGeneration == generation else {
+        if internalIsBackgrounded || sessionGeneration != generation {
+            let isBg = internalIsBackgrounded
+            if isBg {
+                transitionState.resetImmediate(position: transitionState.desiredPosition)
+                internalIsTransitioning = false
+                internalIsFlipping = false
+                stateLock.unlock()
+                tearDownBuiltSessionPlan(&mutablePlan)
+                return
+            }
             let followUp = transitionState.completeTransition(committedPosition: internalPosition)
             internalIsTransitioning = isTransitionActiveLocked()
             stateLock.unlock()
@@ -2831,6 +3014,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             return
         }
 
+        let wasInterrupted = internalIsInterrupted
+        internalIsInterrupted = false
+        let interruptionCb = onInterruptionStateChanged
         internalPosition = plan.position
         internalLensType = plan.activeLens
         internalLensPair = plan.activePair
@@ -2908,6 +3094,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         sessionLock.unlock()
 
         observeSessionNotifications(plan.session)
+        if wasInterrupted {
+            interruptionCb?(false)
+        }
 
         let builtSession = plan.session
         DispatchQueue.main.async {
@@ -2922,11 +3111,16 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             self.maxZoomFactor = planMaxZoom
             self.activeZoomFactor = committedZoom
             self.activePreviewAspectRatio = plan.previewAspectRatio
+            if wasInterrupted {
+                self.isSessionInterrupted = false
+            }
             self.syncPublishedFlashModeOnMain(committedFlash)
         }
 
         if plan.startRunning && !builtSession.isRunning {
-            Self.ensureIntrinsicDeliveryEnabled(on: builtSession)
+            if plan.position == .back {
+                Self.ensureIntrinsicDeliveryEnabled(on: builtSession)
+            }
             builtSession.startRunning()
             let running = builtSession.isRunning
             if !running {
@@ -4269,10 +4463,19 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         stateLock.unlock()
 
         guard isCurrent else { return }
+        let status = EsperCaptureStatus(code: decoded.captureStatusCode)
+        if status == .clockSkewExceeded {
+            #if canImport(os)
+            let diagStr = snap.diagnosticMessage ?? "none"
+            Self.logger.warning(
+                "[CLOCK-SKEW] facing=\(String(describing: snap.position), privacy: .public) pairSkewUs=\(snap.pairSkewUs) imuExcessSkewUs=\(imuMetrics.maxExcessSkewUs) imuSamples=\(imuMetrics.sampleCount) pFrames=\(snap.primaryFrameCount) sFrames=\(snap.shadowFrameCount) diag=\(diagStr, privacy: .public)"
+            )
+            #endif
+        }
         liveCb?(snap)
         guard let healthCb else { return }
         let sample = EsperWindowHealthSample(
-            captureStatus: EsperCaptureStatus(code: decoded.captureStatusCode),
+            captureStatus: status,
             facing: snap.position,
             pairSkewUs: snap.pairSkewUs,
             imuExcessSkewUs: imuMetrics.maxExcessSkewUs,
@@ -4532,6 +4735,13 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
 
         // Single-lens fallback in Photo Mode: emit periodic Leaf 0 once per 1.0 s window.
         let hostUs = framePtsNs / 1_000
+        if rearScheduler.windowStartUsSnapshot == nil,
+           Self.shouldDeferWindowAnchorForImuWarmup(
+               frameHostUs: hostUs,
+               warmup: imuWarmupSnapshotProvider?()
+           ) {
+            return
+        }
 
         let step = rearScheduler.step(
             hostUs: hostUs,
@@ -4707,6 +4917,13 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
         writer?.appendVideoSampleBuffer(sampleBuffer)
 
         guard !isVideoOrRec else {
+            return
+        }
+        if rearScheduler.windowStartUsSnapshot == nil,
+           Self.shouldDeferWindowAnchorForImuWarmup(
+               frameHostUs: pPtsUs,
+               warmup: imuWarmupSnapshotProvider?()
+           ) {
             return
         }
 
@@ -4907,8 +5124,13 @@ extension EsperCaptureController: AVCaptureVideoDataOutputSampleBufferDelegate,
             }
         }
 
+        let warmup = imuWarmupSnapshotProvider?()
         stateLock.lock()
         if frontWindowStartUs == 0 {
+            if Self.shouldDeferWindowAnchorForImuWarmup(frameHostUs: eventUs, warmup: warmup) {
+                stateLock.unlock()
+                return
+            }
             frontWindowStartUs = eventUs
         }
         let startUs = frontWindowStartUs

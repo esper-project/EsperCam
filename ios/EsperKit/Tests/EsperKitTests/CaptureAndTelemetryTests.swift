@@ -3961,4 +3961,263 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,6"), "iPhone XS Max")
         XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,8"), "iPhone XR")
     }
+
+    func testShareCaptionRoutingAndInstructions() {
+        let excluded: [String] = [
+            "com.apple.UIKit.activity.AirDrop",
+            "com.apple.DocumentManagerUICore.SaveToFiles",
+            "com.apple.CloudDocsUI.AddToiCloudDrive",
+            "com.apple.UIKit.activity.SaveToCameraRoll",
+            "com.apple.UIKit.activity.CopyToPasteboard",
+            "com.apple.UIKit.activity.Print",
+            "com.apple.UIKit.activity.AssignToContact",
+        ]
+        for rawType in excluded {
+            XCTAssertFalse(
+                EsperShareMessage.shouldAttachCaption(forActivityTypeRawValue: rawType),
+                "Expected caption excluded for \(rawType)"
+            )
+        }
+
+        let included: [String?] = [
+            "com.apple.UIKit.activity.Message",
+            "com.apple.UIKit.activity.Mail",
+            "net.whatsapp.WhatsApp.ShareExtension",
+            "ph.telegra.Telegraph.Share",
+            nil,
+            "",
+        ]
+        for rawType in included {
+            XCTAssertTrue(
+                EsperShareMessage.shouldAttachCaption(forActivityTypeRawValue: rawType),
+                "Expected caption included for \(String(describing: rawType))"
+            )
+        }
+
+        XCTAssertTrue(EsperShareMessage.verificationInstructions.contains("Share → Esper"))
+        XCTAssertTrue(
+            EsperShareMessage.verificationInstructions.contains("https://esper-project.github.io/EsperCam/#verify-file")
+        )
+    }
+
+    func testSensorManagerBackgroundSuspendResumeClearsBufferAndRejectsStaleGeneration() {
+        let sensors = EsperSensorManager()
+        sensors.resetClockAlignment(initialHostTimeNs: 10_000_000_000, initialMotionUptimeNs: 10_000_000_000)
+
+        let accepted = sensors.ingestGyroReading(
+            timestampSeconds: 10.01,
+            x: 0.1,
+            y: 0.0,
+            z: 0.0,
+            referenceHostTimeNs: 10_010_000_000,
+            referenceSystemUptimeNs: 10_010_000_000,
+            referenceBracketSpanNs: 20_000
+        )
+        XCTAssertNotNil(accepted)
+        XCTAssertEqual(sensors.getRecentGyroSamples(limit: 10).count, 1)
+        XCTAssertEqual(sensors.warmupSnapshot().firstSampleHostUs, 10_010_000)
+
+        // A stale stream generation token must be rejected fail-closed.
+        let rejected = sensors.ingestGyroReading(
+            timestampSeconds: 10.02,
+            x: 0.2,
+            y: 0.0,
+            z: 0.0,
+            expectedGeneration: 999
+        )
+        XCTAssertNil(rejected)
+        XCTAssertEqual(sensors.getRecentGyroSamples(limit: 10).count, 1)
+
+        // Background suspend wipes buffered samples and warmup timestamps.
+        sensors.suspendForBackground()
+        XCTAssertTrue(sensors.getRecentGyroSamples(limit: 10).isEmpty)
+        XCTAssertEqual(sensors.currentClockSkewNs, 0)
+        XCTAssertEqual(sensors.warmupSnapshot().streamStartedHostUs, 0)
+        XCTAssertNil(sensors.warmupSnapshot().firstSampleHostUs)
+
+        // Foreground resume keeps buffers clean and resets skew state cleanly.
+        sensors.resumeFromBackground()
+        XCTAssertTrue(sensors.getRecentGyroSamples(limit: 10).isEmpty)
+        XCTAssertEqual(sensors.currentClockSkewNs, 0)
+        XCTAssertNil(sensors.warmupSnapshot().firstSampleHostUs)
+    }
+
+    func testImuWarmupDeferralDefersDuringStartupAndFailsClosedAfterCap() {
+        let startUs: UInt64 = 1_000_000
+        let warming = EsperImuWarmupSnapshot(
+            hardwareAvailable: true,
+            streamStartedHostUs: startUs,
+            firstSampleHostUs: nil
+        )
+        XCTAssertTrue(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 50_000,
+                warmup: warming
+            )
+        )
+        XCTAssertTrue(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 299_999,
+                warmup: warming
+            )
+        )
+        // Once the 300 ms cap elapses without a sample, stop deferring so missing IMU fails closed.
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 300_000,
+                warmup: warming
+            )
+        )
+
+        // Once the first post-start sample arrives, anchor immediately.
+        let ready = EsperImuWarmupSnapshot(
+            hardwareAvailable: true,
+            streamStartedHostUs: startUs,
+            firstSampleHostUs: startUs + 40_000
+        )
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 40_000,
+                warmup: ready
+            )
+        )
+
+        // Unavailable hardware or nil provider never defers.
+        let noHw = EsperImuWarmupSnapshot(
+            hardwareAvailable: false,
+            streamStartedHostUs: startUs,
+            firstSampleHostUs: nil
+        )
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 10_000,
+                warmup: noHw
+            )
+        )
+        XCTAssertFalse(
+            EsperCaptureController.shouldDeferWindowAnchorForImuWarmup(
+                frameHostUs: startUs + 10_000,
+                warmup: nil
+            )
+        )
+    }
+
+    func testPipelineHealthMonitorResetForForegroundResume() {
+        let monitor = EsperPipelineHealthMonitor(
+            policy: EsperPipelineRecoveryPolicy(clockSkewStreakThreshold: 2, maxCameraRebootsPerWindow: 2)
+        )
+        monitor.setSessionInterrupted(true)
+        // Interruption suppresses evaluation.
+        let skewSample = EsperWindowHealthSample(
+            captureStatus: .clockSkewExceeded,
+            facing: .front,
+            pairSkewUs: 12_000,
+            imuExcessSkewUs: 0,
+            imuSampleCount: 100,
+            imuHardwareAvailable: true,
+            isThermalCritical: false
+        )
+        XCTAssertEqual(monitor.evaluateWindowHealth(skewSample), .none)
+
+        // Resetting for foreground resume clears interruption, streaks, and in-flight reboot flags.
+        monitor.resetForForegroundResume()
+        XCTAssertEqual(monitor.evaluateWindowHealth(skewSample), .none) // streak 1/2
+        if case .rebootCameraPipeline(let attempt, _, _, let restartSensors, _) = monitor.evaluateWindowHealth(skewSample) {
+            XCTAssertEqual(attempt, 1)
+            XCTAssertTrue(restartSensors)
+        } else {
+            XCTFail("Expected rebootCameraPipeline on second skew sample after resetForForegroundResume")
+        }
+
+        // Another foreground resume clears isRebootInFlight so future real faults are not suppressed.
+        monitor.resetForForegroundResume()
+        XCTAssertEqual(monitor.evaluateWindowHealth(skewSample), .none) // streak 1/2
+        if case .rebootCameraPipeline(let attempt, _, _, _, _) = monitor.evaluateWindowHealth(skewSample) {
+            XCTAssertEqual(attempt, 2)
+        } else {
+            XCTFail("Expected rebootCameraPipeline attempt 2 after resetForForegroundResume cleared in-flight flag")
+        }
+    }
+
+    func testTimeWindowFormatterSmartCrossDayAndCrossYearRanges() {
+        let locale = Locale(identifier: "en_GB")
+        let utc = TimeZone(secondsFromGMT: 0)!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        func ms(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> UInt64 {
+            let comps = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+            return UInt64((calendar.date(from: comps)!.timeIntervalSince1970 * 1000.0).rounded())
+        }
+
+        // Missing both timestamps
+        XCTAssertEqual(
+            EsperTimeWindowFormatter.formatCapturedWindow(
+                tMinMillis: nil,
+                tMaxMillis: nil,
+                locale: locale,
+                timeZone: utc
+            ),
+            "Time unavailable"
+        )
+
+        // Only T_max present
+        let onlyMax = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: nil,
+            tMaxMillis: ms(2026, 12, 29, 11, 28),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(onlyMax.contains("29 Dec 2026"), "Unexpected onlyMax: \(onlyMax)")
+        XCTAssertTrue(onlyMax.contains("11:28"), "Unexpected onlyMax: \(onlyMax)")
+        XCTAssertFalse(onlyMax.contains("–"), "Unexpected range separator: \(onlyMax)")
+
+        // Within 60 s: single date/time
+        let shortWin = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 29, 11, 28),
+            tMaxMillis: ms(2026, 12, 29, 11, 28) + 45_000,
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(shortWin.contains("29 Dec 2026"), "Unexpected shortWin: \(shortWin)")
+        XCTAssertTrue(shortWin.contains("11:28"), "Unexpected shortWin: \(shortWin)")
+        XCTAssertFalse(shortWin.contains("–"), "Unexpected range separator: \(shortWin)")
+
+        // Same day: end shows time only
+        let sameDay = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 28, 19, 0),
+            tMaxMillis: ms(2026, 12, 28, 21, 15),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(sameDay.contains("28 Dec 2026"), "Unexpected sameDay: \(sameDay)")
+        XCTAssertTrue(sameDay.contains("19:00"), "Unexpected sameDay: \(sameDay)")
+        XCTAssertTrue(sameDay.contains("– 21:15"), "Unexpected sameDay: \(sameDay)")
+        XCTAssertEqual(sameDay.components(separatedBy: "28 Dec").count - 1, 1, "Repeated day in \(sameDay)")
+
+        // Next day, same year: start omits year, end includes full date + year
+        let nextDay = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 28, 19, 0),
+            tMaxMillis: ms(2026, 12, 29, 11, 28),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(nextDay.contains("28 Dec"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertTrue(nextDay.contains("19:00"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertTrue(nextDay.contains("29 Dec 2026"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertTrue(nextDay.contains("11:28"), "Unexpected nextDay: \(nextDay)")
+        XCTAssertEqual(nextDay.components(separatedBy: "2026").count - 1, 1, "Expected year once in \(nextDay)")
+
+        // Cross-year: both dates include year
+        let crossYear = EsperTimeWindowFormatter.formatCapturedWindow(
+            tMinMillis: ms(2026, 12, 31, 23, 40),
+            tMaxMillis: ms(2027, 1, 1, 0, 15),
+            locale: locale,
+            timeZone: utc
+        )
+        XCTAssertTrue(crossYear.contains("31 Dec 2026"), "Unexpected crossYear: \(crossYear)")
+        XCTAssertTrue(crossYear.contains("23:40"), "Unexpected crossYear: \(crossYear)")
+        XCTAssertTrue(crossYear.contains("1 Jan 2027"), "Unexpected crossYear: \(crossYear)")
+        XCTAssertTrue(crossYear.contains("00:15"), "Unexpected crossYear: \(crossYear)")
+    }
 }
