@@ -9,7 +9,7 @@ use crate::rear_stereo::{
 };
 use esper_types::{
     CameraFacing, CaptureStatus, FrontExtV1, Leaf0Flags, Leaf0Payload, RearExtV1, TileMap6x4,
-    LENS_PAIR_NONE,
+    LENS_PAIR_NONE, LENS_PAIR_UW_W, LENS_PAIR_W_UW,
 };
 
 /// Hard Rear synchronization skew ceiling (`5.0 ms` in microseconds).
@@ -74,10 +74,10 @@ fn build_rear_error_leaf0(
         facing: CameraFacing::Rear,
         capture_status: status,
         flag_bit4: false,
-        flag_bit5: if input.lens_pair_id == esper_types::LENS_PAIR_UW_W {
-            input.primary_gdc_enabled
-        } else {
-            input.shadow_gdc_enabled
+        flag_bit5: match input.lens_pair_id {
+            LENS_PAIR_UW_W => input.primary_gdc_enabled,
+            LENS_PAIR_W_UW => input.shadow_gdc_enabled,
+            _ => false,
         },
         lens_pair_id: if input.hardware_multi_cam_available {
             input.lens_pair_id

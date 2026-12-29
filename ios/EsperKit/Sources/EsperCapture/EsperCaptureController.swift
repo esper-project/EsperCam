@@ -1564,6 +1564,36 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         return (activeAudioChannelCount, activeAudioSampleRate)
     }
 
+    /// Builds deduplicated Rear optical/digital zoom pills (avoids duplicate `2×` pills on 2× Telephoto iPhones).
+    public static func buildRearZoomPills(
+        hasUltraWide: Bool,
+        hasTelephoto: Bool,
+        teleDisplayFactor: CGFloat
+    ) -> [EsperZoomPill] {
+        var pills: [EsperZoomPill] = []
+        if hasUltraWide {
+            pills.append(EsperZoomPill(id: "0.5x", label: ".5", factor: 0.5))
+        }
+        pills.append(EsperZoomPill(id: "1x", label: "1×", factor: 1.0))
+        if !hasTelephoto || teleDisplayFactor > 2.25 {
+            pills.append(EsperZoomPill(id: "2x", label: "2×", factor: 2.0))
+        }
+        if hasTelephoto {
+            let teleLabel: String = abs(teleDisplayFactor.rounded() - teleDisplayFactor) < 0.05
+                ? "\(Int(teleDisplayFactor.rounded()))×"
+                : String(format: "%.1f×", teleDisplayFactor)
+            pills.append(EsperZoomPill(id: "tele", label: teleLabel, factor: teleDisplayFactor))
+        }
+        return pills
+    }
+
+    /// Computes dynamic maximum display zoom factor (`1×` Front, `5×` Wide+UW/single, `2× tele` up to `15×` on Pro).
+    public static func maxDisplayZoom(for position: CameraPosition, teleDisplayFactor: CGFloat) -> CGFloat {
+        guard position == .back else { return 1.0 }
+        let safeTele = (teleDisplayFactor.isFinite && teleDisplayFactor > 1.0) ? teleDisplayFactor : 1.0
+        return min(15.0, max(5.0, safeTele * 2.0))
+    }
+
     public func setZoomFactor(_ displayFactor: CGFloat, animated: Bool = false) {
         stateLock.lock()
         let pos = internalPosition
@@ -1600,11 +1630,14 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             return
         }
         if pos == .back && mode == .photo && !isRec {
+            let fallbackPair: EsperLensPairId = nextPair != .none
+                ? nextPair
+                : (is4k60 ? ((hasUW && hasW) ? .wUw : ((hasTele && hasW) ? .teleW : .none)) : .none)
             engine.updatePhotoFallbackContext(
                 EsperCaptureEngine.PhotoFallbackTelemetryContext(
-                    hardwareMultiCamAvailable: AVCaptureMultiCamSession.isMultiCamSupported && hasUW && hasW,
+                    hardwareMultiCamAvailable: AVCaptureMultiCamSession.isMultiCamSupported && ((hasUW && hasW) || (hasTele && hasW)),
                     multiCamSupportedMode: !is4k60,
-                    lensPair: nextPair != .none ? nextPair : (is4k60 && hasUW && hasW ? .wUw : .none),
+                    lensPair: fallbackPair,
                     zoomD10: RearTelemetryScheduler.zoomD10(for: clampedDisplay),
                     trueDepthAvailable: false
                 )
@@ -2711,9 +2744,15 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 #endif
                 stateLock.lock()
                 let is4k60 = internalIs4k60Mode
+                let targetZoom = currentDisplayZoom
                 stateLock.unlock()
-                let preferredDev = fallbackWorkingPlan.primaryDevice
+                let fallbackTriple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+                let fallbackDualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+                let fallbackDual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
+                let preferredDev = fallbackTriple ?? fallbackDualWide ?? fallbackDual
+                    ?? fallbackWorkingPlan.primaryDevice
                     ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                let fallbackBaseZoom = preferredDev.map(Self.videoBaseZoom(for:)) ?? 1.0
                 let hwMulti = fallbackWorkingPlan.hardwareMultiCamAvailable
                 let pills = fallbackWorkingPlan.zoomPills
                 let teleFactor = fallbackWorkingPlan.teleDisplayFactor
@@ -2731,6 +2770,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         hwMultiAvailable: hwMulti,
                         zoomPills: pills,
                         teleDisplayFactor: teleFactor,
+                        initialDisplayZoom: targetZoom,
+                        baseZoom: fallbackBaseZoom,
                         diagnosticMessage: msg,
                         startRunning: shouldRun
                     )
@@ -2826,7 +2867,7 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         sessionStartedHostUs = Self.currentHostTimeUs()
         let transitionCompletedCb = onSessionTransitionCompleted
         let planMinZoom = plan.zoomPills.first?.factor ?? 1.0
-        let planMaxZoom: CGFloat = plan.position == .front ? 1.0 : 5.0
+        let planMaxZoom = Self.maxDisplayZoom(for: plan.position, teleDisplayFactor: plan.teleDisplayFactor)
         internalMinZoomFactor = planMinZoom
         internalMaxZoomFactor = planMaxZoom
         if plan.position == .front {
@@ -2846,7 +2887,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         engine.activeCameraPosition = plan.position
         let fallbackPair: EsperLensPairId = plan.activePair != .none
             ? plan.activePair
-            : (planIs4k60 && plan.hardwareMultiCamAvailable ? .wUw : .none)
+            : (planIs4k60 && plan.hardwareMultiCamAvailable
+                ? (hasUltraWideBack && hasWideBack ? .wUw : (hasTeleBack && hasWideBack ? .teleW : .none))
+                : .none)
         engine.updatePhotoFallbackContext(
             EsperCaptureEngine.PhotoFallbackTelemetryContext(
                 hardwareMultiCamAvailable: plan.hardwareMultiCamAvailable,
@@ -3056,7 +3099,6 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         let mode = internalCaptureMode
         stateLock.unlock()
 
-        var pills: [EsperZoomPill] = []
         let teleDisplayFactor: CGFloat
         if let triple = tripleDev, triple.virtualDeviceSwitchOverVideoZoomFactors.count >= 2 {
             let s0 = max(1.0, triple.virtualDeviceSwitchOverVideoZoomFactors[0].doubleValue)
@@ -3069,24 +3111,21 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         } else {
             teleDisplayFactor = 3.0
         }
-        let teleLabel: String = abs(teleDisplayFactor.rounded() - teleDisplayFactor) < 0.05
-            ? "\(Int(teleDisplayFactor.rounded()))×"
-            : String(format: "%.1f×", teleDisplayFactor)
-
+        let pills: [EsperZoomPill]
         if position == .front {
             pills = [EsperZoomPill(id: "1x", label: "1×", factor: 1.0)]
         } else {
-            if uwDev != nil {
-                pills.append(EsperZoomPill(id: "0.5x", label: ".5", factor: 0.5))
-            }
-            pills.append(EsperZoomPill(id: "1x", label: "1×", factor: 1.0))
-            pills.append(EsperZoomPill(id: "2x", label: "2×", factor: 2.0))
-            if teleDev != nil {
-                pills.append(EsperZoomPill(id: "tele", label: teleLabel, factor: teleDisplayFactor))
-            }
+            pills = Self.buildRearZoomPills(
+                hasUltraWide: uwDev != nil,
+                hasTelephoto: teleDev != nil,
+                teleDisplayFactor: teleDisplayFactor
+            )
         }
 
-        let hwMultiAvailable = AVCaptureMultiCamSession.isMultiCamSupported && uwDev != nil && wDev != nil
+        let hasAnyRearMultiPair = (uwDev != nil && wDev != nil) || (teleDev != nil && wDev != nil)
+        let hwMultiAvailable = AVCaptureMultiCamSession.isMultiCamSupported && hasAnyRearMultiPair
+        let photoFallbackDevice = tripleDev ?? dualWideDev ?? dualDev ?? wDev ?? uwDev ?? teleDev
+        let photoFallbackBaseZoom = photoFallbackDevice.map(Self.videoBaseZoom(for:)) ?? 1.0
         if position == .back {
             if mode == .video {
                 let virtualCandidate = tripleDev ?? dualWideDev ?? dualDev
@@ -3111,7 +3150,8 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             }
             ensureWideInverseLutCachedOnSessionQueue()
             let selected = RearTelemetryScheduler.selectLensPair(
-                zoomFactor: targetZoom >= teleDisplayFactor - 0.1 && teleDev != nil ? targetZoom : (targetZoom < 0.9 ? 0.5 : 1.0),
+                zoomFactor: targetZoom,
+                teleSwitchDisplayZoom: teleDisplayFactor,
                 hasUltraWide: uwDev != nil,
                 hasWide: wDev != nil,
                 hasTelephoto: teleDev != nil
@@ -3124,11 +3164,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                 let pairAllowed = supportedMultiCamSets.contains { $0.contains(pDev) && $0.contains(sDev) }
                 if !pairAllowed {
                     return buildSingleCameraFallbackPlanOnSessionQueue(
-                        preferredDevice: wDev ?? uwDev ?? teleDev,
+                        preferredDevice: photoFallbackDevice,
                         is4k60: is4k60,
                         hwMultiAvailable: hwMultiAvailable,
                         zoomPills: pills,
                         teleDisplayFactor: teleDisplayFactor,
+                        initialDisplayZoom: targetZoom,
+                        baseZoom: photoFallbackBaseZoom,
                         diagnosticMessage: "Pair \(sel.pairId.label) unsupported in supportedMultiCamDeviceSets (\(supportedMultiCamSets.count))",
                         startRunning: startRunning
                     )
@@ -3335,11 +3377,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                         for input in multi.inputs { multi.removeInput(input) }
                         multi.commitConfiguration()
                         return buildSingleCameraFallbackPlanOnSessionQueue(
-                            preferredDevice: wDev ?? uwDev ?? teleDev,
+                            preferredDevice: photoFallbackDevice,
                             is4k60: is4k60,
                             hwMultiAvailable: hwMultiAvailable,
                             zoomPills: pills,
                             teleDisplayFactor: teleDisplayFactor,
+                            initialDisplayZoom: targetZoom,
+                            baseZoom: photoFallbackBaseZoom,
                             diagnosticMessage: msg,
                             startRunning: startRunning
                         )
@@ -3397,11 +3441,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
                     Self.logger.error("\(msg, privacy: .public)")
                     #endif
                     return buildSingleCameraFallbackPlanOnSessionQueue(
-                        preferredDevice: wDev ?? uwDev ?? teleDev,
+                        preferredDevice: photoFallbackDevice,
                         is4k60: is4k60,
                         hwMultiAvailable: hwMultiAvailable,
                         zoomPills: pills,
                         teleDisplayFactor: teleDisplayFactor,
+                        initialDisplayZoom: targetZoom,
+                        baseZoom: photoFallbackBaseZoom,
                         diagnosticMessage: msg,
                         startRunning: startRunning
                     )
@@ -3409,11 +3455,13 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             }
 
             return buildSingleCameraFallbackPlanOnSessionQueue(
-                preferredDevice: wDev ?? uwDev ?? teleDev,
+                preferredDevice: photoFallbackDevice,
                 is4k60: is4k60,
                 hwMultiAvailable: hwMultiAvailable,
                 zoomPills: pills,
                 teleDisplayFactor: teleDisplayFactor,
+                initialDisplayZoom: targetZoom,
+                baseZoom: photoFallbackBaseZoom,
                 diagnosticMessage: nil,
                 startRunning: startRunning
             )
@@ -3468,7 +3516,11 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
     ) -> BuiltSessionPlan {
         let session = AVCaptureSession()
         session.beginConfiguration()
-        session.sessionPreset = is4k60 ? .hd4K3840x2160 : .high
+        if is4k60 && session.canSetSessionPreset(.hd4K3840x2160) {
+            session.sessionPreset = .hd4K3840x2160
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        }
         guard let device = preferredDevice ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let input = try? AVCaptureDeviceInput(device: device) else {
             session.commitConfiguration()
@@ -3553,6 +3605,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
         var addedPhotoOut: AVCapturePhotoOutput?
         if session.canAddOutput(pOut) {
             session.addOutput(pOut)
+            if let conn = pOut.connection(with: .video) {
+                EsperStillPhotoPipeline.configurePhotoConnectionOrientation(conn)
+            }
             addedPhotoOut = pOut
         }
 
@@ -3723,6 +3778,9 @@ public final class EsperCaptureController: NSObject, ObservableObject, @unchecke
             session.addOutput(pOut)
             if pOut.isDepthDataDeliverySupported {
                 pOut.isDepthDataDeliveryEnabled = false
+            }
+            if let conn = pOut.connection(with: .video) {
+                EsperStillPhotoPipeline.configurePhotoConnectionOrientation(conn)
             }
             addedPhotoOut = pOut
         }

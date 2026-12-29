@@ -3842,4 +3842,89 @@ final class CaptureAndTelemetryTests: XCTestCase {
             }
         }
     }
+
+    func testDynamicTelephotoLensSelectionPillsMaxZoomAndLegacyModels() {
+        // Telephoto switch threshold scales across 2x (11/12 Pro, XS), 2.5x (12 Pro Max), 3x, 4x, and 5x Pro models.
+        let teleFactors: [CGFloat] = [2.0, 2.5, 3.0, 4.0, 5.0]
+        for tele in teleFactors {
+            XCTAssertEqual(
+                RearTelemetryScheduler.selectLensPair(
+                    zoomFactor: tele - 0.15,
+                    teleSwitchDisplayZoom: tele,
+                    hasUltraWide: true,
+                    hasWide: true,
+                    hasTelephoto: true
+                )?.pairId,
+                .wUw
+            )
+            XCTAssertEqual(
+                RearTelemetryScheduler.selectLensPair(
+                    zoomFactor: tele,
+                    teleSwitchDisplayZoom: tele,
+                    hasUltraWide: true,
+                    hasWide: true,
+                    hasTelephoto: true
+                )?.pairId,
+                .teleW
+            )
+            XCTAssertEqual(
+                RearTelemetryScheduler.selectLensPairWithHysteresis(
+                    zoomFactor: tele - 0.20,
+                    currentPair: .teleW,
+                    teleSwitchDisplayZoom: tele,
+                    hasUltraWide: true,
+                    hasWide: true,
+                    hasTelephoto: true
+                )?.pairId,
+                .teleW
+            )
+        }
+
+        // Wide + Telephoto-only (iPhone XS / XS Max): nil at 1x, .teleW at 2x
+        XCTAssertNil(
+            RearTelemetryScheduler.selectLensPair(
+                zoomFactor: 1.0,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPair(
+                zoomFactor: 2.0,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+
+        // Zoom pill deduplication and formatting
+        let pills2xPro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 2.0)
+        XCTAssertEqual(pills2xPro.map(\.label), [".5", "1×", "2×"])
+        let pills25Pro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 2.5)
+        XCTAssertEqual(pills25Pro.map(\.label), [".5", "1×", "2×", "2.5×"])
+        let pills5xPro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 5.0)
+        XCTAssertEqual(pills5xPro.map(\.label), [".5", "1×", "2×", "5×"])
+        let pillsSingleLens = EsperCaptureController.buildRearZoomPills(hasUltraWide: false, hasTelephoto: false, teleDisplayFactor: 3.0)
+        XCTAssertEqual(pillsSingleLens.map(\.label), ["1×", "2×"])
+        let pillsXS = EsperCaptureController.buildRearZoomPills(hasUltraWide: false, hasTelephoto: true, teleDisplayFactor: 2.0)
+        XCTAssertEqual(pillsXS.map(\.label), ["1×", "2×"])
+
+        // Dynamic max display zoom
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .front, teleDisplayFactor: 5.0), 1.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 2.0), 5.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 3.0), 6.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 4.0), 8.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 5.0), 10.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 10.0), 15.0)
+
+        // Legacy A12 device marketing names
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,2"), "iPhone XS")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,4"), "iPhone XS Max")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,6"), "iPhone XS Max")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,8"), "iPhone XR")
+    }
 }

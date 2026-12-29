@@ -342,10 +342,11 @@ public final class RearTelemetryScheduler: @unchecked Sendable {
 
     public init() {}
 
-    /// Maps zoom factor and available rear lenses to Primary + Shadow pair ID.
-    /// Returns `nil` on single-rear-lens devices (`UNAVAILABLE_HARDWARE`).
+    /// Maps zoom factor, device telephoto switchover factor, and available rear lenses to Primary + Shadow pair ID.
+    /// Returns `nil` when no MultiCam pair applies for the current lens (`UNAVAILABLE_HARDWARE`).
     public static func selectLensPair(
         zoomFactor: CGFloat,
+        teleSwitchDisplayZoom: CGFloat = 3.0,
         hasUltraWide: Bool,
         hasWide: Bool,
         hasTelephoto: Bool
@@ -353,7 +354,7 @@ public final class RearTelemetryScheduler: @unchecked Sendable {
         if zoomFactor < 0.9 && hasUltraWide && hasWide {
             return (.uwW, .ultraWide, .wide)
         }
-        if zoomFactor >= 2.9 && hasTelephoto && hasWide {
+        if zoomFactor >= teleSwitchDisplayZoom - 0.10 && hasTelephoto && hasWide {
             return (.teleW, .telephoto, .wide)
         }
         if hasWide && hasUltraWide {
@@ -395,16 +396,9 @@ public final class RearTelemetryScheduler: @unchecked Sendable {
                 return (.uwW, .ultraWide, .wide)
             }
         }
-        let mappedZoom: CGFloat
-        if zoomFactor >= teleSwitchDisplayZoom - 0.10 {
-            mappedZoom = 3.0
-        } else if zoomFactor < 0.9 {
-            mappedZoom = 0.5
-        } else {
-            mappedZoom = 1.0
-        }
         return selectLensPair(
-            zoomFactor: mappedZoom,
+            zoomFactor: zoomFactor,
+            teleSwitchDisplayZoom: teleSwitchDisplayZoom,
             hasUltraWide: hasUltraWide,
             hasWide: hasWide,
             hasTelephoto: hasTelephoto
