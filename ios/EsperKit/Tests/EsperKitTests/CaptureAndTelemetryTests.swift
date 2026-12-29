@@ -1,4 +1,5 @@
 import XCTest
+import Compression
 import CoreVideo
 import CoreMedia
 import CryptoKit
@@ -3051,5 +3052,913 @@ final class CaptureAndTelemetryTests: XCTestCase {
         let activeFrontMiss = try await captureAndVerify(name: "active_front_miss.jpg")
         XCTAssertEqual(activeFrontMiss.captureStatusCode, EsperCaptureStatus.sensorBlockedOrDropped.rawValue)
         XCTAssertEqual(activeFrontMiss.eval.verdict, "INCONCLUSIVE")
+    }
+
+    // MARK: - Unified Still Photo Pipeline & Pre-Flash Leaf 0 Retention Tests
+
+    func testStillPhotoShutterTimestampPrefersPreCaptureWhenFlashFired() {
+        let preCaptureNs: UInt64 = 10_000_000_000
+        let postStrobePhotoNs: UInt64 = 11_723_000_000
+        let fallbackNs: UInt64 = 11_750_000_000
+
+        // Flash fired: must bind to pre-capture timestamp even when photo timestamp is 1.723 s later.
+        let flashTs = EsperStillPhotoPipeline.resolveStillShutterTimestampNs(
+            preCaptureHostNs: preCaptureNs,
+            photoTimestampNs: postStrobePhotoNs,
+            resolvedFlashEnabled: true,
+            fallbackHostNs: fallbackNs
+        )
+        XCTAssertEqual(flashTs, preCaptureNs)
+
+        // Flash did not fire: prefer photo timestamp when valid, else fallback host time.
+        let noFlashTs = EsperStillPhotoPipeline.resolveStillShutterTimestampNs(
+            preCaptureHostNs: preCaptureNs,
+            photoTimestampNs: postStrobePhotoNs,
+            resolvedFlashEnabled: false,
+            fallbackHostNs: fallbackNs
+        )
+        XCTAssertEqual(noFlashTs, postStrobePhotoNs)
+
+        let noFlashFallbackTs = EsperStillPhotoPipeline.resolveStillShutterTimestampNs(
+            preCaptureHostNs: preCaptureNs,
+            photoTimestampNs: nil,
+            resolvedFlashEnabled: false,
+            fallbackHostNs: fallbackNs
+        )
+        XCTAssertEqual(noFlashFallbackTs, fallbackNs)
+    }
+
+    func testPhotoCaptureDelegateMetadataCompletionReportsFlashEnabledOnce() {
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let ts = CMTime(value: 2000, timescale: 1000)
+
+        var flashOnCount = 0
+        var flashOnValue: Bool?
+        let delegateOn = EsperPhotoCaptureDelegate(withMetadataCompletion: { result in
+            flashOnCount += 1
+            if case .success(let meta) = result {
+                flashOnValue = meta.flashEnabled
+            }
+        })
+        delegateOn.deliverProcessedPhotoForTesting(data: payload, timestamp: ts, flashEnabled: true)
+        delegateOn.deliverCaptureFinishedForTesting(error: NSError(domain: "org.esper.test", code: -1))
+        XCTAssertEqual(flashOnCount, 1)
+        XCTAssertEqual(flashOnValue, true)
+
+        var flashOffCount = 0
+        var flashOffValue: Bool?
+        let delegateOff = EsperPhotoCaptureDelegate(withMetadataCompletion: { result in
+            flashOffCount += 1
+            if case .success(let meta) = result {
+                flashOffValue = meta.flashEnabled
+            }
+        })
+        delegateOff.deliverProcessedPhotoForTesting(data: payload, timestamp: ts, flashEnabled: false)
+        delegateOff.deliverCaptureFinishedForTesting(error: NSError(domain: "org.esper.test", code: -2))
+        XCTAssertEqual(flashOffCount, 1)
+        XCTAssertEqual(flashOffValue, false)
+    }
+
+    func testPhotoCaptureDelegateFiresWillCaptureOnceBeforePhotoDelivery() {
+        final class EventLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var willCaptureCount = 0
+            var completionCount = 0
+            var events: [String] = []
+            var flashEnabled: Bool?
+
+            func recordWillCapture() {
+                lock.lock()
+                willCaptureCount += 1
+                events.append("willCapture")
+                lock.unlock()
+            }
+
+            func recordCompletion(flashEnabled: Bool?) {
+                lock.lock()
+                completionCount += 1
+                events.append("completion")
+                self.flashEnabled = flashEnabled
+                lock.unlock()
+            }
+        }
+
+        let log = EventLog()
+        let delegate = EsperPhotoCaptureDelegate(
+            withMetadataCompletion: { result in
+                if case .success(let meta) = result {
+                    log.recordCompletion(flashEnabled: meta.flashEnabled)
+                } else {
+                    log.recordCompletion(flashEnabled: nil)
+                }
+            },
+            onWillCapture: {
+                log.recordWillCapture()
+            }
+        )
+
+        delegate.deliverWillCaptureForTesting()
+        delegate.deliverWillCaptureForTesting()
+        XCTAssertEqual(log.willCaptureCount, 1)
+        XCTAssertEqual(log.completionCount, 0)
+
+        delegate.deliverProcessedPhotoForTesting(
+            data: Data([0xFF, 0xD8]),
+            timestamp: CMTime(value: 1, timescale: 1),
+            flashEnabled: true
+        )
+        delegate.deliverWillCaptureForTesting()
+        delegate.deliverCaptureFinishedForTesting(error: NSError(domain: "org.esper.test", code: -3))
+
+        XCTAssertEqual(log.willCaptureCount, 1)
+        XCTAssertEqual(log.completionCount, 1)
+        XCTAssertEqual(log.flashEnabled, true)
+        XCTAssertEqual(log.events, ["willCapture", "completion"])
+    }
+
+    func testLeaf0RingBufferRetainsPreFlashEntryAcrossSlowStrobeCapture() {
+        let engine = EsperCaptureEngine()
+        engine.activeCameraPosition = .back
+
+        let preFlashUs: UInt64 = 10_000_000
+        let preFlashLeaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: preFlashUs)
+        engine.pushFinalizedLeaf0(preFlashLeaf0, hostEndUs: preFlashUs)
+
+        // Simulate 3 post-shutter 1.0 s windows finalizing during a slow strobe capture.
+        for offsetUs: UInt64 in [1_000_000, 2_000_000, 3_000_000] {
+            let t = preFlashUs + offsetUs
+            engine.pushFinalizedLeaf0(
+                EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: t),
+                hostEndUs: t
+            )
+        }
+
+        // Pre-flash entry must still be retained and matched for a shutter pressed 0.9 s after preFlashUs.
+        let matched = engine.latestLeaf0Entry(beforeHostUs: 10_900_000, expectedFacing: .back)
+        XCTAssertEqual(matched?.hostEndUs, preFlashUs)
+
+        // Freshness bound (`leaf0MaxStaleUs = 2.5 s`) must still reject entries older than 2.5 s.
+        let isolated = EsperCaptureEngine()
+        isolated.activeCameraPosition = .back
+        isolated.pushFinalizedLeaf0(preFlashLeaf0, hostEndUs: preFlashUs)
+        XCTAssertNil(isolated.latestLeaf0Entry(beforeHostUs: 12_600_000, expectedFacing: .back))
+    }
+
+    // MARK: - Virtual Video Zoom, Hysteresis, Per-Position Flash & One-Handed Zoom Tests
+
+    func testClampedDeviceZoomMapsVirtualSwitchoverBaseZoom() {
+        // DualWide / Triple virtual camera (`baseZoom = 0.5`, device zoom starts at 1.0 = 0.5×)
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 0.5, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 1.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            2.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 2.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            4.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 3.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            6.0,
+            accuracy: 0.001
+        )
+
+        // Non-integer switchover base (`1 / 2.5 = 0.4`)
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 0.4, baseZoom: 0.4, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 1.0, baseZoom: 0.4, deviceMinZoom: 1.0, deviceMaxZoom: 10.0, formatMaxZoom: 10.0),
+            2.5,
+            accuracy: 0.001
+        )
+
+        // Upper clamp respects formatMaxZoom
+        XCTAssertEqual(
+            EsperCameraTransitionState.clampedDeviceZoom(displayZoom: 8.0, baseZoom: 0.5, deviceMinZoom: 1.0, deviceMaxZoom: 15.0, formatMaxZoom: 6.0),
+            6.0,
+            accuracy: 0.001
+        )
+    }
+
+    func testRearLensPairHysteresisPreventsBoundaryChatter() {
+        // W_UW holds through 0.88x, flips to UW_W below 0.85x.
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 0.88,
+                currentPair: .wUw,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .wUw
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 0.84,
+                currentPair: .wUw,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .uwW
+        )
+
+        // UW_W holds through 0.95x, flips back to W_UW at >= 1.0x.
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 0.95,
+                currentPair: .uwW,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .uwW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.0,
+                currentPair: .uwW,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .wUw
+        )
+
+        // Telephoto hysteresis around 3.0x.
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 2.91,
+                currentPair: .wUw,
+                teleSwitchDisplayZoom: 3.0,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 2.80,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 3.0,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 2.70,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 3.0,
+                hasUltraWide: true,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .wUw
+        )
+    }
+
+    func testFlashPreferencesDefaultFrontOffRearAutoAndPersistPerCamera() {
+        var prefs = EsperFlashPreferenceState()
+        XCTAssertEqual(prefs.mode(for: .back), .auto)
+        XCTAssertEqual(prefs.mode(for: .front), .off)
+
+        prefs.set(.on, for: .front)
+        XCTAssertEqual(prefs.mode(for: .back), .auto)
+        XCTAssertEqual(prefs.mode(for: .front), .on)
+
+        prefs.set(.off, for: .back)
+        XCTAssertEqual(prefs.mode(for: .back), .off)
+        XCTAssertEqual(prefs.mode(for: .front), .on)
+
+        let controller = EsperCaptureController()
+        XCTAssertEqual(controller.currentFlashMode(), .auto)
+        controller.switchCamera()
+        XCTAssertEqual(controller.currentFlashMode(), .off)
+        controller.flashMode = .on
+        controller.switchCamera()
+        XCTAssertEqual(controller.currentFlashMode(), .auto)
+        controller.switchCamera()
+        XCTAssertEqual(controller.currentFlashMode(), .on)
+    }
+
+    func testExponentialZoomMathEqualOctaveTravelAndClamping() {
+        let z0 = EsperZoomMath.exponentialZoom(baseZoom: 0.5, deltaPoints: 140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0)
+        let z1 = EsperZoomMath.exponentialZoom(baseZoom: 1.0, deltaPoints: 140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0)
+        let z2 = EsperZoomMath.exponentialZoom(baseZoom: 2.0, deltaPoints: 140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0)
+        XCTAssertEqual(z0, 1.0, accuracy: 0.001)
+        XCTAssertEqual(z1, 2.0, accuracy: 0.001)
+        XCTAssertEqual(z2, 4.0, accuracy: 0.001)
+
+        // Symmetric downward drag halves zoom.
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 2.0, deltaPoints: -140.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            1.0,
+            accuracy: 0.001
+        )
+
+        // Bounds and non-finite guards.
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 1.0, deltaPoints: 1000.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            5.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 1.0, deltaPoints: -1000.0, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            0.5,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            EsperZoomMath.exponentialZoom(baseZoom: 1.5, deltaPoints: .nan, pointsPerDoubling: 140.0, minZoom: 0.5, maxZoom: 5.0),
+            1.5,
+            accuracy: 0.001
+        )
+
+        // Optical stop detent detection.
+        let stops: [CGFloat] = [0.5, 1.0, 2.0, 3.0]
+        XCTAssertEqual(EsperZoomMath.crossedOpticalStop(previousZoom: 0.98, newZoom: 1.02, stops: stops), 1.0)
+        XCTAssertEqual(EsperZoomMath.crossedOpticalStop(previousZoom: 2.05, newZoom: 1.98, stops: stops), 2.0)
+        XCTAssertNil(EsperZoomMath.crossedOpticalStop(previousZoom: 1.1, newZoom: 1.5, stops: stops))
+    }
+
+    func testViewfinderFrameGeometryMatchesCropJpegAspectRatios() {
+        let iphone15 = CGSize(width: 393, height: 852)
+
+        // Rear 9:16 sensor on iPhone 15
+        let rear16x9 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .sixteenNine,
+            captureMode: .photo
+        )
+        XCTAssertFalse(rear16x9.isCropped)
+        XCTAssertEqual(rear16x9.cropRect, rear16x9.sensorRect)
+        XCTAssertEqual(rear16x9.sensorRect.width, 393, accuracy: 0.01)
+
+        let rear4x3 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .fourThree,
+            captureMode: .photo
+        )
+        XCTAssertTrue(rear4x3.isCropped)
+        XCTAssertEqual(rear4x3.cropRect.width, 393, accuracy: 0.01)
+        XCTAssertEqual(rear4x3.cropRect.height, 524, accuracy: 0.01)
+        XCTAssertEqual(rear4x3.cropRect.width / rear4x3.cropRect.height, 3.0 / 4.0, accuracy: 0.001)
+        XCTAssertEqual(rear4x3.cropRect.midY, rear4x3.sensorRect.midY, accuracy: 0.01)
+
+        let rear1x1 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .oneOne,
+            captureMode: .photo
+        )
+        XCTAssertTrue(rear1x1.isCropped)
+        XCTAssertEqual(rear1x1.cropRect.width, 393, accuracy: 0.01)
+        XCTAssertEqual(rear1x1.cropRect.height, 393, accuracy: 0.01)
+        XCTAssertEqual(rear1x1.cropRect.midY, rear1x1.sensorRect.midY, accuracy: 0.01)
+
+        // Video mode ignores photo aspect ratio mask.
+        let rearVideo = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .oneOne,
+            captureMode: .video
+        )
+        XCTAssertFalse(rearVideo.isCropped)
+        XCTAssertEqual(rearVideo.cropRect, rearVideo.sensorRect)
+
+        // Front 3:4 sensor on iPhone 15: 4:3 fills, 16:9 crops left/right symmetrically!
+        let front4x3 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 3.0 / 4.0,
+            targetAspectRatio: .fourThree,
+            captureMode: .photo
+        )
+        XCTAssertFalse(front4x3.isCropped)
+        XCTAssertEqual(front4x3.cropRect, front4x3.sensorRect)
+
+        let front1x1 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 3.0 / 4.0,
+            targetAspectRatio: .oneOne,
+            captureMode: .photo
+        )
+        XCTAssertTrue(front1x1.isCropped)
+        XCTAssertEqual(front1x1.cropRect.width, 393, accuracy: 0.01)
+        XCTAssertEqual(front1x1.cropRect.height, 393, accuracy: 0.01)
+
+        let front16x9 = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphone15,
+            topChromeHeight: 113,
+            bottomDeckHeight: 182,
+            sensorAspectRatio: 3.0 / 4.0,
+            targetAspectRatio: .sixteenNine,
+            captureMode: .photo
+        )
+        XCTAssertTrue(front16x9.isCropped)
+        XCTAssertEqual(front16x9.cropRect.height, 524, accuracy: 0.01)
+        XCTAssertEqual(front16x9.cropRect.width, 524 * (9.0 / 16.0), accuracy: 0.01)
+        XCTAssertEqual(front16x9.cropRect.minX, (393 - 524 * (9.0 / 16.0)) * 0.5, accuracy: 0.01)
+        XCTAssertEqual(front16x9.cropRect.midX, front16x9.sensorRect.midX, accuracy: 0.01)
+
+        // Small screen iPhone SE stays strictly inside container bounds.
+        let iphoneSE = CGSize(width: 375, height: 667)
+        let seGeom = EsperViewfinderFrameGeometry.compute(
+            containerSize: iphoneSE,
+            topChromeHeight: 74,
+            bottomDeckHeight: 148,
+            sensorAspectRatio: 9.0 / 16.0,
+            targetAspectRatio: .fourThree,
+            captureMode: .photo
+        )
+        let seBounds = CGRect(origin: .zero, size: iphoneSE)
+        XCTAssertTrue(seBounds.insetBy(dx: -0.01, dy: -0.01).contains(seGeom.sensorRect))
+        XCTAssertTrue(seGeom.sensorRect.insetBy(dx: -0.01, dy: -0.01).contains(seGeom.cropRect))
+    }
+
+    func testOnboardingPreferencePresentsOnceThenPersists() {
+        let suiteName = "org.esper.test.onboarding.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let pref = EsperOnboardingPreference()
+        XCTAssertFalse(pref.hasCompleted(in: defaults))
+        XCTAssertTrue(pref.shouldPresentAutomatically(in: defaults))
+
+        pref.markCompleted(in: defaults)
+        XCTAssertTrue(pref.hasCompleted(in: defaults))
+        XCTAssertFalse(pref.shouldPresentAutomatically(in: defaults))
+    }
+
+    // MARK: - Share Archive & Import Validator Tests
+
+    private struct SyntheticZipEntrySpec {
+        let name: String
+        let payload: Data
+        let method: UInt16
+        let flags: UInt16
+        let crcOverride: UInt32?
+        let externalAttributes: UInt32
+        let uncompSizeOverride: UInt32?
+
+        init(
+            name: String,
+            payload: Data,
+            method: UInt16 = 0,
+            flags: UInt16 = 0x0800,
+            crcOverride: UInt32? = nil,
+            externalAttributes: UInt32 = 0o100644 << 16,
+            uncompSizeOverride: UInt32? = nil
+        ) {
+            self.name = name
+            self.payload = payload
+            self.method = method
+            self.flags = flags
+            self.crcOverride = crcOverride
+            self.externalAttributes = externalAttributes
+            self.uncompSizeOverride = uncompSizeOverride
+        }
+    }
+
+    private func buildSyntheticZip(entries: [SyntheticZipEntrySpec]) throws -> Data {
+        func append16(_ d: inout Data, _ v: UInt16) {
+            withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) }
+        }
+        func append32(_ d: inout Data, _ v: UInt32) {
+            withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) }
+        }
+
+        var archive = Data()
+        var centralDir = Data()
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let localOffset = UInt32(archive.count)
+            let storedBytes: Data
+            if entry.method == 8 {
+                var compressed = Data()
+                let filter = try OutputFilter(.compress, using: .zlib) { chunk in
+                    if let chunk { compressed.append(chunk) }
+                }
+                try filter.write(entry.payload)
+                try filter.finalize()
+                storedBytes = compressed
+            } else {
+                storedBytes = entry.payload
+            }
+            let crc = entry.crcOverride ?? EsperCRC32.compute(entry.payload)
+            let uncompSize = entry.uncompSizeOverride ?? UInt32(entry.payload.count)
+            let compSize = UInt32(storedBytes.count)
+
+            append32(&archive, 0x0403_4B50)
+            append16(&archive, 20)
+            append16(&archive, entry.flags)
+            append16(&archive, entry.method)
+            append16(&archive, 0)
+            append16(&archive, 0)
+            append32(&archive, crc)
+            append32(&archive, compSize)
+            append32(&archive, uncompSize)
+            append16(&archive, UInt16(nameData.count))
+            append16(&archive, 0)
+            archive.append(nameData)
+            archive.append(storedBytes)
+
+            append32(&centralDir, 0x0201_4B50)
+            append16(&centralDir, 0x0314)
+            append16(&centralDir, 20)
+            append16(&centralDir, entry.flags)
+            append16(&centralDir, entry.method)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append32(&centralDir, crc)
+            append32(&centralDir, compSize)
+            append32(&centralDir, uncompSize)
+            append16(&centralDir, UInt16(nameData.count))
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append32(&centralDir, entry.externalAttributes)
+            append32(&centralDir, localOffset)
+            centralDir.append(nameData)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        archive.append(centralDir)
+        append32(&archive, 0x0605_4B50)
+        append16(&archive, 0)
+        append16(&archive, 0)
+        append16(&archive, UInt16(entries.count))
+        append16(&archive, UInt16(entries.count))
+        append32(&archive, UInt32(centralDir.count))
+        append32(&archive, cdOffset)
+        append16(&archive, 0)
+        return archive
+    }
+
+    func testShareArchiveRoundTripPreservesSealedJpegBitIdentically() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_rt_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let security = EsperSecurityManager()
+        let signer = security.createSigner(testMode: true)
+        let tMin = try await security.fetchTMinToken(isTestMode: true)
+        let rawJpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 640, height: 480)
+        let leaf0 = EsperL1Bridge.unavailableRearPhotoLeaf0(captureUs: 1_000_000)
+        let signed = try EsperCore.capturePhoto(
+            input: PhotoInput(
+                jpegBytes: rawJpeg,
+                leaf0Cbor: leaf0,
+                deviceModel: "iPhone15,4",
+                cryptoSuiteId: signer.cryptoSuiteId
+            ),
+            signer: signer,
+            tMin: tMin
+        )
+
+        let srcURL = tempDir.appendingPathComponent("Esper_Test.jpg")
+        let zipURL = tempDir.appendingPathComponent("Esper_Test.zip")
+        try signed.write(to: srcURL)
+        try EsperShareArchive.createArchive(for: srcURL, archiveEntryName: "Esper_Test.jpg", to: zipURL)
+
+        let extractDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        let preparedURL = try EsperImportValidator.prepareForVerification(sourceURL: zipURL, into: extractDir)
+        XCTAssertEqual(preparedURL.pathExtension.lowercased(), "jpg")
+
+        let extractedBytes = try Data(contentsOf: preparedURL)
+        XCTAssertEqual(SHA256.hash(data: extractedBytes), SHA256.hash(data: signed))
+
+        let report = await EsperCore.verify(at: preparedURL, allowTestRoots: true, verifyRedacted: true)
+        XCTAssertEqual(report.authenticityStatus, "VERIFIED_EXACT")
+        XCTAssertEqual(report.mediaClassification, .authentic)
+    }
+
+    func testShareArchiveExtractsDeflateCompressedZipAndIgnoresMacOSJunk() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_deflate_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let jpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 320, height: 240)
+        let zipData = try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "Esper_Photo.jpg", payload: jpeg, method: 8),
+            SyntheticZipEntrySpec(name: "__MACOSX/._Esper_Photo.jpg", payload: Data("junk".utf8), method: 0),
+            SyntheticZipEntrySpec(name: ".DS_Store", payload: Data("ds".utf8), method: 0)
+        ])
+        let zipURL = tempDir.appendingPathComponent("deflate.zip")
+        try zipData.write(to: zipURL)
+
+        let prepared = try EsperImportValidator.prepareForVerification(sourceURL: zipURL, into: tempDir.appendingPathComponent("out"))
+        XCTAssertEqual(prepared.pathExtension.lowercased(), "jpg")
+        XCTAssertEqual(try Data(contentsOf: prepared), jpeg)
+    }
+
+    func testImportValidatorRejectsUnsupportedAndSpoofedFilesFailClosed() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_validate_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+
+        // PNG renamed as .jpg
+        let fakeJpg = tempDir.appendingPathComponent("spoof.jpg")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]).write(to: fakeJpg)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: fakeJpg, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+
+        // HEIC renamed as .mp4
+        let fakeMp4 = tempDir.appendingPathComponent("spoof.mp4")
+        try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]).write(to: fakeMp4)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: fakeMp4, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedHeic)
+        }
+
+        // PDF
+        let pdf = tempDir.appendingPathComponent("doc.pdf")
+        try Data("%PDF-1.7\nhello".utf8).write(to: pdf)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: pdf, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+
+        // Empty file
+        let empty = tempDir.appendingPathComponent("empty.jpg")
+        try Data().write(to: empty)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: empty, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .emptyFile)
+        }
+    }
+
+    func testShareArchiveRejectsMaliciousOrMalformedZipsFailClosed() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_neg_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        let jpeg = SyntheticCaptureDriver.makeSyntheticJpeg(width: 160, height: 120)
+
+        // Path traversal
+        let traversalURL = tempDir.appendingPathComponent("traversal.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "../evil.jpg", payload: jpeg)
+        ]).write(to: traversalURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: traversalURL, into: outDir))
+
+        // Corrupt CRC-32
+        let badCrcURL = tempDir.appendingPathComponent("badcrc.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "ok.jpg", payload: jpeg, crcOverride: 0xDEAD_BEEF)
+        ]).write(to: badCrcURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: badCrcURL, into: outDir))
+
+        // Encrypted entry
+        let encURL = tempDir.appendingPathComponent("encrypted.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "ok.jpg", payload: jpeg, flags: 0x0801)
+        ]).write(to: encURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: encURL, into: outDir))
+
+        // Multiple files
+        let multiURL = tempDir.appendingPathComponent("multi.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(name: "a.jpg", payload: jpeg),
+            SyntheticZipEntrySpec(name: "b.jpg", payload: jpeg)
+        ]).write(to: multiURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: multiURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .multipleFilesInArchive)
+        }
+
+        // Empty ZIP
+        let emptyZipURL = tempDir.appendingPathComponent("empty.zip")
+        try buildSyntheticZip(entries: []).write(to: emptyZipURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: emptyZipURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .emptyArchive)
+        }
+
+        // ZIP containing spoofed PNG renamed .jpg
+        let spoofZipURL = tempDir.appendingPathComponent("spoof.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(
+                name: "spoof.jpg",
+                payload: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+            )
+        ]).write(to: spoofZipURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: spoofZipURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+    }
+
+    func testStoreVideoMasterPersistsSealedFileAndResolvesByAssetLocalId() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_video_master_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storage = EsperStorageManager(baseURL: tempDir.appendingPathComponent("Sessions", isDirectory: true))
+        let srcURL = tempDir.appendingPathComponent("incoming.mp4")
+
+        // Minimal ISO BMFF bytes containing an ftyp box followed by a moof box.
+        var mp4Bytes = Data()
+        mp4Bytes.append(contentsOf: [0x00, 0x00, 0x00, 0x10]) // size 16
+        mp4Bytes.append(Data("ftypisom".utf8))
+        mp4Bytes.append(contentsOf: [0x00, 0x00, 0x02, 0x00])
+        mp4Bytes.append(contentsOf: [0x00, 0x00, 0x00, 0x0C]) // size 12
+        mp4Bytes.append(Data("moof".utf8))
+        mp4Bytes.append(contentsOf: [0x01, 0x02, 0x03, 0x04])
+        try mp4Bytes.write(to: srcURL)
+
+        let masterURL = try storage.storeVideoMaster(from: srcURL)
+        storage.registerMaster(masterURL: masterURL, sessionId: nil, assetLocalId: "test-video-asset")
+
+        let resolved = storage.resolveMasterURL(for: nil, assetLocalId: "test-video-asset")
+        XCTAssertEqual(resolved, masterURL)
+        XCTAssertEqual(try Data(contentsOf: masterURL), mp4Bytes)
+    }
+
+    func testImportValidatorRejectsSymlinksAndDeflateSizeMismatchEarly() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("esper_zip_hardening_\(UUID().uuidString)", isDirectory: true)
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("real.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]).write(to: targetURL)
+        let symlinkURL = tempDir.appendingPathComponent("link.jpg")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: symlinkURL, into: outDir)) { err in
+            XCTAssertEqual(err as? EsperImportError, .unsupportedFileType)
+        }
+
+        // DEFLATE bomb guard: header declares 16 bytes, compressed stream inflates to 8 KiB.
+        let largePayload = Data(repeating: 0x41, count: 8192)
+        let mismatchZipURL = tempDir.appendingPathComponent("mismatch.zip")
+        try buildSyntheticZip(entries: [
+            SyntheticZipEntrySpec(
+                name: "bomb.jpg",
+                payload: largePayload,
+                method: 8,
+                uncompSizeOverride: 16
+            )
+        ]).write(to: mismatchZipURL)
+        XCTAssertThrowsError(try EsperImportValidator.prepareForVerification(sourceURL: mismatchZipURL, into: outDir)) { err in
+            if case .invalidArchive(let reason) = err as? EsperImportError {
+                XCTAssertTrue(reason.contains("exceeds header"), "Unexpected reason: \(reason)")
+            } else {
+                XCTFail("Expected invalidArchive exceeds header error, got \(err)")
+            }
+        }
+    }
+
+    func testDynamicTelephotoLensSelectionPillsMaxZoomAndLegacyModels() {
+        // Telephoto switch threshold scales across 2x (11/12 Pro, XS), 2.5x (12 Pro Max), 3x, 4x, and 5x Pro models.
+        let teleFactors: [CGFloat] = [2.0, 2.5, 3.0, 4.0, 5.0]
+        for tele in teleFactors {
+            XCTAssertEqual(
+                RearTelemetryScheduler.selectLensPair(
+                    zoomFactor: tele - 0.15,
+                    teleSwitchDisplayZoom: tele,
+                    hasUltraWide: true,
+                    hasWide: true,
+                    hasTelephoto: true
+                )?.pairId,
+                .wUw
+            )
+            XCTAssertEqual(
+                RearTelemetryScheduler.selectLensPair(
+                    zoomFactor: tele,
+                    teleSwitchDisplayZoom: tele,
+                    hasUltraWide: true,
+                    hasWide: true,
+                    hasTelephoto: true
+                )?.pairId,
+                .teleW
+            )
+            XCTAssertEqual(
+                RearTelemetryScheduler.selectLensPairWithHysteresis(
+                    zoomFactor: tele - 0.20,
+                    currentPair: .teleW,
+                    teleSwitchDisplayZoom: tele,
+                    hasUltraWide: true,
+                    hasWide: true,
+                    hasTelephoto: true
+                )?.pairId,
+                .teleW
+            )
+        }
+
+        // Wide + Telephoto-only (iPhone XS / XS Max): nil at 1x, .teleW at 2x
+        XCTAssertNil(
+            RearTelemetryScheduler.selectLensPair(
+                zoomFactor: 1.0,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPair(
+                zoomFactor: 2.0,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertEqual(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.80,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )?.pairId,
+            .teleW
+        )
+        XCTAssertNil(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.70,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )
+        )
+        XCTAssertNil(
+            RearTelemetryScheduler.selectLensPairWithHysteresis(
+                zoomFactor: 1.0,
+                currentPair: .teleW,
+                teleSwitchDisplayZoom: 2.0,
+                hasUltraWide: false,
+                hasWide: true,
+                hasTelephoto: true
+            )
+        )
+
+        // Zoom pill deduplication and formatting
+        let pills2xPro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 2.0)
+        XCTAssertEqual(pills2xPro.map(\.label), [".5", "1×", "2×"])
+        let pills25Pro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 2.5)
+        XCTAssertEqual(pills25Pro.map(\.label), [".5", "1×", "2×", "2.5×"])
+        let pills5xPro = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: 5.0)
+        XCTAssertEqual(pills5xPro.map(\.label), [".5", "1×", "2×", "5×"])
+        let pillsNan = EsperCaptureController.buildRearZoomPills(hasUltraWide: true, hasTelephoto: true, teleDisplayFactor: .nan)
+        XCTAssertEqual(pillsNan.map(\.label), [".5", "1×", "2×", "3×"])
+        XCTAssertEqual(pillsNan.last?.factor, 3.0)
+        let pillsSingleLens = EsperCaptureController.buildRearZoomPills(hasUltraWide: false, hasTelephoto: false, teleDisplayFactor: 3.0)
+        XCTAssertEqual(pillsSingleLens.map(\.label), ["1×", "2×"])
+        let pillsXS = EsperCaptureController.buildRearZoomPills(hasUltraWide: false, hasTelephoto: true, teleDisplayFactor: 2.0)
+        XCTAssertEqual(pillsXS.map(\.label), ["1×", "2×"])
+
+        // Dynamic max display zoom
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .front, teleDisplayFactor: 5.0), 1.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 2.0), 5.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 3.0), 6.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 4.0), 8.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 5.0), 10.0)
+        XCTAssertEqual(EsperCaptureController.maxDisplayZoom(for: .back, teleDisplayFactor: 10.0), 15.0)
+
+        // Legacy A12 device marketing names
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,2"), "iPhone XS")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,4"), "iPhone XS Max")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,6"), "iPhone XS Max")
+        XCTAssertEqual(EsperDeviceModel.marketingName(for: "iPhone11,8"), "iPhone XR")
     }
 }

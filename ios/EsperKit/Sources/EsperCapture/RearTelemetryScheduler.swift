@@ -342,10 +342,11 @@ public final class RearTelemetryScheduler: @unchecked Sendable {
 
     public init() {}
 
-    /// Maps zoom factor and available rear lenses to Primary + Shadow pair ID.
-    /// Returns `nil` on single-rear-lens devices (`UNAVAILABLE_HARDWARE`).
+    /// Maps zoom factor, device telephoto switchover factor, and available rear lenses to Primary + Shadow pair ID.
+    /// Returns `nil` when no MultiCam pair applies for the current lens (`UNAVAILABLE_HARDWARE`).
     public static func selectLensPair(
         zoomFactor: CGFloat,
+        teleSwitchDisplayZoom: CGFloat = 3.0,
         hasUltraWide: Bool,
         hasWide: Bool,
         hasTelephoto: Bool
@@ -353,13 +354,55 @@ public final class RearTelemetryScheduler: @unchecked Sendable {
         if zoomFactor < 0.9 && hasUltraWide && hasWide {
             return (.uwW, .ultraWide, .wide)
         }
-        if zoomFactor >= 2.9 && hasTelephoto && hasWide {
+        if zoomFactor >= teleSwitchDisplayZoom - 0.10 && hasTelephoto && hasWide {
             return (.teleW, .telephoto, .wide)
         }
         if hasWide && hasUltraWide {
             return (.wUw, .wide, .ultraWide)
         }
         return nil
+    }
+
+    /// Hysteresis-aware lens pair selector for continuous drag/pinch zoom in Rear Photo Mode.
+    /// Prevents rapid MultiCam session rebuild chatter across the Ultra Wide / Wide (`0.85x–1.0x`)
+    /// and Wide / Telephoto (`tele-0.25x–tele-0.10x`) thresholds.
+    public static func selectLensPairWithHysteresis(
+        zoomFactor: CGFloat,
+        currentPair: EsperLensPairId,
+        teleSwitchDisplayZoom: CGFloat = 3.0,
+        hasUltraWide: Bool,
+        hasWide: Bool,
+        hasTelephoto: Bool
+    ) -> (pairId: EsperLensPairId, primary: LensType, shadow: LensType)? {
+        if hasTelephoto && hasWide {
+            if currentPair == .teleW && zoomFactor >= teleSwitchDisplayZoom - 0.25 {
+                return (.teleW, .telephoto, .wide)
+            }
+            if currentPair != .teleW && zoomFactor >= teleSwitchDisplayZoom - 0.10 {
+                return (.teleW, .telephoto, .wide)
+            }
+        }
+        if hasUltraWide && hasWide {
+            if currentPair == .uwW {
+                if zoomFactor < 1.0 {
+                    return (.uwW, .ultraWide, .wide)
+                }
+                return (.wUw, .wide, .ultraWide)
+            }
+            if currentPair == .wUw {
+                if zoomFactor >= 0.85 {
+                    return (.wUw, .wide, .ultraWide)
+                }
+                return (.uwW, .ultraWide, .wide)
+            }
+        }
+        return selectLensPair(
+            zoomFactor: zoomFactor,
+            teleSwitchDisplayZoom: teleSwitchDisplayZoom,
+            hasUltraWide: hasUltraWide,
+            hasWide: hasWide,
+            hasTelephoto: hasTelephoto
+        )
     }
 
     /// Maps user display zoom factor to `zoom_d10` (`5 = 0.5x`, `10 = 1.0x`, `20 = 2.0x`).

@@ -5,7 +5,7 @@ use std::fmt;
 use crate::rear_stereo::{MIN_EPI_OK_PCT, MIN_OBS_TILES_REAR, N_MIN_REAR};
 use esper_types::{
     CameraFacing, CaptureStatus, Leaf0Extension, Leaf0Payload, TypesError, LEAF0_MAX_BYTES,
-    TILE_COUNT,
+    LENS_PAIR_TELE_W, TILE_COUNT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -195,7 +195,7 @@ pub fn evaluate_leaf0_payload(payload: &Leaf0Payload) -> Result<EvalResult, Tele
                 });
             }
 
-            if !flags.ultrawide_gdc_on() {
+            if flags.lens_pair_id != LENS_PAIR_TELE_W && !flags.ultrawide_gdc_on() {
                 return Ok(EvalResult {
                     verdict: Verdict::Inconclusive,
                     rule_set_id: RULE_SET_ID.to_string(),
