@@ -4220,4 +4220,49 @@ final class CaptureAndTelemetryTests: XCTestCase {
         XCTAssertTrue(crossYear.contains("1 Jan 2027"), "Unexpected crossYear: \(crossYear)")
         XCTAssertTrue(crossYear.contains("00:15"), "Unexpected crossYear: \(crossYear)")
     }
+
+    func testImportValidatorPreservesOriginalFilenameFromZipAndRawFiles() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("esper_import_name_\(UUID().uuidString)", isDirectory: true)
+        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0xFF, 0xD9])
+
+        // 1. Raw JPEG keeps its original filename.
+        let rawURL = tempDir.appendingPathComponent("Holiday_Photo.jpg")
+        try jpegBytes.write(to: rawURL)
+        let preparedRaw = try EsperImportValidator.prepareForVerificationWithMetadata(sourceURL: rawURL, into: outDir)
+        XCTAssertEqual(preparedRaw.originalDisplayName, "Holiday_Photo.jpg")
+        XCTAssertTrue(preparedRaw.url.lastPathComponent.hasPrefix("verified_"))
+
+        // 2. ZIP preserves the inner media entry name rather than generating Date().
+        let zipURL = tempDir.appendingPathComponent("shared_archive.zip")
+        try EsperShareArchive.createArchive(
+            for: rawURL,
+            archiveEntryName: "Esper_20261229_112800.jpg",
+            to: zipURL
+        )
+        let preparedZip = try EsperImportValidator.prepareForVerificationWithMetadata(sourceURL: zipURL, into: outDir)
+        XCTAssertEqual(preparedZip.originalDisplayName, "Esper_20261229_112800.jpg")
+
+        // 3. Staging names, empty values, control chars, and path prefixes sanitize cleanly.
+        XCTAssertEqual(
+            EsperImportValidator.sanitizedDisplayFilename("verified_ABC123.jpg", fallbackIsPhoto: true),
+            "Shared Photo"
+        )
+        XCTAssertEqual(
+            EsperImportValidator.sanitizedDisplayFilename("import_XYZ.mp4", fallbackIsPhoto: false),
+            "Shared Video"
+        )
+        XCTAssertEqual(
+            EsperImportValidator.sanitizedDisplayFilename("nested/dir/My\nPhoto.jpg", fallbackIsPhoto: true),
+            "MyPhoto.jpg"
+        )
+        XCTAssertEqual(
+            EsperImportValidator.sanitizedDisplayFilename("   ", fallbackIsPhoto: false),
+            "Shared Video"
+        )
+    }
 }
