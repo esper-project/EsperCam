@@ -36,23 +36,41 @@ public struct ImportedViewerItem: Identifiable, Equatable {
     public let assetLocalId: String?
     public let report: VerificationReport?
     public let displayName: String?
+    public let isPhoto: Bool
+    public let hasPhotosEdits: Bool
+    public let verifiedOriginalURL: URL?
+    public let verifiedOriginalReport: VerificationReport?
 
     public init(
         id: UUID = UUID(),
         url: URL,
         assetLocalId: String? = nil,
         report: VerificationReport? = nil,
-        displayName: String? = nil
+        displayName: String? = nil,
+        isPhoto: Bool? = nil,
+        hasPhotosEdits: Bool = false,
+        verifiedOriginalURL: URL? = nil,
+        verifiedOriginalReport: VerificationReport? = nil
     ) {
         self.id = id
         self.url = url
         self.assetLocalId = assetLocalId
         self.report = report
         self.displayName = displayName
+        self.isPhoto = isPhoto ?? EsperMediaTypeHelper.isPhotoURL(url)
+        self.hasPhotosEdits = hasPhotosEdits
+        self.verifiedOriginalURL = verifiedOriginalURL
+        self.verifiedOriginalReport = verifiedOriginalReport
     }
 
     public static func == (lhs: ImportedViewerItem, rhs: ImportedViewerItem) -> Bool {
-        lhs.id == rhs.id && lhs.url == rhs.url && lhs.assetLocalId == rhs.assetLocalId && lhs.displayName == rhs.displayName
+        lhs.id == rhs.id
+            && lhs.url == rhs.url
+            && lhs.assetLocalId == rhs.assetLocalId
+            && lhs.displayName == rhs.displayName
+            && lhs.isPhoto == rhs.isPhoto
+            && lhs.hasPhotosEdits == rhs.hasPhotosEdits
+            && lhs.verifiedOriginalURL == rhs.verifiedOriginalURL
     }
 }
 
@@ -97,7 +115,7 @@ public final class CaptureViewModel: ObservableObject {
     }
 
     private var latestImportRequestId: UInt64 = 0
-    public var pendingImportedSelection: (url: URL, assetLocalId: String?)?
+    public var pendingImportedSelection: PickedEsperMedia?
     public var isMediaPickerDismissed: Bool = true
     private var activeScreenFlashCount: Int = 0
     private var savedPreFlashBrightness: CGFloat?
@@ -1005,16 +1023,30 @@ public final class CaptureViewModel: ObservableObject {
         url: URL,
         assetLocalId: String? = nil,
         report: VerificationReport? = nil,
-        displayName: String? = nil
+        displayName: String? = nil,
+        isPhoto: Bool? = nil,
+        hasPhotosEdits: Bool = false,
+        verifiedOriginalURL: URL? = nil,
+        verifiedOriginalReport: VerificationReport? = nil
     ) {
-        if let previous = activeImportedItem, previous.url != url {
-            EsperAlbumService.cleanupTemporaryImportIfOwned(previous.url)
+        if let previous = activeImportedItem {
+            if previous.url != url && previous.url != verifiedOriginalURL {
+                EsperAlbumService.cleanupTemporaryImportIfOwned(previous.url)
+            }
+            if let prevOrig = previous.verifiedOriginalURL,
+               prevOrig != url && prevOrig != verifiedOriginalURL {
+                EsperAlbumService.cleanupTemporaryImportIfOwned(prevOrig)
+            }
         }
         activeImportedItem = ImportedViewerItem(
             url: url,
             assetLocalId: assetLocalId,
             report: report,
-            displayName: displayName
+            displayName: displayName,
+            isPhoto: isPhoto,
+            hasPhotosEdits: hasPhotosEdits,
+            verifiedOriginalURL: verifiedOriginalURL,
+            verifiedOriginalReport: verifiedOriginalReport
         )
     }
 
@@ -1022,6 +1054,9 @@ public final class CaptureViewModel: ObservableObject {
         guard let old = activeImportedItem else { return }
         activeImportedItem = nil
         EsperAlbumService.cleanupTemporaryImportIfOwned(old.url)
+        if let orig = old.verifiedOriginalURL {
+            EsperAlbumService.cleanupTemporaryImportIfOwned(orig)
+        }
     }
 
     public func dismissGallery() {
@@ -1093,8 +1128,8 @@ public final class CaptureViewModel: ObservableObject {
         processPendingImportIfNeeded()
     }
 
-    public func handlePickedMedia(url: URL, assetLocalId: String?) {
-        pendingImportedSelection = (url, assetLocalId)
+    public func handlePickedMedia(_ picked: PickedEsperMedia) {
+        pendingImportedSelection = picked
         if isMediaPickerDismissed {
             processPendingImportIfNeeded()
         }
@@ -1104,7 +1139,12 @@ public final class CaptureViewModel: ObservableObject {
         guard isMediaPickerDismissed, let pending = pendingImportedSelection else { return }
         pendingImportedSelection = nil
         Task {
-            await evaluateImportedMedia(at: pending.url, assetLocalId: pending.assetLocalId)
+            await evaluateImportedMedia(
+                at: pending.primaryURL,
+                assetLocalId: pending.assetLocalId,
+                hasPhotosEdits: pending.hasPhotosEdits,
+                isPhotoHint: pending.isPhoto
+            )
         }
     }
 
@@ -1112,7 +1152,9 @@ public final class CaptureViewModel: ObservableObject {
         at url: URL,
         assetLocalId: String? = nil,
         requestId: UInt64? = nil,
-        displayName: String? = nil
+        displayName: String? = nil,
+        hasPhotosEdits: Bool = false,
+        isPhotoHint: Bool? = nil
     ) async {
         let reqId: UInt64
         if let provided = requestId {
@@ -1124,10 +1166,79 @@ public final class CaptureViewModel: ObservableObject {
         isImporting = true
         errorMessage = nil
 
+        let allowTestRoots = isSimulator || allowDevTestRoots
+        let resolvedIsPhoto = isPhotoHint ?? EsperMediaTypeHelper.isPhotoURL(url)
+
+        if hasPhotosEdits {
+            // Verify the rendered edited asset directly; never substitute the unedited local master.
+            let editedReport = await EsperCore.verify(
+                at: url,
+                allowTestRoots: allowTestRoots,
+                verifyRedacted: true
+            )
+
+            var verifiedOrigURL: URL? = nil
+            var verifiedOrigReport: VerificationReport? = nil
+
+            if editedReport.mediaClassification != .authentic, let aid = assetLocalId {
+                var candidateOrigURL: URL? = nil
+                if let localMaster = storageManager.resolveMasterURL(for: nil, assetLocalId: aid),
+                   FileManager.default.fileExists(atPath: localMaster.path) {
+                    candidateOrigURL = localMaster
+                } else if let asset = PHAsset.fetchAssets(withLocalIdentifiers: [aid], options: nil).firstObject {
+                    candidateOrigURL = try? await albumService.exportRawBytes(for: asset)
+                }
+
+                if let origURL = candidateOrigURL {
+                    let origReport = await EsperCore.verify(
+                        at: origURL,
+                        allowTestRoots: allowTestRoots,
+                        verifyRedacted: true
+                    )
+                    let versionState = EsperVersionedMediaState(
+                        hasPhotosEdits: true,
+                        editedClassification: editedReport.mediaClassification,
+                        originalClassification: origReport.mediaClassification
+                    )
+                    if versionState.hasVerifiedEsperOriginal {
+                        verifiedOrigURL = origURL
+                        verifiedOrigReport = origReport
+                    } else {
+                        EsperAlbumService.cleanupTemporaryImportIfOwned(origURL)
+                    }
+                }
+            }
+
+            guard latestImportRequestId == reqId else {
+                EsperAlbumService.cleanupTemporaryImportIfOwned(url)
+                if let orig = verifiedOrigURL {
+                    EsperAlbumService.cleanupTemporaryImportIfOwned(orig)
+                }
+                return
+            }
+
+            let resolvedName = displayName ?? EsperImportValidator.sanitizedDisplayFilename(
+                url.lastPathComponent,
+                fallbackIsPhoto: resolvedIsPhoto
+            )
+            openImportedViewer(
+                url: url,
+                assetLocalId: assetLocalId,
+                report: editedReport,
+                displayName: resolvedName,
+                isPhoto: resolvedIsPhoto,
+                hasPhotosEdits: true,
+                verifiedOriginalURL: verifiedOrigURL,
+                verifiedOriginalReport: verifiedOrigReport
+            )
+            isImporting = false
+            return
+        }
+
         let targetURL = storageManager.resolveMasterURL(for: url, assetLocalId: assetLocalId) ?? url
         let report = await EsperCore.verify(
             at: targetURL,
-            allowTestRoots: isSimulator || allowDevTestRoots,
+            allowTestRoots: allowTestRoots,
             verifyRedacted: true
         )
         guard latestImportRequestId == reqId else {
@@ -1137,14 +1248,18 @@ public final class CaptureViewModel: ObservableObject {
         if url != targetURL {
             EsperAlbumService.cleanupTemporaryImportIfOwned(url)
         }
+        let targetIsPhoto = isPhotoHint ?? EsperMediaTypeHelper.isPhotoURL(targetURL)
         let resolvedName = displayName ?? EsperImportValidator.sanitizedDisplayFilename(
             url.lastPathComponent,
-            fallbackIsPhoto: {
-                let ext = targetURL.pathExtension.lowercased()
-                return ext == "jpg" || ext == "jpeg"
-            }()
+            fallbackIsPhoto: targetIsPhoto
         )
-        openImportedViewer(url: targetURL, assetLocalId: assetLocalId, report: report, displayName: resolvedName)
+        openImportedViewer(
+            url: targetURL,
+            assetLocalId: assetLocalId,
+            report: report,
+            displayName: resolvedName,
+            isPhoto: targetIsPhoto
+        )
         isImporting = false
     }
 
@@ -1395,6 +1510,9 @@ final class EsperMediaActivityItemSource: NSObject, UIActivityItemSource {
         dataTypeIdentifierForActivityType activityType: UIActivity.ActivityType?
     ) -> String {
         if usesRawFile(for: activityType) {
+            if let utType = UTType(filenameExtension: rawURL.pathExtension) {
+                return utType.identifier
+            }
             return isPhoto ? UTType.jpeg.identifier : UTType.mpeg4Movie.identifier
         }
         return UTType.zip.identifier
@@ -1616,8 +1734,8 @@ struct ContentView: View {
         ) {
             MediaPickerView(
                 isPresented: $viewModel.showMediaPicker,
-                onMediaSelected: { url, assetId in
-                    viewModel.handlePickedMedia(url: url, assetLocalId: assetId)
+                onMediaSelected: { picked in
+                    viewModel.handlePickedMedia(picked)
                 },
                 onError: { err in
                     viewModel.errorMessage = "Import failed: \(err.localizedDescription)"
@@ -1762,6 +1880,10 @@ private struct EsperModalHost: View {
                     initialAssetLocalId: item.assetLocalId,
                     initialReport: item.report,
                     initialDisplayName: item.displayName,
+                    isPhotoHint: item.isPhoto,
+                    hasPhotosEdits: item.hasPhotosEdits,
+                    verifiedOriginalURL: item.verifiedOriginalURL,
+                    verifiedOriginalReport: item.verifiedOriginalReport,
                     albumService: viewModel.albumService,
                     storageManager: viewModel.storageManager,
                     allowDevTestRoots: viewModel.isSimulator || viewModel.allowDevTestRoots,
