@@ -32,6 +32,7 @@ public final class EsperAlbumService: NSObject, ObservableObject, PHPhotoLibrary
     public static let albumTitle = "Esper"
 
     @Published public private(set) var albumAssets: [PHAsset] = []
+    @Published public private(set) var assetChangeTokens: [String: UInt64] = [:]
     @Published public private(set) var latestThumbnail: UIImage?
     @Published public private(set) var savedPhotoPulseToken: UInt64 = 0
     @Published public private(set) var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -69,10 +70,22 @@ public final class EsperAlbumService: NSObject, ObservableObject, PHPhotoLibrary
     }
 
     private func handlePhotoLibraryChange(_ changeInstance: PHChange) async {
-        if let fetch = currentFetchResult,
-           changeInstance.changeDetails(for: fetch) == nil,
-           fetchEsperAlbum() != nil {
-            return
+        if let fetch = currentFetchResult {
+            guard let details = changeInstance.changeDetails(for: fetch) else {
+                if fetchEsperAlbum() != nil {
+                    return
+                }
+                await refreshAlbum()
+                return
+            }
+            for removed in details.removedObjects {
+                evictCachedImages(for: removed.localIdentifier)
+                assetChangeTokens.removeValue(forKey: removed.localIdentifier)
+            }
+            for changed in details.changedObjects {
+                evictCachedImages(for: changed.localIdentifier)
+                assetChangeTokens[changed.localIdentifier, default: 0] &+= 1
+            }
         }
         await refreshAlbum()
     }
@@ -250,14 +263,54 @@ public final class EsperAlbumService: NSObject, ObservableObject, PHPhotoLibrary
         return true
     }
 
+    private static func resourceKind(for resource: PHAssetResource) -> EsperPhotosResourceKind {
+        switch resource.type {
+        case .photo:
+            return .originalPhoto
+        case .video:
+            return .originalVideo
+        case .pairedVideo:
+            return .pairedVideo
+        case .fullSizePhoto:
+            return .fullSizePhoto
+        case .fullSizeVideo:
+            return .fullSizeVideo
+        case .adjustmentData:
+            return .adjustmentData
+        default:
+            return .other
+        }
+    }
+
+    /// Returns `true` if `asset` has non-destructive Apple Photos edits
+    /// (`.fullSizePhoto` / `.fullSizeVideo` or `.adjustmentData`).
+    public func hasPhotosEdits(for asset: PHAsset) -> Bool {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let kinds = resources.map(Self.resourceKind(for:))
+        return EsperPhotosEditResolver.resolve(
+            resources: kinds,
+            isPhoto: asset.mediaType == .image
+        ).hasPhotosEdits
+    }
+
     /// Reads the unmodified original bytes of a `PHAsset` strictly via `PHAssetResourceManager`.
     /// Never uses `PHImageManager` or `AVAssetExportSession` so `APP11` and `uuid` boxes remain intact.
     public func exportRawBytes(for asset: PHAsset) async throws -> URL {
         let resources = PHAssetResource.assetResources(for: asset)
-        guard let resource = resources.first(where: { $0.type == .photo })
-            ?? resources.first(where: { $0.type == .video })
-            ?? resources.first(where: { $0.type == .pairedVideo })
-            ?? resources.first else {
+        let selection = EsperPhotosEditResolver.resolve(
+            resources: resources.map(Self.resourceKind(for:)),
+            isPhoto: asset.mediaType == .image
+        )
+        let resolvedResource: PHAssetResource?
+        if let idx = selection.originalResourceIndex, resources.indices.contains(idx) {
+            resolvedResource = resources[idx]
+        } else {
+            resolvedResource = resources.first(where: { $0.type == .photo })
+                ?? resources.first(where: { $0.type == .video })
+                ?? resources.first(where: { $0.type == .pairedVideo })
+                ?? resources.first
+        }
+        guard let resource = resolvedResource else {
             throw EsperAlbumError.assetNotFound
         }
 
@@ -266,7 +319,7 @@ public final class EsperAlbumService: NSObject, ObservableObject, PHPhotoLibrary
         let origExt = (resource.originalFilename as NSString).pathExtension.lowercased()
         let ext = origExt.isEmpty ? (asset.mediaType == .image ? "jpg" : "mp4") : origExt
         let safeId = asset.localIdentifier.replacingOccurrences(of: "/", with: "_")
-        let destination = tempDir.appendingPathComponent("asset_\(safeId).\(ext)")
+        let destination = tempDir.appendingPathComponent("orig_\(safeId)_\(UUID().uuidString).\(ext)")
 
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
@@ -287,6 +340,76 @@ public final class EsperAlbumService: NSObject, ObservableObject, PHPhotoLibrary
         }
 
         return destination
+    }
+
+    /// Exports the rendered edited asset (`.fullSizePhoto` or `.fullSizeVideo`) created by Apple Photos.
+    /// Falls back to `PHImageManager.requestImageDataAndOrientation(version: .current)` when
+    /// `.adjustmentData` exists without a materialized `.fullSizePhoto` (e.g. iCloud sync edge case).
+    public func exportEditedRenderBytes(for asset: PHAsset) async throws -> URL {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let isPhoto = (asset.mediaType == .image)
+        let selection = EsperPhotosEditResolver.resolve(
+            resources: resources.map(Self.resourceKind(for:)),
+            isPhoto: isPhoto
+        )
+        let tempDir = try Self.prepareProtectedImportDirectory()
+        let safeId = asset.localIdentifier.replacingOccurrences(of: "/", with: "_")
+
+        if let idx = selection.editedResourceIndex, resources.indices.contains(idx) {
+            let resource = resources[idx]
+            let origExt = (resource.originalFilename as NSString).pathExtension.lowercased()
+            let ext = origExt.isEmpty ? (isPhoto ? "jpg" : "mp4") : origExt
+            let destination = tempDir.appendingPathComponent("edited_\(safeId)_\(UUID().uuidString).\(ext)")
+
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                PHAssetResourceManager.default().writeData(for: resource, toFile: destination, options: options) { error in
+                    if let error = error {
+                        continuation.resume(throwing: EsperAlbumError.exportFailed(error.localizedDescription))
+                    } else {
+                        EsperStorageManager.applySensitiveStorageAttributes(to: destination)
+                        continuation.resume(returning: ())
+                    }
+                }
+            }
+
+            return destination
+        }
+
+        if selection.needsOnDemandRenderedFallback && isPhoto {
+            let renderedResult: Result<(Data, String?), Error> = await withCheckedContinuation { continuation in
+                let options = PHImageRequestOptions()
+                options.version = .current
+                options.deliveryMode = .highQualityFormat
+                options.isNetworkAccessAllowed = true
+                options.isSynchronous = false
+
+                let continuationBox = OneShotContinuationBox<Result<(Data, String?), Error>>(continuation)
+                PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, dataUTI, _, info in
+                    if let error = info?[PHImageErrorKey] as? Error {
+                        continuationBox.resumeOnce(returning: .failure(EsperAlbumError.exportFailed(error.localizedDescription)))
+                    } else if let data {
+                        continuationBox.resumeOnce(returning: .success((data, dataUTI)))
+                    } else {
+                        continuationBox.resumeOnce(returning: .failure(EsperAlbumError.assetNotFound))
+                    }
+                }
+            }
+            let rendered = try renderedResult.get()
+            let ext = rendered.1.flatMap { UTType($0)?.preferredFilenameExtension }?.lowercased() ?? "jpg"
+            let destination = tempDir.appendingPathComponent("edited_\(safeId)_\(UUID().uuidString).\(ext)")
+            try rendered.0.write(to: destination, options: .atomic)
+            EsperStorageManager.applySensitiveStorageAttributes(to: destination)
+            return destination
+        }
+
+        throw EsperAlbumError.assetNotFound
     }
 
     public static var temporaryImportsDirectory: URL {

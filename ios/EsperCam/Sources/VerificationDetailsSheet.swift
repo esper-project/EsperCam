@@ -12,10 +12,14 @@ public struct VerificationDetailsSheet: View {
     public let mediaURL: URL
     public let isDeveloperMode: Bool
     public let captureLeaf0s: [DecodedLeaf0Report]
+    public let isEditedFromVerifiedOriginal: Bool
+    public let onViewEsperOriginal: (() -> Void)?
     public let onShare: () -> Void
     public let onDismiss: () -> Void
 
-    @State private var selectedDetent: PresentationDetent = .fraction(0.68)
+    private static let initialDetent: PresentationDetent = .fraction(0.78)
+
+    @State private var selectedDetent: PresentationDetent = VerificationDetailsSheet.initialDetent
     @State private var showTechnicalDetails: Bool = false
     @State private var showRawWireData: Bool = false
     @State private var copiedKind: CopiedKind? = nil
@@ -29,11 +33,17 @@ public struct VerificationDetailsSheet: View {
         EsperVerificationSummary(report: report, fallbackLeaf0: captureLeaf0s.first)
     }
 
+    private var showEditedFromVerifiedWarning: Bool {
+        isEditedFromVerifiedOriginal && report.mediaClassification != .authentic
+    }
+
     public init(
         report: VerificationReport,
         mediaURL: URL,
         isDeveloperMode: Bool = false,
         captureLeaf0s: [DecodedLeaf0Report] = [],
+        isEditedFromVerifiedOriginal: Bool = false,
+        onViewEsperOriginal: (() -> Void)? = nil,
         onShare: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
@@ -41,6 +51,8 @@ public struct VerificationDetailsSheet: View {
         self.mediaURL = mediaURL
         self.isDeveloperMode = isDeveloperMode
         self.captureLeaf0s = captureLeaf0s
+        self.isEditedFromVerifiedOriginal = isEditedFromVerifiedOriginal
+        self.onViewEsperOriginal = onViewEsperOriginal
         self.onShare = onShare
         self.onDismiss = onDismiss
         self._showRawWireData = State(initialValue: isDeveloperMode)
@@ -54,6 +66,22 @@ public struct VerificationDetailsSheet: View {
                 ScrollView {
                     VStack(spacing: 14) {
                         heroVerdictCard
+                        if showEditedFromVerifiedWarning, let onViewOriginal = onViewEsperOriginal {
+                            Button(action: onViewOriginal) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("See Esper Original")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(Color.green, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("See Esper Original")
+                        }
                         summaryCard
                         technicalDetailsCard
                     }
@@ -79,7 +107,7 @@ public struct VerificationDetailsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .presentationDetents([.fraction(0.68), .large], selection: $selectedDetent)
+        .presentationDetents([Self.initialDetent, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
     }
 
@@ -155,6 +183,29 @@ public struct VerificationDetailsSheet: View {
                     label: "3D Scene",
                     title: scene3DInfo.title,
                     subtitle: scene3DInfo.subtitle
+                )
+            }
+            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+            )
+        } else if showEditedFromVerifiedWarning {
+            VStack(spacing: 0) {
+                summaryRow(
+                    icon: "exclamationmark.octagon.fill",
+                    color: .red,
+                    label: "What happened",
+                    title: "Modified in Apple Photos",
+                    subtitle: "Edits such as Markup, crops, or filters re-encode the file and strip the Esper cryptographic seal."
+                )
+                cardDivider
+                summaryRow(
+                    icon: "checkmark.seal.fill",
+                    color: .green,
+                    label: "Verified original",
+                    title: "Untouched Esper capture found",
+                    subtitle: "The original sealed capture is still intact. Switch to Esper Original to inspect or share verified proof."
                 )
             }
             .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -675,6 +726,14 @@ public struct VerificationDetailsSheet: View {
     }
 
     private var heroCopy: HeroCopy {
+        if showEditedFromVerifiedWarning {
+            return HeroCopy(
+                icon: "xmark.seal.fill",
+                color: .red,
+                title: "Edited After Capture",
+                subtitle: "This media was edited in Apple Photos, which removed its Esper seal. The untouched verified original is still available."
+            )
+        }
         switch report.mediaClassification {
         case .incompatible:
             return HeroCopy(
