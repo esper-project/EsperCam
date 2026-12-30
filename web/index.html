@@ -9,7 +9,7 @@
     name="description"
     content="Open-source iOS camera app that seals hardware signatures, 3D scene depth, and offline timestamps inside standard JPEG and MP4 files—even after selective redaction."
   />
-  <link rel="stylesheet" href="./styles.css?v=11" />
+  <link rel="stylesheet" href="./styles.css?v=13" />
 </head>
 <body>
   <header class="topbar">
@@ -229,9 +229,9 @@
           </div>
         </div>
 
-        <!-- Expandable Custom File Report -->
+        <!-- Borderless Custom File Result (matches .exhibit-body) -->
         <div id="custom-result-panel" class="custom-result hidden">
-          <div class="custom-result-topbar">
+          <div id="custom-result-bar" class="custom-result-topbar">
             <div class="custom-file-id">
               <strong id="custom-file-name">photo.jpg</strong>
               <span id="custom-file-meta">0 KB</span>
@@ -242,53 +242,16 @@
             </div>
           </div>
 
-          <div class="custom-result-body">
-            <div id="custom-preview-wrap" class="custom-preview-box">
-              <img id="custom-preview-img" alt="Uploaded file preview" />
-              <div id="custom-preview-placeholder" class="custom-mp4-badge hidden">MP4 Media Stream</div>
+          <div id="custom-result-grid" class="custom-result-grid">
+            <div id="custom-media-stage" class="custom-media-stage">
+              <div id="custom-media-box" class="media-box">
+                <img id="custom-preview-img" alt="Verified file preview" />
+                <div id="custom-redact-overlay" class="tile-grid-overlay hidden" aria-hidden="true"></div>
+                <video id="custom-preview-video" controls playsinline class="hidden"></video>
+              </div>
             </div>
 
-            <div class="custom-telemetry">
-              <div id="custom-verdict-banner" class="verdict-bar neutral">
-                <div class="verdict-heading-row">
-                  <strong id="custom-verdict-badge" class="verdict-title">&mdash;</strong>
-                  <span id="custom-verdict-code" class="verdict-code">&mdash;</span>
-                </div>
-                <p id="custom-verdict-headline" class="verdict-desc">&mdash;</p>
-              </div>
-
-              <div class="checks-list">
-                <div id="custom-item-integrity" class="check-row">
-                  <span class="check-name">Pixels</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-                <div id="custom-item-physical" class="check-row">
-                  <span class="check-name">3D Depth</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-                <div id="custom-item-timestamp" class="check-row">
-                  <span class="check-name">Capture Time</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-                <div id="custom-item-crypto" class="check-row">
-                  <span class="check-name">Shutter Seal</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-              </div>
-
-              <details class="json-drawer">
-                <summary>View raw verifier JSON</summary>
-                <pre id="custom-raw-json">{}</pre>
-              </details>
-            </div>
+            <div id="custom-seal-mount" class="esper-seal-stack"></div>
           </div>
         </div>
       </div>
@@ -334,53 +297,14 @@
                 </div>
               </div>
 
-              <div class="exhibit-report" data-report="original">
-                <div class="report-topbar">
-                  <span class="report-label">Verifier Output</span>
-                  <div class="report-meta">
-                    <span class="timing-readout" data-field="timing">&mdash;</span>
-                    <button type="button" class="json-toggle-btn" data-toggle-json="original" aria-expanded="false">JSON</button>
+              <div class="esper-seal-stack" data-report="original">
+                <div class="seal-hero-card tone-neutral">
+                  <div class="seal-hero-icon tone-neutral" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 1.5"/></svg>
                   </div>
+                  <strong class="seal-hero-title">Waiting</strong>
+                  <p class="seal-hero-sub">Runs on this device when you scroll here.</p>
                 </div>
-                <div class="json-panel hidden" data-json-panel="original">
-                  <pre data-field="json">{}</pre>
-                </div>
-                <div class="verdict-bar neutral" data-field="banner">
-                  <div class="verdict-heading-row">
-                    <strong class="verdict-title" data-field="badge">Waiting</strong>
-                    <span class="verdict-code" data-field="code"></span>
-                  </div>
-                  <p class="verdict-desc" data-field="headline">Runs on this device when you scroll here.</p>
-                </div>
-                <div class="checks-list">
-                  <div class="check-row" data-field="integrity">
-                    <span class="check-name">Pixels</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="physical">
-                    <span class="check-name">3D Depth</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="timestamp">
-                    <span class="check-name">Capture Time</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="crypto">
-                    <span class="check-name">Shutter Seal</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                </div>
-                <p class="report-note">
-                  Apple App Attest (Secure Enclave) &middot; RFC 3161 timestamp.
-                </p>
               </div>
             </div>
           </article>
@@ -448,53 +372,14 @@
                 </div>
               </div>
 
-              <div id="redact-report-card" class="exhibit-report" data-report="redact">
-                <div class="report-topbar">
-                  <span class="report-label">Verifier Output</span>
-                  <div class="report-meta">
-                    <span class="timing-readout" data-field="timing">&mdash;</span>
-                    <button type="button" class="json-toggle-btn" data-toggle-json="redact" aria-expanded="false">JSON</button>
+              <div id="redact-report-card" class="esper-seal-stack" data-report="redact">
+                <div class="seal-hero-card tone-neutral">
+                  <div class="seal-hero-icon tone-neutral" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 1.5"/></svg>
                   </div>
+                  <strong class="seal-hero-title">Waiting</strong>
+                  <p class="seal-hero-sub">Runs on this device when you scroll here.</p>
                 </div>
-                <div class="json-panel hidden" data-json-panel="redact">
-                  <pre data-field="json">{}</pre>
-                </div>
-                <div class="verdict-bar neutral" data-field="banner">
-                  <div class="verdict-heading-row">
-                    <strong class="verdict-title" data-field="badge">Waiting</strong>
-                    <span class="verdict-code" data-field="code"></span>
-                  </div>
-                  <p class="verdict-desc" data-field="headline">Runs on this device when you scroll here.</p>
-                </div>
-                <div class="checks-list">
-                  <div class="check-row" data-field="integrity">
-                    <span class="check-name">Pixels</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="physical">
-                    <span class="check-name">3D Depth</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="timestamp">
-                    <span class="check-name">Capture Time</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="crypto">
-                    <span class="check-name">Shutter Seal</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                </div>
-                <p id="redact-report-note" class="report-note">
-                  Unredacted &middot; 64/64 blocks intact.
-                </p>
               </div>
             </div>
           </article>
@@ -547,49 +432,13 @@
                 </div>
               </div>
 
-              <div class="exhibit-report" data-report="altered">
-                <div class="report-topbar">
-                  <span class="report-label">Verifier Output</span>
-                  <div class="report-meta">
-                    <span class="timing-readout" data-field="timing">&mdash;</span>
-                    <button type="button" class="json-toggle-btn" data-toggle-json="altered" aria-expanded="false">JSON</button>
+              <div class="esper-seal-stack" data-report="altered">
+                <div class="seal-hero-card tone-neutral">
+                  <div class="seal-hero-icon tone-neutral" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 1.5"/></svg>
                   </div>
-                </div>
-                <div class="json-panel hidden" data-json-panel="altered">
-                  <pre data-field="json">{}</pre>
-                </div>
-                <div class="verdict-bar neutral" data-field="banner">
-                  <div class="verdict-heading-row">
-                    <strong class="verdict-title" data-field="badge">Waiting</strong>
-                    <span class="verdict-code" data-field="code"></span>
-                  </div>
-                  <p class="verdict-desc" data-field="headline">Runs on this device when you scroll here.</p>
-                </div>
-                <div class="checks-list">
-                  <div class="check-row" data-field="integrity">
-                    <span class="check-name">Pixels</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="physical">
-                    <span class="check-name">3D Depth</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="timestamp">
-                    <span class="check-name">Capture Time</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="crypto">
-                    <span class="check-name">Shutter Seal</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
+                  <strong class="seal-hero-title">Waiting</strong>
+                  <p class="seal-hero-sub">Runs on this device when you scroll here.</p>
                 </div>
               </div>
             </div>
@@ -623,53 +472,14 @@
                 </div>
               </div>
 
-              <div class="exhibit-report" data-report="spoof">
-                <div class="report-topbar">
-                  <span class="report-label">Verifier Output</span>
-                  <div class="report-meta">
-                    <span class="timing-readout" data-field="timing">&mdash;</span>
-                    <button type="button" class="json-toggle-btn" data-toggle-json="spoof" aria-expanded="false">JSON</button>
+              <div class="esper-seal-stack" data-report="spoof">
+                <div class="seal-hero-card tone-neutral">
+                  <div class="seal-hero-icon tone-neutral" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 1.5"/></svg>
                   </div>
+                  <strong class="seal-hero-title">Waiting</strong>
+                  <p class="seal-hero-sub">Runs on this device when you scroll here.</p>
                 </div>
-                <div class="json-panel hidden" data-json-panel="spoof">
-                  <pre data-field="json">{}</pre>
-                </div>
-                <div class="verdict-bar neutral" data-field="banner">
-                  <div class="verdict-heading-row">
-                    <strong class="verdict-title" data-field="badge">Waiting</strong>
-                    <span class="verdict-code" data-field="code"></span>
-                  </div>
-                  <p class="verdict-desc" data-field="headline">Runs on this device when you scroll here.</p>
-                </div>
-                <div class="checks-list">
-                  <div class="check-row" data-field="integrity">
-                    <span class="check-name">Pixels</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="physical">
-                    <span class="check-name">3D Depth</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="timestamp">
-                    <span class="check-name">Capture Time</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                  <div class="check-row" data-field="crypto">
-                    <span class="check-name">Shutter Seal</span>
-                    <span class="check-val-wrap">
-                      <strong class="check-val">&mdash;</strong>
-                    </span>
-                  </div>
-                </div>
-                <p class="report-note">
-                  Signature and depth are judged separately (<code>esper-l1-v1</code>).
-                </p>
               </div>
             </div>
           </article>
@@ -824,6 +634,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js?v=10"></script>
+  <script type="module" src="./app.js?v=12"></script>
 </body>
 </html>
