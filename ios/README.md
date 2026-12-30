@@ -3,8 +3,16 @@
 This directory contains the Apple platform Swift package and Xcode projects (`Esper.xcworkspace`):
 
 * **`EsperKit/`**: SwiftPM library (`iOS 17.0+` / `macOS 14.0+`) wrapping the Rust FFI (`EsperCore`), AVFoundation/MultiCam/TrueDepth capture (`EsperCapture`), IMU motion capture (`EsperSensors`), Secure Enclave & App Attest (`EsperSecurity`), sidecar storage (`EsperStorage`), and JPEG photo redaction (`EsperEditing`, with video redaction deferred as a future placeholder).
-* **`EsperCam/`**: SwiftUI photo/video capture, gallery, lossless photo redaction, and local verification app (`iOS 17.0+`).
+* **`EsperCam/`**: SwiftUI iPhone capture app (`iOS 17.0+`) with live 3D scene guidance, lossless Esper Photos album saving, Apple Photos edit detection (`Edited` / `Esper Original` toggle), inline lossless JPEG photo redaction, plain-English and researcher seal details, smart `.zip` sharing, and Files / Open-In local verification.
 * **`EsperLab/`**: Calibration and raw sensor bundle capture app for offline telemetry evaluation in `tools/lab/`.
+
+---
+
+## Install via TestFlight
+
+To try `EsperCam` on an iPhone (`iOS 17.0+`) without building from source in Xcode, join the public TestFlight beta:
+
+* <https://testflight.apple.com/join/eckFAXVz>
 
 ---
 
