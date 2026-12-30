@@ -53,9 +53,10 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
         if path.startswith("tests/") or path == "scripts/check-dependency-rules.py":
             flags["e2e"] = True
 
+        is_ios_doc = path.startswith("ios/") and path.endswith(".md")
         if (
             path in IOS_FILES
-            or path.startswith(IOS_PREFIXES)
+            or (path.startswith(IOS_PREFIXES) and not is_ios_doc)
             or (path.startswith("crates/") and not path.startswith(IOS_EXCLUDED_CRATES))
         ):
             flags["ios"] = True
@@ -100,6 +101,8 @@ def run_self_test() -> int:
         ([], {"cddl": False, "rust": False, "cargo_deny": False, "e2e": False, "ios": False}),
         (["web/index.html"], {"cddl": False, "rust": False, "cargo_deny": False, "e2e": False, "ios": False}),
         (["docs/threat-model.md"], {"cddl": False, "rust": False, "cargo_deny": False, "e2e": False, "ios": False}),
+        (["ios/README.md"], {"cddl": False, "rust": False, "cargo_deny": False, "e2e": False, "ios": False}),
+        (["ios/EsperCam/NOTES.md"], {"cddl": False, "rust": False, "cargo_deny": False, "e2e": False, "ios": False}),
         (
             ["docs/format/cddl/esper-v1.cddl"],
             {"cddl": True, "rust": False, "cargo_deny": False, "e2e": False, "ios": False},
