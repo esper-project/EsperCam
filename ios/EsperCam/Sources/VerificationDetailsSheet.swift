@@ -17,7 +17,9 @@ public struct VerificationDetailsSheet: View {
     public let onShare: () -> Void
     public let onDismiss: () -> Void
 
-    @State private var selectedDetent: PresentationDetent = .fraction(0.68)
+    private static let initialDetent: PresentationDetent = .fraction(0.78)
+
+    @State private var selectedDetent: PresentationDetent = VerificationDetailsSheet.initialDetent
     @State private var showTechnicalDetails: Bool = false
     @State private var showRawWireData: Bool = false
     @State private var copiedKind: CopiedKind? = nil
@@ -105,7 +107,7 @@ public struct VerificationDetailsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .presentationDetents([.fraction(0.68), .large], selection: $selectedDetent)
+        .presentationDetents([Self.initialDetent, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
     }
 

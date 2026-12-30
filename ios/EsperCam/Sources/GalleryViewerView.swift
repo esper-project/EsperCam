@@ -822,6 +822,7 @@ private struct GalleryPagedViewer: View {
     @State private var isChromeVisible: Bool = true
     @State private var activePageZoomScale: CGFloat = 1.0
     @State private var dragOffset: CGSize = .zero
+    @State private var infoSwipeOffsetY: CGFloat = 0
     @State private var isDraggingDown: Bool = false
 
     private struct RedactionTarget {
@@ -956,6 +957,10 @@ private struct GalleryPagedViewer: View {
         redactionTarget != nil
     }
 
+    private var canSwipeUpForInfo: Bool {
+        activeReport != nil && activeMediaURL != nil && !showDetailsSheet && !isRedactingPhoto
+    }
+
     private var shouldShowChrome: Bool {
         isChromeVisible && !isDraggingDown && activePageZoomScale <= 1.02 && !isRedactingPhoto
     }
@@ -981,6 +986,7 @@ private struct GalleryPagedViewer: View {
                         shouldShowDeveloperPanel: isDeveloperMode && shouldShowChrome,
                         externalImportNonce: externalImportNonce,
                         isOccludedByExternalViewer: isOccludedByExternalViewer,
+                        canSwipeUpForInfo: asset.localIdentifier == currentAssetId && canSwipeUpForInfo,
                         onSingleTap: {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 isChromeVisible.toggle()
@@ -1013,6 +1019,26 @@ private struct GalleryPagedViewer: View {
                                 }
                             }
                         },
+                        onInfoSwipeChanged: { translationY in
+                            guard asset.localIdentifier == currentAssetId && canSwipeUpForInfo else { return }
+                            infoSwipeOffsetY = CGFloat(
+                                EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: Double(translationY))
+                            )
+                        },
+                        onInfoSwipeEnded: { translationY, velocityY in
+                            guard asset.localIdentifier == currentAssetId else { return }
+                            let shouldOpen = canSwipeUpForInfo && EsperViewerVerticalGestureMath.shouldCommitOpenInfo(
+                                translationY: Double(translationY),
+                                velocityY: Double(velocityY)
+                            )
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                infoSwipeOffsetY = 0
+                            }
+                            if shouldOpen {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showDetailsSheet = true
+                            }
+                        },
                         onMetadataUpdated: { assetId, updatedMeta in
                             metadataByAssetId[assetId] = updatedMeta
                             if !updatedMeta.hasVerifiedOriginal {
@@ -1025,7 +1051,7 @@ private struct GalleryPagedViewer: View {
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .scaleEffect(contentScale)
-            .offset(dragOffset)
+            .offset(CGSize(width: dragOffset.width, height: dragOffset.height + infoSwipeOffsetY))
             .ignoresSafeArea()
             .allowsHitTesting(!isRedactingPhoto)
 
@@ -1115,6 +1141,7 @@ private struct GalleryPagedViewer: View {
             }
             selectedAssetId = newId
             activePageZoomScale = 1.0
+            infoSwipeOffsetY = 0
             activeShowRedactionOverlay = true
         }
         .onChange(of: albumService.albumAssets.map(\.localIdentifier)) { _, ids in
@@ -1127,6 +1154,7 @@ private struct GalleryPagedViewer: View {
             }
         }
         .onChange(of: externalImportNonce) { _, _ in
+            infoSwipeOffsetY = 0
             showDetailsSheet = false
             redactionTarget = nil
             if showShareSheet {
@@ -1517,10 +1545,13 @@ private struct GalleryMediaPage: View {
     let shouldShowDeveloperPanel: Bool
     let externalImportNonce: UInt64
     let isOccludedByExternalViewer: Bool
+    let canSwipeUpForInfo: Bool
     let onSingleTap: () -> Void
     let onZoomChanged: (CGFloat) -> Void
     let onDismissDragChanged: (CGSize) -> Void
     let onDismissDragEnded: (CGSize, CGFloat) -> Void
+    let onInfoSwipeChanged: (CGFloat) -> Void
+    let onInfoSwipeEnded: (CGFloat, CGFloat) -> Void
     let onMetadataUpdated: (String, GalleryPagedViewer.LoadedPageMetadata) -> Void
 
     @State private var mediaURL: URL?
@@ -1594,10 +1625,13 @@ private struct GalleryMediaPage: View {
                         tileGrid: photoTileGrid,
                         showRedactionOverlay: showRedactionOverlay && !activeRedactedUiTiles.isEmpty,
                         isActive: isActive,
+                        canSwipeUpForInfo: canSwipeUpForInfo,
                         onSingleTap: onSingleTap,
                         onZoomChanged: onZoomChanged,
                         onDismissDragChanged: onDismissDragChanged,
-                        onDismissDragEnded: onDismissDragEnded
+                        onDismissDragEnded: onDismissDragEnded,
+                        onInfoSwipeChanged: onInfoSwipeChanged,
+                        onInfoSwipeEnded: onInfoSwipeEnded
                     )
                     .ignoresSafeArea()
                 } else if let errorMessage = errorMessage {
@@ -1613,8 +1647,11 @@ private struct GalleryMediaPage: View {
                             .aspectRatio(videoDisplayAspectRatio, contentMode: .fit)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         VideoDismissPanInstaller(
+                            canSwipeUpForInfo: canSwipeUpForInfo,
                             onDismissDragChanged: onDismissDragChanged,
-                            onDismissDragEnded: onDismissDragEnded
+                            onDismissDragEnded: onDismissDragEnded,
+                            onInfoSwipeChanged: onInfoSwipeChanged,
+                            onInfoSwipeEnded: onInfoSwipeEnded
                         )
                     }
                     .contentShape(Rectangle())
@@ -1725,7 +1762,7 @@ private struct GalleryMediaPage: View {
 
     private func publishMetadata() {
         let hasRedactions = !isViewingEditedFromVerifiedOriginal && !(summary?.redactionMap.isEmpty ?? true)
-        var meta = GalleryPagedViewer.LoadedPageMetadata(
+        let meta = GalleryPagedViewer.LoadedPageMetadata(
             editedURL: editedURL,
             editedImage: editedImage,
             editedReport: editedReport,
@@ -1740,17 +1777,7 @@ private struct GalleryMediaPage: View {
             hasRedactions: hasRedactions,
             errorMessage: errorMessage
         )
-        if !isViewingEditedFromVerifiedOriginal, let orig = originalURL {
-            meta.originalURL = orig
-        }
         onMetadataUpdated(asset.localIdentifier, meta)
-    }
-
-    private func cleanupOwnedTempURLs() {
-        for url in ownedTempURLs {
-            EsperAlbumService.cleanupTemporaryImportIfOwned(url)
-        }
-        ownedTempURLs.removeAll()
     }
 
     private func applyVersionMode(_ target: EsperPhotoVersionMode) {
@@ -2082,6 +2109,7 @@ public struct AssetFullScreenViewer: View {
     @State private var isChromeVisible: Bool = true
     @State private var zoomScale: CGFloat = 1.0
     @State private var dragOffset: CGSize = .zero
+    @State private var infoSwipeOffsetY: CGFloat = 0
     @State private var isDraggingDown: Bool = false
 
     public init(
@@ -2196,6 +2224,10 @@ public struct AssetFullScreenViewer: View {
         redactionTarget != nil
     }
 
+    private var canSwipeUpForInfo: Bool {
+        report != nil && mediaURL != nil && !showDetailsSheet && !isRedactingPhoto
+    }
+
     private var shouldShowChrome: Bool {
         isChromeVisible && !isDraggingDown && zoomScale <= 1.02 && !isRedactingPhoto
     }
@@ -2215,6 +2247,7 @@ public struct AssetFullScreenViewer: View {
                         tileGrid: photoTileGrid,
                         showRedactionOverlay: showRedactionOverlay && !activeRedactedUiTiles.isEmpty,
                         isActive: true,
+                        canSwipeUpForInfo: canSwipeUpForInfo,
                         onSingleTap: {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 isChromeVisible.toggle()
@@ -2242,6 +2275,25 @@ public struct AssetFullScreenViewer: View {
                                     isDraggingDown = false
                                 }
                             }
+                        },
+                        onInfoSwipeChanged: { translationY in
+                            guard canSwipeUpForInfo else { return }
+                            infoSwipeOffsetY = CGFloat(
+                                EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: Double(translationY))
+                            )
+                        },
+                        onInfoSwipeEnded: { translationY, velocityY in
+                            let shouldOpen = canSwipeUpForInfo && EsperViewerVerticalGestureMath.shouldCommitOpenInfo(
+                                translationY: Double(translationY),
+                                velocityY: Double(velocityY)
+                            )
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                infoSwipeOffsetY = 0
+                            }
+                            if shouldOpen {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showDetailsSheet = true
+                            }
                         }
                     )
                     .ignoresSafeArea()
@@ -2251,6 +2303,7 @@ public struct AssetFullScreenViewer: View {
                             .aspectRatio(videoDisplayAspectRatio, contentMode: .fit)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         VideoDismissPanInstaller(
+                            canSwipeUpForInfo: canSwipeUpForInfo,
                             onDismissDragChanged: { translation in
                                 isDraggingDown = true
                                 dragOffset = CGSize(
@@ -2269,6 +2322,25 @@ public struct AssetFullScreenViewer: View {
                                         dragOffset = .zero
                                         isDraggingDown = false
                                     }
+                                }
+                            },
+                            onInfoSwipeChanged: { translationY in
+                                guard canSwipeUpForInfo else { return }
+                                infoSwipeOffsetY = CGFloat(
+                                    EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: Double(translationY))
+                                )
+                            },
+                            onInfoSwipeEnded: { translationY, velocityY in
+                                let shouldOpen = canSwipeUpForInfo && EsperViewerVerticalGestureMath.shouldCommitOpenInfo(
+                                    translationY: Double(translationY),
+                                    velocityY: Double(velocityY)
+                                )
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    infoSwipeOffsetY = 0
+                                }
+                                if shouldOpen {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    showDetailsSheet = true
                                 }
                             }
                         )
@@ -2293,7 +2365,7 @@ public struct AssetFullScreenViewer: View {
                 }
             }
             .scaleEffect(contentScale)
-            .offset(dragOffset)
+            .offset(CGSize(width: dragOffset.width, height: dragOffset.height + infoSwipeOffsetY))
             .allowsHitTesting(!isRedactingPhoto)
 
             // Chrome Overlay
@@ -2381,6 +2453,7 @@ public struct AssetFullScreenViewer: View {
         .onChange(of: versionMode) { _, newMode in
             guard hasVerifiedOriginal else { return }
             zoomScale = 1.0
+            infoSwipeOffsetY = 0
             applyStandaloneVersionMode(newMode)
         }
         .onReceive(NotificationCenter.default.publisher(for: .esperTMaxQueueUpgraded)) { _ in
@@ -2395,6 +2468,7 @@ public struct AssetFullScreenViewer: View {
         }
         .onChange(of: externalImportNonce) { _, _ in
             player?.pause()
+            infoSwipeOffsetY = 0
             showDetailsSheet = false
             redactionTarget = nil
             if showShareSheet {

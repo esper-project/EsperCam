@@ -1,19 +1,24 @@
 import SwiftUI
 import UIKit
 import EsperEditing
+import EsperStorage
 
 /// Native UIKit pinch-to-zoom (`1×–5×`), double-tap-to-zoom, single-tap chrome toggle,
-/// pixel-locked 8×8 redaction tile overlay, and downward-only drag-to-dismiss scroll view.
+/// pixel-locked 8×8 redaction tile overlay, downward drag-to-dismiss, and upward
+/// swipe-to-open-info scroll view.
 public struct ZoomablePhotoScrollView: UIViewRepresentable {
     public let image: UIImage
     public let redactedTiles: Set<Int>
     public let tileGrid: EsperRedactionTileGrid
     public let showRedactionOverlay: Bool
     public let isActive: Bool
+    public let canSwipeUpForInfo: Bool
     public let onSingleTap: () -> Void
     public let onZoomChanged: (CGFloat) -> Void
     public let onDismissDragChanged: (CGSize) -> Void
     public let onDismissDragEnded: (CGSize, CGFloat) -> Void
+    public let onInfoSwipeChanged: (CGFloat) -> Void
+    public let onInfoSwipeEnded: (CGFloat, CGFloat) -> Void
 
     public init(
         image: UIImage,
@@ -21,20 +26,26 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
         tileGrid: EsperRedactionTileGrid = .uniform,
         showRedactionOverlay: Bool = false,
         isActive: Bool = true,
+        canSwipeUpForInfo: Bool = true,
         onSingleTap: @escaping () -> Void = {},
         onZoomChanged: @escaping (CGFloat) -> Void = { _ in },
         onDismissDragChanged: @escaping (CGSize) -> Void = { _ in },
-        onDismissDragEnded: @escaping (CGSize, CGFloat) -> Void = { _, _ in }
+        onDismissDragEnded: @escaping (CGSize, CGFloat) -> Void = { _, _ in },
+        onInfoSwipeChanged: @escaping (CGFloat) -> Void = { _ in },
+        onInfoSwipeEnded: @escaping (CGFloat, CGFloat) -> Void = { _, _ in }
     ) {
         self.image = image
         self.redactedTiles = redactedTiles
         self.tileGrid = tileGrid
         self.showRedactionOverlay = showRedactionOverlay
         self.isActive = isActive
+        self.canSwipeUpForInfo = canSwipeUpForInfo
         self.onSingleTap = onSingleTap
         self.onZoomChanged = onZoomChanged
         self.onDismissDragChanged = onDismissDragChanged
         self.onDismissDragEnded = onDismissDragEnded
+        self.onInfoSwipeChanged = onInfoSwipeChanged
+        self.onInfoSwipeEnded = onInfoSwipeEnded
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -98,6 +109,7 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
         weak var scrollView: ZoomContainerScrollView?
         weak var dismissPan: UIPanGestureRecognizer?
         var lastReportedZoom: CGFloat = 1.0
+        private var verticalPanDirection: EsperVerticalPanDirection = .none
 
         init(parent: ZoomablePhotoScrollView) {
             self.parent = parent
@@ -146,16 +158,34 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
             let translation = gesture.translation(in: view)
             let velocity = gesture.velocity(in: view)
 
-            switch gesture.state {
-            case .began, .changed:
-                parent.onDismissDragChanged(CGSize(width: translation.x, height: translation.y))
-            case .ended, .cancelled, .failed:
-                parent.onDismissDragEnded(
-                    CGSize(width: translation.x, height: translation.y),
-                    velocity.y
-                )
-            default:
-                break
+            switch verticalPanDirection {
+            case .dismissDown:
+                switch gesture.state {
+                case .began, .changed:
+                    parent.onDismissDragChanged(CGSize(width: translation.x, height: translation.y))
+                case .ended, .cancelled, .failed:
+                    parent.onDismissDragEnded(
+                        CGSize(width: translation.x, height: translation.y),
+                        velocity.y
+                    )
+                    verticalPanDirection = .none
+                default:
+                    break
+                }
+            case .openInfoUp:
+                switch gesture.state {
+                case .began, .changed:
+                    parent.onInfoSwipeChanged(translation.y)
+                case .ended, .cancelled, .failed:
+                    parent.onInfoSwipeEnded(translation.y, velocity.y)
+                    verticalPanDirection = .none
+                default:
+                    break
+                }
+            case .none:
+                if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
+                    verticalPanDirection = .none
+                }
             }
         }
 
@@ -165,9 +195,19 @@ public struct ZoomablePhotoScrollView: UIViewRepresentable {
                   let scrollView else {
                 return true
             }
-            guard scrollView.zoomScale <= 1.01 else { return false }
+            guard scrollView.zoomScale <= 1.01 else {
+                verticalPanDirection = .none
+                return false
+            }
             let velocity = pan.velocity(in: scrollView)
-            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.15
+            let direction = EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: Double(velocity.x),
+                velocityY: Double(velocity.y),
+                canOpenInfo: parent.canSwipeUpForInfo,
+                verticalBiasRatio: 1.15
+            )
+            verticalPanDirection = direction
+            return direction != .none
         }
 
         public func gestureRecognizer(
@@ -424,18 +464,28 @@ final class RedactionTileOverlayUIView: UIView {
     }
 }
 
-/// Non-hit-blocking helper that installs a downward-only dismiss pan gesture onto its host superview,
-/// keeping `AVPlayerViewController` taps and the bottom 84 pt playback scrubber responsive.
+/// Non-hit-blocking helper that installs a direction-locked vertical pan gesture onto its host
+/// superview (dismiss down or open Esper Info up), keeping `AVPlayerViewController` taps and the
+/// bottom 84 pt playback scrubber responsive.
 public struct VideoDismissPanInstaller: UIViewRepresentable {
+    public let canSwipeUpForInfo: Bool
     public let onDismissDragChanged: (CGSize) -> Void
     public let onDismissDragEnded: (CGSize, CGFloat) -> Void
+    public let onInfoSwipeChanged: (CGFloat) -> Void
+    public let onInfoSwipeEnded: (CGFloat, CGFloat) -> Void
 
     public init(
+        canSwipeUpForInfo: Bool = true,
         onDismissDragChanged: @escaping (CGSize) -> Void,
-        onDismissDragEnded: @escaping (CGSize, CGFloat) -> Void
+        onDismissDragEnded: @escaping (CGSize, CGFloat) -> Void,
+        onInfoSwipeChanged: @escaping (CGFloat) -> Void = { _ in },
+        onInfoSwipeEnded: @escaping (CGFloat, CGFloat) -> Void = { _, _ in }
     ) {
+        self.canSwipeUpForInfo = canSwipeUpForInfo
         self.onDismissDragChanged = onDismissDragChanged
         self.onDismissDragEnded = onDismissDragEnded
+        self.onInfoSwipeChanged = onInfoSwipeChanged
+        self.onInfoSwipeEnded = onInfoSwipeEnded
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -481,6 +531,7 @@ public struct VideoDismissPanInstaller: UIViewRepresentable {
         var parent: VideoDismissPanInstaller
         private weak var hostView: UIView?
         private var panGesture: UIPanGestureRecognizer?
+        private var verticalPanDirection: EsperVerticalPanDirection = .none
 
         init(parent: VideoDismissPanInstaller) {
             self.parent = parent
@@ -510,29 +561,58 @@ public struct VideoDismissPanInstaller: UIViewRepresentable {
             guard let view = gesture.view else { return }
             let translation = gesture.translation(in: view)
             let velocity = gesture.velocity(in: view)
-            switch gesture.state {
-            case .began, .changed:
-                parent.onDismissDragChanged(CGSize(width: translation.x, height: translation.y))
-            case .ended, .cancelled, .failed:
-                parent.onDismissDragEnded(
-                    CGSize(width: translation.x, height: translation.y),
-                    velocity.y
-                )
-            default:
-                break
+            switch verticalPanDirection {
+            case .dismissDown:
+                switch gesture.state {
+                case .began, .changed:
+                    parent.onDismissDragChanged(CGSize(width: translation.x, height: translation.y))
+                case .ended, .cancelled, .failed:
+                    parent.onDismissDragEnded(
+                        CGSize(width: translation.x, height: translation.y),
+                        velocity.y
+                    )
+                    verticalPanDirection = .none
+                default:
+                    break
+                }
+            case .openInfoUp:
+                switch gesture.state {
+                case .began, .changed:
+                    parent.onInfoSwipeChanged(translation.y)
+                case .ended, .cancelled, .failed:
+                    parent.onInfoSwipeEnded(translation.y, velocity.y)
+                    verticalPanDirection = .none
+                default:
+                    break
+                }
+            case .none:
+                if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
+                    verticalPanDirection = .none
+                }
             }
         }
 
         public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else {
+                verticalPanDirection = .none
                 return false
             }
             let location = pan.location(in: view)
             // Leave the bottom 84 pt playback scrubber & transport controls untouched.
-            guard location.y < view.bounds.height - 84 else { return false }
+            guard location.y < view.bounds.height - 84 else {
+                verticalPanDirection = .none
+                return false
+            }
             let velocity = pan.velocity(in: view)
-            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.25
+            let direction = EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: Double(velocity.x),
+                velocityY: Double(velocity.y),
+                canOpenInfo: parent.canSwipeUpForInfo,
+                verticalBiasRatio: 1.25
+            )
+            verticalPanDirection = direction
+            return direction != .none
         }
 
         public func gestureRecognizer(

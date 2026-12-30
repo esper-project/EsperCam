@@ -122,3 +122,47 @@ public enum EsperMediaTypeHelper {
         isPhotoExtension(url.pathExtension)
     }
 }
+
+/// Direction-locked classification for single-finger vertical pan gestures in the media viewer.
+public enum EsperVerticalPanDirection: Equatable, Sendable {
+    case none
+    case dismissDown
+    case openInfoUp
+}
+
+/// Pure gesture math helpers for vertical viewer gestures (dismiss down vs open Esper Info up).
+public enum EsperViewerVerticalGestureMath {
+    public static func classifyVerticalPan(
+        velocityX: Double,
+        velocityY: Double,
+        canOpenInfo: Bool,
+        verticalBiasRatio: Double = 1.15
+    ) -> EsperVerticalPanDirection {
+        guard velocityX.isFinite, velocityY.isFinite else { return .none }
+        guard abs(velocityY) > abs(velocityX) * verticalBiasRatio else { return .none }
+        if velocityY > 0 {
+            return .dismissDown
+        }
+        if velocityY < 0 && canOpenInfo {
+            return .openInfoUp
+        }
+        return .none
+    }
+
+    public static func rubberBandUpwardOffset(
+        translationY: Double,
+        maxLift: Double = 44.0
+    ) -> Double {
+        guard translationY.isFinite, maxLift > 0, translationY < 0 else { return 0.0 }
+        let upwardDistance = -translationY
+        return -(upwardDistance * maxLift) / (upwardDistance + maxLift * 2.0)
+    }
+
+    public static func shouldCommitOpenInfo(
+        translationY: Double,
+        velocityY: Double
+    ) -> Bool {
+        guard translationY.isFinite, velocityY.isFinite else { return false }
+        return translationY < -65.0 || (translationY < -24.0 && velocityY < -500.0)
+    }
+}

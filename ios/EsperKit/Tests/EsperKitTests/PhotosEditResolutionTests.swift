@@ -122,13 +122,14 @@ final class PhotosEditResolutionTests: XCTestCase {
     // MARK: - EsperMediaTypeHelper Tests
 
     func testMediaTypeHelperPhotoExtensions() {
+        let tempDir = FileManager.default.temporaryDirectory
         for ext in ["jpg", "jpeg", "JPG", "heic", "HEIC", "heif", "png", "tif", "tiff", "webp", "dng"] {
             XCTAssertTrue(EsperMediaTypeHelper.isPhotoExtension(ext), "Expected \(ext) to be treated as photo")
-            XCTAssertTrue(EsperMediaTypeHelper.isPhotoURL(URL(fileURLWithPath: "/tmp/file.\(ext)")))
+            XCTAssertTrue(EsperMediaTypeHelper.isPhotoURL(tempDir.appendingPathComponent("file.\(ext)")))
         }
         for ext in ["mp4", "MP4", "mov", "m4v", "zip", "bin"] {
             XCTAssertFalse(EsperMediaTypeHelper.isPhotoExtension(ext), "Expected \(ext) not to be treated as photo")
-            XCTAssertFalse(EsperMediaTypeHelper.isPhotoURL(URL(fileURLWithPath: "/tmp/file.\(ext)")))
+            XCTAssertFalse(EsperMediaTypeHelper.isPhotoURL(tempDir.appendingPathComponent("file.\(ext)")))
         }
     }
 
@@ -174,5 +175,82 @@ final class PhotosEditResolutionTests: XCTestCase {
         XCTAssertTrue(state.hasVerifiedEsperOriginal)
         XCTAssertTrue(state.shouldShowTamperedEditWarning(for: .edited))
         XCTAssertFalse(state.shouldShowTamperedEditWarning(for: .original))
+    }
+
+    // MARK: - EsperViewerVerticalGestureMath Tests
+
+    func testClassifyVerticalPanDirections() {
+        XCTAssertEqual(
+            EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: 40,
+                velocityY: 300,
+                canOpenInfo: true
+            ),
+            .dismissDown
+        )
+        XCTAssertEqual(
+            EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: 40,
+                velocityY: -300,
+                canOpenInfo: true
+            ),
+            .openInfoUp
+        )
+        XCTAssertEqual(
+            EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: 40,
+                velocityY: -300,
+                canOpenInfo: false
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: 400,
+                velocityY: -120,
+                canOpenInfo: true
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: .nan,
+                velocityY: -300,
+                canOpenInfo: true
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            EsperViewerVerticalGestureMath.classifyVerticalPan(
+                velocityX: 0,
+                velocityY: -.infinity,
+                canOpenInfo: true
+            ),
+            .none
+        )
+    }
+
+    func testRubberBandUpwardOffsetBoundsAndMonotonicity() {
+        XCTAssertEqual(EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: 0), 0)
+        XCTAssertEqual(EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: 40), 0)
+        XCTAssertEqual(EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: .nan), 0)
+
+        let small = EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: -20, maxLift: 44)
+        let medium = EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: -120, maxLift: 44)
+        let huge = EsperViewerVerticalGestureMath.rubberBandUpwardOffset(translationY: -10_000, maxLift: 44)
+
+        XCTAssertLessThan(small, 0)
+        XCTAssertLessThan(medium, small)
+        XCTAssertLessThan(huge, medium)
+        XCTAssertGreaterThan(huge, -44.0)
+    }
+
+    func testShouldCommitOpenInfoThresholds() {
+        XCTAssertTrue(EsperViewerVerticalGestureMath.shouldCommitOpenInfo(translationY: -70, velocityY: -100))
+        XCTAssertTrue(EsperViewerVerticalGestureMath.shouldCommitOpenInfo(translationY: -30, velocityY: -600))
+        XCTAssertFalse(EsperViewerVerticalGestureMath.shouldCommitOpenInfo(translationY: -18, velocityY: -200))
+        XCTAssertFalse(EsperViewerVerticalGestureMath.shouldCommitOpenInfo(translationY: -20, velocityY: -800))
+        XCTAssertFalse(EsperViewerVerticalGestureMath.shouldCommitOpenInfo(translationY: 80, velocityY: 500))
+        XCTAssertFalse(EsperViewerVerticalGestureMath.shouldCommitOpenInfo(translationY: .nan, velocityY: -800))
     }
 }
