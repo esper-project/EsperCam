@@ -29,26 +29,26 @@ authors = ["The EsperCam Authors"]
 repository = "https://github.com/esper-project/EsperCam"
 
 [workspace.dependencies]
-sha2 = "0.10"
-hmac = "0.12"
-ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-p384 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.11"
+hmac = "0.13"
+ed25519-dalek = { version = "3.0", features = ["rand_core", "zeroize"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.14", features = ["ecdsa"] }
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 rsa = { version = "0.9", features = ["sha2"] }
-signature = "2.2"
-const-oid = "0.9"
-der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
-spki = "0.7"
-x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+signature = "3.0"
+const-oid = "0.10"
+der = { version = "0.8", features = ["alloc", "derive", "oid", "pem"] }
+spki = "0.8"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 minicbor = { version = "2.3", features = ["derive", "std"] }
 zeroize = { version = "1.8", features = ["derive"] }
-rand_core = "0.6"
+rand_core = "0.10"
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-thiserror = "1.0"
+thiserror = "2.0"
 libm = "0.2"
 proptest = "1.5"
 
