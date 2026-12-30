@@ -1,11 +1,12 @@
 # EsperCam
 
 [![CI](https://github.com/esper-project/EsperCam/actions/workflows/ci.yml/badge.svg)](https://github.com/esper-project/EsperCam/actions/workflows/ci.yml)
+[![TestFlight](https://img.shields.io/badge/iOS-TestFlight%20Beta-0ea5e9.svg)](https://testflight.apple.com/join/eckFAXVz)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Swift](https://img.shields.io/badge/swift-5.9%2B-blue.svg)](https://swift.org)
 [![Live Demo](https://img.shields.io/badge/demo-live%20browser%20verifier-22c55e.svg)](https://esper-project.github.io/EsperCam/)
 
-**[Try the interactive showcase & offline browser verifier →](https://esper-project.github.io/EsperCam/)** *(runs real `esper-verify` & `esper-redact` in WebAssembly — no install required)*
+**[Join the public iOS TestFlight beta (iPhone, iOS 17+) →](https://testflight.apple.com/join/eckFAXVz)** &middot; **[Try the interactive showcase & offline browser verifier →](https://esper-project.github.io/EsperCam/)** *(runs real `esper-verify` & `esper-redact` in WebAssembly — no install required)*
 
 **EsperCam** is an open-source camera app and offline verifier that cryptographically proves a photo or video was captured by a real camera—not AI-generated, tampered with, or photographed off a screen. It also enables redaction of sensitive regions of a signed photo (such as faces or license plates) while keeping a verifiable proof that the rest of the image is untouched.
 
@@ -28,7 +29,7 @@ Under the hood, EsperCam (`Esper v1`, Rust + Swift) signs `.jpg` and fragmented 
 | Layer 1 physical telemetry (`esper-l1-v1`) | Implemented | Deterministic `f64` Rear MultiCam epigeometry & Front TrueDepth 3D RANSAC; replayed offline on 84 `iPhone 15` `EsperLab` bundles ([ADR-012](./docs/adr/ADR-012-stage3-holistic-l1-v1.md)) |
 | Standalone verifier & CLI (`esper-verify`, `esper-cli`) | Implemented | Tested against golden session + 26 negative tamper vectors (`test-vectors/v1/`) |
 | Browser showcase & WASM verifier (`esper-wasm`, `web/`) | Implemented | Static GitHub Pages showcase & client-side WebAssembly verifier/redactor ([live demo](https://esper-project.github.io/EsperCam/)) |
-| iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Bridged via UniFFI (`EsperCore.xcframework`); Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)); in-app editing & redaction are photo-only in `0.1.0` |
+| iOS SDK & capture apps (`EsperKit`, `EsperCam`, `EsperLab`) | Implemented | Public iOS TestFlight beta (`iPhone`, `iOS 17.0+`) and Xcode source builds bridged via UniFFI (`EsperCore.xcframework`); live 3D guidance, lossless Esper Photos album saving, Apple Photos edit detection (`Edited` / `Esper Original` toggle), inline exact-MCU JPEG photo redaction (photo-only in `0.1.0`), plain-English & researcher seal details, smart `.zip` sharing, and Files / Open-In verification; Suite `0x0002` verified on physical `iPhone 15` / `iOS 26+` ([ADR-013](./docs/adr/ADR-013-pqc-hybrid-activation-and-transport.md)) |
 | Apple App Attest root chain & nonce binding (`esper-attest`) | Implemented | Pure-Rust 9-step X.509 chain check against pinned Apple App Attestation Root CA (`secp384r1`), strict DER OID `1.2.840.113635.100.8.2` nonce + `ESPER-v1-DSK-BIND` binding, `credentialId`/COSE P-256 check, `signCount == 0`, `AT` flag, archival `credCert.notBefore` validity, and hashed `rpIdHash` pinning ([ADR-014](./docs/adr/ADR-014-apple-app-attest-chain-and-appid-pinning.md)); verified on physical `iPhone 15` (`iOS 26+`) Debug & Release; automated CI runs offline test PKI |
 | RFC 3161 TSA verification (`esper-attest`) | Implemented | Pure-Rust offline CMS `SignedData`, RFC 5816 `ESSCertIDv2`, X.509 chain verification against bundled public TSA roots (`--tsa-root` for custom anchors), `Final_Chain_Hash` `MessageImprint` binding, and RFC 9881/9882 `ML-DSA-44`/`65`/`87` support (`verified_offline`, `tsa_pq_protected`); Profile 2 Roughtime remains unimplemented |
 | Profile 2 Blind CA & OHTTP (`services/blind-ca`, `esper-net`) | Scaffold only | Placeholder crates; RFC 9474 issuance endpoints and OHTTP (`RFC 9458`) transport not implemented |

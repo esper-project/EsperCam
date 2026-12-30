@@ -9,7 +9,7 @@
     name="description"
     content="Open-source iOS camera app that seals hardware signatures, 3D scene depth, and offline timestamps inside standard JPEG and MP4 files—even after selective redaction."
   />
-  <link rel="stylesheet" href="./styles.css?v=9" />
+  <link rel="stylesheet" href="./styles.css?v=10" />
 </head>
 <body>
   <header class="topbar">
@@ -49,8 +49,9 @@
           </p>
 
           <div class="hero-cta">
-            <a href="#walkthrough" class="btn btn-primary">See the four demos &#8595;</a>
-            <a href="#verify-file" class="btn btn-secondary">Try to break one</a>
+            <a href="https://testflight.apple.com/join/eckFAXVz" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Join iOS TestFlight &#8599;</a>
+            <a href="#walkthrough" class="btn btn-secondary">See the four demos &#8595;</a>
+            <a href="#verify-file" class="btn btn-ghost">Try to break one</a>
           </div>
 
           <dl class="hero-specs">
@@ -749,18 +750,24 @@
           <p class="eyebrow">Engineering Status</p>
           <h2>Experimental. Open source. Built in public.</h2>
           <p>
-            It runs on real iPhones through Xcode builds. No TestFlight yet, and no third-party audit yet.
+            Available now on iPhone via public TestFlight (iOS 17+) or Xcode source builds. Still pre-audit&mdash;no independent third-party security audit yet.
           </p>
-          <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">
-            Explore Rust &amp; Swift repo &#8599;
-          </a>
+          <div class="status-actions">
+            <a href="https://testflight.apple.com/join/eckFAXVz" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+              Join iOS TestFlight &#8599;
+            </a>
+            <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">
+              Explore Rust &amp; Swift repo &#8599;
+            </a>
+          </div>
         </div>
 
         <div class="status-columns">
           <div class="status-track">
             <h3>Working Today</h3>
             <ul class="track-list shipped">
-              <li>Native iOS camera &amp; live 3D guidance</li>
+              <li>Public iOS TestFlight beta (iPhone, iOS 17+)</li>
+              <li>Native iOS camera, inline redaction &amp; live 3D guidance</li>
               <li>Apple App Attest X.509 &amp; Secure Enclave seals</li>
               <li>Hybrid <code>P-256 + ML-DSA-65</code> seals</li>
               <li>Lossless JPEG block &amp; seed-tree wiping</li>
@@ -772,9 +779,9 @@
           <div class="status-track">
             <h3>Next Before Release</h3>
             <ul class="track-list upcoming">
-              <li>Public iOS TestFlight distribution</li>
               <li>Independent cryptographic audit</li>
               <li>Selective <code>.mp4</code> video redaction</li>
+              <li>3D physical telemetry for video mode</li>
             </ul>
           </div>
         </div>
@@ -789,6 +796,7 @@
         <span><strong>EsperCam</strong> &middot; <a href="https://github.com/esper-project/EsperCam/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a></span>
       </div>
       <div class="footer-links">
+        <a href="https://testflight.apple.com/join/eckFAXVz" target="_blank" rel="noopener noreferrer">TestFlight</a>
         <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/esper-project/EsperCam/blob/main/ios/README.md" target="_blank" rel="noopener noreferrer">Build iOS App</a>
         <a href="https://github.com/esper-project/EsperCam/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
