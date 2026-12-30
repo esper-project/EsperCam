@@ -844,6 +844,144 @@ function findTileAtPoint(nx, ny) {
   return null;
 }
 
+function isZipBytes(bytes) {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05)
+  );
+}
+
+async function decompressDeflateRawBounded(compressed, maxBytes) {
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("This browser cannot decompress DEFLATE ZIPs. Unzip the file first and drop the .jpg or .mp4.");
+  }
+  const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error("Uncompressed ZIP media exceeds the 50 MB limit.");
+    }
+    chunks.push(value);
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function extractMediaFromZip(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const minEocdOffset = Math.max(0, bytes.length - 65557);
+  let eocdOffset = -1;
+
+  for (let i = bytes.length - 22; i >= minEocdOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("This ZIP file is damaged or not a standard archive.");
+  }
+
+  const entryCount = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (entryCount > 256 || cdOffset + cdSize > eocdOffset) {
+    throw new Error("This ZIP directory is invalid or too large.");
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  const mediaEntries = [];
+  let pos = cdOffset;
+
+  for (let i = 0; i < entryCount; i++) {
+    if (pos + 46 > eocdOffset || view.getUint32(pos, true) !== 0x02014b50) {
+      throw new Error("This ZIP directory is malformed.");
+    }
+    const flags = view.getUint16(pos + 8, true);
+    const method = view.getUint16(pos + 10, true);
+    const compSize = view.getUint32(pos + 20, true);
+    const uncompSize = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localOffset = view.getUint32(pos + 42, true);
+
+    const nameStart = pos + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > eocdOffset) {
+      throw new Error("This ZIP entry name is truncated.");
+    }
+    const rawName = decoder.decode(bytes.subarray(nameStart, nameEnd));
+    pos = nameEnd + extraLen + commentLen;
+
+    if (rawName.endsWith("/") || rawName.startsWith("__MACOSX/") || rawName.includes("/__MACOSX/")) {
+      continue;
+    }
+    const basename = rawName.split(/[\\/]/).pop() || "";
+    if (!basename || basename.startsWith("._")) {
+      continue;
+    }
+    const lower = basename.toLowerCase();
+    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".mp4")) {
+      mediaEntries.push({ basename, flags, method, compSize, uncompSize, localOffset });
+    }
+  }
+
+  if (mediaEntries.length === 0) {
+    throw new Error("No .jpg or .mp4 found inside this ZIP.");
+  }
+  if (mediaEntries.length > 1) {
+    throw new Error("ZIP contains multiple media files. Drop one Esper photo or video per ZIP.");
+  }
+
+  const entry = mediaEntries[0];
+  if ((entry.flags & 0x0001) !== 0) {
+    throw new Error("Encrypted ZIP files are not supported.");
+  }
+  if (entry.uncompSize > MAX_UPLOAD_BYTES || entry.compSize > MAX_UPLOAD_BYTES) {
+    throw new Error("Uncompressed ZIP media exceeds the 50 MB limit.");
+  }
+  if (entry.localOffset + 30 > bytes.length || view.getUint32(entry.localOffset, true) !== 0x04034b50) {
+    throw new Error("This ZIP file header is damaged.");
+  }
+
+  const lfhNameLen = view.getUint16(entry.localOffset + 26, true);
+  const lfhExtraLen = view.getUint16(entry.localOffset + 28, true);
+  const dataStart = entry.localOffset + 30 + lfhNameLen + lfhExtraLen;
+  const dataEnd = dataStart + entry.compSize;
+  if (dataEnd > bytes.length) {
+    throw new Error("This ZIP payload is truncated.");
+  }
+
+  let mediaBytes;
+  if (entry.method === 0) {
+    mediaBytes = bytes.slice(dataStart, dataEnd);
+  } else if (entry.method === 8) {
+    mediaBytes = await decompressDeflateRawBounded(bytes.subarray(dataStart, dataEnd), MAX_UPLOAD_BYTES);
+  } else {
+    throw new Error("Unsupported ZIP compression method. Unzip the file first and drop the .jpg or .mp4.");
+  }
+
+  return { name: entry.basename, bytes: mediaBytes };
+}
+
 function renderCustomFileReport() {
   if (!state.wasmReady || !state.customBytes) {
     return;
@@ -1115,13 +1253,54 @@ function bindEvents() {
       el.customVerdictBanner.className = "verdict-bar warning";
       el.customVerdictCode.textContent = "SIZE LIMIT";
       el.customVerdictBadge.textContent = "File Too Large";
-      el.customVerdictHeadline.textContent = "Select a JPEG or MP4 file under 50 MB.";
+      el.customVerdictHeadline.textContent = "Select a JPEG, MP4, or ZIP file under 50 MB.";
       return;
     }
 
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    state.customFileName = file.name;
-    state.customFileSize = file.size;
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
+    let bytes = rawBytes;
+    let displayName = file.name;
+    let displaySize = file.size;
+
+    if (isZipBytes(rawBytes) || file.name.toLowerCase().endsWith(".zip")) {
+      try {
+        const extracted = await extractMediaFromZip(rawBytes);
+        bytes = extracted.bytes;
+        displayName = extracted.name;
+        displaySize = extracted.bytes.length;
+      } catch (err) {
+        (revealTimers.get(el.customPanel) || []).forEach(clearTimeout);
+        el.customPanel.classList.remove("hidden");
+        el.customFileName.textContent = file.name;
+        el.customFileMeta.textContent =
+          file.size >= 1024 * 1024
+            ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+            : `${(file.size / 1024).toFixed(1)} KB`;
+        el.customTiming.textContent = "—";
+        el.customPreviewImg.classList.add("hidden");
+        el.customPreviewPlaceholder.classList.add("hidden");
+        el.customVerdictBanner.className = "verdict-bar warning";
+        el.customVerdictCode.textContent = "ZIP ERROR";
+        el.customVerdictBadge.textContent = "Could Not Open ZIP";
+        el.customVerdictHeadline.textContent =
+          err instanceof Error ? err.message : "Could not extract media from this ZIP file.";
+        for (const row of [el.customItemIntegrity, el.customItemPhysical, el.customItemTimestamp, el.customItemCrypto]) {
+          row.className = "check-row muted";
+          const val = row.querySelector(".check-val");
+          if (val) {
+            val.textContent = "—";
+          }
+        }
+        el.customRawJson.textContent = "{}";
+        state.customBytes = null;
+        state.customFileName = null;
+        state.customFileSize = 0;
+        return;
+      }
+    }
+
+    state.customFileName = displayName;
+    state.customFileSize = displaySize;
     state.customBytes = bytes;
 
     const prevPreviewUrl = el.customPreviewImg.dataset.objectUrl;

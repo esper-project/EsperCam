@@ -9,7 +9,7 @@
     name="description"
     content="Open-source iOS camera app that seals hardware signatures, 3D scene depth, and offline timestamps inside standard JPEG and MP4 files—even after selective redaction."
   />
-  <link rel="stylesheet" href="./styles.css?v=10" />
+  <link rel="stylesheet" href="./styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -19,8 +19,8 @@
         <span class="brand-name">EsperCam</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
+        <a href="#verify-file">Verify a File</a>
         <a href="#walkthrough">Live Proof</a>
-        <a href="#verify-file">Break-It Test</a>
         <a href="#applications">Use Cases</a>
         <a href="#status">Status</a>
         <a href="https://github.com/esper-project/EsperCam" target="_blank" rel="noopener noreferrer" class="nav-github">
@@ -30,8 +30,8 @@
       </nav>
     </div>
     <nav class="mobile-jump" aria-label="Sections">
+      <a href="#verify-file">Verify a File</a>
       <a href="#walkthrough">Live Proof</a>
-      <a href="#verify-file">Break-It Test</a>
       <a href="#applications">Use Cases</a>
       <a href="#status">Status</a>
     </nav>
@@ -50,8 +50,8 @@
 
           <div class="hero-cta">
             <a href="https://testflight.apple.com/join/eckFAXVz" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Join iOS TestFlight &#8599;</a>
-            <a href="#walkthrough" class="btn btn-secondary">See the four demos &#8595;</a>
-            <a href="#verify-file" class="btn btn-ghost">Try to break one</a>
+            <a href="#verify-file" class="btn btn-secondary">Verify a file &#8595;</a>
+            <a href="#walkthrough" class="btn btn-ghost">See the four demos</a>
           </div>
 
           <dl class="hero-specs">
@@ -164,6 +164,130 @@
                 </div>
                 <div class="iphone-home-bar" aria-hidden="true"></div>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Offline Browser Verifier & Tamper Challenge -->
+    <section id="verify-file" class="verify-own-section">
+      <div class="container">
+        <div class="verify-own-grid">
+          <div class="verify-own-copy">
+            <p class="eyebrow">Offline Verifier &middot; Nothing Uploaded</p>
+            <h2>Verify a photo or video.</h2>
+            <p class="verify-own-lead">
+              Drop a <code>.jpg</code>, <code>.mp4</code>, or <code>.zip</code> from EsperCam.
+            </p>
+
+            <div class="tamper-challenge">
+              <p class="tamper-label">Or try to break a sample</p>
+              <ol class="tamper-steps">
+                <li>
+                  <strong>01 &middot; Download</strong> a sample below, or your redacted copy from 02.
+                </li>
+                <li>
+                  <strong>02 &middot; Edit it</strong> in any app. One pixel is enough. Or leave it alone.
+                </li>
+                <li>
+                  <strong>03 &middot; Drop it here.</strong>
+                </li>
+              </ol>
+
+              <div class="sample-grab-row">
+                <a href="./samples/original.jpg" download="espercam-original.jpg" class="btn btn-secondary btn-sm">
+                  &#8595; Original Sealed .jpg
+                </a>
+                <button type="button" id="btn-grab-redacted" class="btn btn-secondary btn-sm">
+                  &#8595; Redacted .jpg
+                </button>
+              </div>
+            </div>
+
+            <label class="dev-toggle">
+              <input type="checkbox" id="chk-allow-test-roots" />
+              <span>Accept dev / sandbox signing keys</span>
+            </label>
+          </div>
+
+          <div class="verify-own-target">
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop or browse a JPEG, MP4, or ZIP file to verify offline">
+              <input id="file-input" type="file" accept=".jpg,.jpeg,.mp4,.zip,image/jpeg,video/mp4,application/zip" hidden />
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                  <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 17V18.5C4 19.6 4.9 20.5 6 20.5H18C19.1 20.5 20 19.6 20 18.5V17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="dropzone-text">
+                <strong>Drop a <code>.jpg</code>, <code>.mp4</code>, or <code>.zip</code></strong>
+                <span>Checked on your device. Nothing is uploaded.</span>
+              </div>
+              <span class="btn btn-primary btn-sm">Choose file</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Expandable Custom File Report -->
+        <div id="custom-result-panel" class="custom-result hidden">
+          <div class="custom-result-topbar">
+            <div class="custom-file-id">
+              <strong id="custom-file-name">photo.jpg</strong>
+              <span id="custom-file-meta">0 KB</span>
+            </div>
+            <div class="custom-result-actions">
+              <span id="custom-verify-timing" class="timing-readout">&mdash;</span>
+              <button type="button" id="btn-clear-custom" class="btn btn-ghost btn-sm">Close</button>
+            </div>
+          </div>
+
+          <div class="custom-result-body">
+            <div id="custom-preview-wrap" class="custom-preview-box">
+              <img id="custom-preview-img" alt="Uploaded file preview" />
+              <div id="custom-preview-placeholder" class="custom-mp4-badge hidden">MP4 Media Stream</div>
+            </div>
+
+            <div class="custom-telemetry">
+              <div id="custom-verdict-banner" class="verdict-bar neutral">
+                <div class="verdict-heading-row">
+                  <strong id="custom-verdict-badge" class="verdict-title">&mdash;</strong>
+                  <span id="custom-verdict-code" class="verdict-code">&mdash;</span>
+                </div>
+                <p id="custom-verdict-headline" class="verdict-desc">&mdash;</p>
+              </div>
+
+              <div class="checks-list">
+                <div id="custom-item-integrity" class="check-row">
+                  <span class="check-name">Pixels</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+                <div id="custom-item-physical" class="check-row">
+                  <span class="check-name">3D Depth</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+                <div id="custom-item-timestamp" class="check-row">
+                  <span class="check-name">Capture Time</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+                <div id="custom-item-crypto" class="check-row">
+                  <span class="check-name">Shutter Seal</span>
+                  <span class="check-val-wrap">
+                    <strong class="check-val">&mdash;</strong>
+                  </span>
+                </div>
+              </div>
+
+              <details class="json-drawer">
+                <summary>View raw verifier JSON</summary>
+                <pre id="custom-raw-json">{}</pre>
+              </details>
             </div>
           </div>
         </div>
@@ -553,123 +677,6 @@
       </div>
     </section>
 
-    <!-- Round-Trip Tamper & Verification Lab -->
-    <section id="verify-file" class="verify-own-section">
-      <div class="container">
-        <div class="verify-own-grid">
-          <div class="verify-own-copy">
-            <p class="eyebrow">Runs Locally &middot; Nothing Uploaded</p>
-            <h2>Try to break a sealed <code>.jpg</code>.</h2>
-            <ol class="tamper-steps">
-              <li>
-                <strong>01 &middot; Download</strong> a sample, or your redacted copy from 02.
-              </li>
-              <li>
-                <strong>02 &middot; Edit it</strong> in any app. One pixel is enough. Or leave it alone.
-              </li>
-              <li>
-                <strong>03 &middot; Drop it here.</strong>
-              </li>
-            </ol>
-
-            <div class="sample-grab-row">
-              <a href="./samples/original.jpg" download="espercam-original.jpg" class="btn btn-secondary btn-sm">
-                &#8595; Original Sealed .jpg
-              </a>
-              <button type="button" id="btn-grab-redacted" class="btn btn-secondary btn-sm">
-                &#8595; Redacted .jpg
-              </button>
-            </div>
-
-            <label class="dev-toggle">
-              <input type="checkbox" id="chk-allow-test-roots" />
-              <span>Accept dev / sandbox signing keys</span>
-            </label>
-          </div>
-
-          <div class="verify-own-target">
-            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop or browse a JPEG or MP4 file to verify offline">
-              <input id="file-input" type="file" accept=".jpg,.jpeg,.mp4,image/jpeg,video/mp4" hidden />
-              <div class="dropzone-icon" aria-hidden="true">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-                  <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                  <path d="M4 17V18.5C4 19.6 4.9 20.5 6 20.5H18C19.1 20.5 20 19.6 20 18.5V17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                </svg>
-              </div>
-              <div class="dropzone-text">
-                <strong>Drop a <code>.jpg</code> or <code>.mp4</code></strong>
-                <span>Checked on your device. Nothing is uploaded.</span>
-              </div>
-              <span class="btn btn-primary btn-sm">Choose file</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Expandable Custom File Report -->
-        <div id="custom-result-panel" class="custom-result hidden">
-          <div class="custom-result-topbar">
-            <div class="custom-file-id">
-              <strong id="custom-file-name">photo.jpg</strong>
-              <span id="custom-file-meta">0 KB</span>
-            </div>
-            <div class="custom-result-actions">
-              <span id="custom-verify-timing" class="timing-readout">&mdash;</span>
-              <button type="button" id="btn-clear-custom" class="btn btn-ghost btn-sm">Close</button>
-            </div>
-          </div>
-
-          <div class="custom-result-body">
-            <div id="custom-preview-wrap" class="custom-preview-box">
-              <img id="custom-preview-img" alt="Uploaded file preview" />
-              <div id="custom-preview-placeholder" class="custom-mp4-badge hidden">MP4 Media Stream</div>
-            </div>
-
-            <div class="custom-telemetry">
-              <div id="custom-verdict-banner" class="verdict-bar neutral">
-                <div class="verdict-heading-row">
-                  <strong id="custom-verdict-badge" class="verdict-title">&mdash;</strong>
-                  <span id="custom-verdict-code" class="verdict-code">&mdash;</span>
-                </div>
-                <p id="custom-verdict-headline" class="verdict-desc">&mdash;</p>
-              </div>
-
-              <div class="checks-list">
-                <div id="custom-item-integrity" class="check-row">
-                  <span class="check-name">Pixels</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-                <div id="custom-item-physical" class="check-row">
-                  <span class="check-name">3D Depth</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-                <div id="custom-item-timestamp" class="check-row">
-                  <span class="check-name">Capture Time</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-                <div id="custom-item-crypto" class="check-row">
-                  <span class="check-name">Shutter Seal</span>
-                  <span class="check-val-wrap">
-                    <strong class="check-val">&mdash;</strong>
-                  </span>
-                </div>
-              </div>
-
-              <details class="json-drawer">
-                <summary>View raw verifier JSON</summary>
-                <pre id="custom-raw-json">{}</pre>
-              </details>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- Where It Matters: Real Documentary Photography & Clean Portable File Ledger -->
     <section id="applications" class="usecases-section">
       <div class="container">
@@ -817,6 +824,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js?v=9"></script>
+  <script type="module" src="./app.js?v=10"></script>
 </body>
 </html>
