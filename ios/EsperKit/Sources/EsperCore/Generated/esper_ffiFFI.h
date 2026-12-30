@@ -50,9 +50,9 @@ typedef void (*UniffiRustFutureContinuationCallback)(uint64_t, int8_t
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_FREE
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_FREE
-typedef void (*UniffiForeignFutureFree)(uint64_t
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK
+typedef void (*UniffiForeignFutureDroppedCallback)(uint64_t
     );
 
 #endif
@@ -62,192 +62,184 @@ typedef void (*UniffiCallbackInterfaceFree)(uint64_t
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE
-typedef struct UniffiForeignFuture {
-    uint64_t handle;
-    UniffiForeignFutureFree _Nonnull free;
-} UniffiForeignFuture;
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLONE
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLONE
+typedef uint64_t (*UniffiCallbackInterfaceClone)(uint64_t
+    );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U8
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U8
-typedef struct UniffiForeignFutureStructU8 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK_STRUCT
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK_STRUCT
+typedef struct UniffiForeignFutureDroppedCallbackStruct {
+    uint64_t handle;
+    UniffiForeignFutureDroppedCallback _Nonnull free;
+} UniffiForeignFutureDroppedCallbackStruct;
+
+#endif
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U8
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U8
+typedef struct UniffiForeignFutureResultU8 {
     uint8_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU8;
+} UniffiForeignFutureResultU8;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U8
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U8
-typedef void (*UniffiForeignFutureCompleteU8)(uint64_t, UniffiForeignFutureStructU8
+typedef void (*UniffiForeignFutureCompleteU8)(uint64_t, UniffiForeignFutureResultU8
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I8
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I8
-typedef struct UniffiForeignFutureStructI8 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I8
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I8
+typedef struct UniffiForeignFutureResultI8 {
     int8_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI8;
+} UniffiForeignFutureResultI8;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I8
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I8
-typedef void (*UniffiForeignFutureCompleteI8)(uint64_t, UniffiForeignFutureStructI8
+typedef void (*UniffiForeignFutureCompleteI8)(uint64_t, UniffiForeignFutureResultI8
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U16
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U16
-typedef struct UniffiForeignFutureStructU16 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U16
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U16
+typedef struct UniffiForeignFutureResultU16 {
     uint16_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU16;
+} UniffiForeignFutureResultU16;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U16
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U16
-typedef void (*UniffiForeignFutureCompleteU16)(uint64_t, UniffiForeignFutureStructU16
+typedef void (*UniffiForeignFutureCompleteU16)(uint64_t, UniffiForeignFutureResultU16
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I16
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I16
-typedef struct UniffiForeignFutureStructI16 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I16
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I16
+typedef struct UniffiForeignFutureResultI16 {
     int16_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI16;
+} UniffiForeignFutureResultI16;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I16
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I16
-typedef void (*UniffiForeignFutureCompleteI16)(uint64_t, UniffiForeignFutureStructI16
+typedef void (*UniffiForeignFutureCompleteI16)(uint64_t, UniffiForeignFutureResultI16
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U32
-typedef struct UniffiForeignFutureStructU32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U32
+typedef struct UniffiForeignFutureResultU32 {
     uint32_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU32;
+} UniffiForeignFutureResultU32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U32
-typedef void (*UniffiForeignFutureCompleteU32)(uint64_t, UniffiForeignFutureStructU32
+typedef void (*UniffiForeignFutureCompleteU32)(uint64_t, UniffiForeignFutureResultU32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I32
-typedef struct UniffiForeignFutureStructI32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I32
+typedef struct UniffiForeignFutureResultI32 {
     int32_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI32;
+} UniffiForeignFutureResultI32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I32
-typedef void (*UniffiForeignFutureCompleteI32)(uint64_t, UniffiForeignFutureStructI32
+typedef void (*UniffiForeignFutureCompleteI32)(uint64_t, UniffiForeignFutureResultI32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U64
-typedef struct UniffiForeignFutureStructU64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U64
+typedef struct UniffiForeignFutureResultU64 {
     uint64_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU64;
+} UniffiForeignFutureResultU64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U64
-typedef void (*UniffiForeignFutureCompleteU64)(uint64_t, UniffiForeignFutureStructU64
+typedef void (*UniffiForeignFutureCompleteU64)(uint64_t, UniffiForeignFutureResultU64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I64
-typedef struct UniffiForeignFutureStructI64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I64
+typedef struct UniffiForeignFutureResultI64 {
     int64_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI64;
+} UniffiForeignFutureResultI64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I64
-typedef void (*UniffiForeignFutureCompleteI64)(uint64_t, UniffiForeignFutureStructI64
+typedef void (*UniffiForeignFutureCompleteI64)(uint64_t, UniffiForeignFutureResultI64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F32
-typedef struct UniffiForeignFutureStructF32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F32
+typedef struct UniffiForeignFutureResultF32 {
     float returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructF32;
+} UniffiForeignFutureResultF32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F32
-typedef void (*UniffiForeignFutureCompleteF32)(uint64_t, UniffiForeignFutureStructF32
+typedef void (*UniffiForeignFutureCompleteF32)(uint64_t, UniffiForeignFutureResultF32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F64
-typedef struct UniffiForeignFutureStructF64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F64
+typedef struct UniffiForeignFutureResultF64 {
     double returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructF64;
+} UniffiForeignFutureResultF64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F64
-typedef void (*UniffiForeignFutureCompleteF64)(uint64_t, UniffiForeignFutureStructF64
+typedef void (*UniffiForeignFutureCompleteF64)(uint64_t, UniffiForeignFutureResultF64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_POINTER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_POINTER
-typedef struct UniffiForeignFutureStructPointer {
-    void*_Nonnull returnValue;
-    RustCallStatus callStatus;
-} UniffiForeignFutureStructPointer;
-
-#endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_POINTER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_POINTER
-typedef void (*UniffiForeignFutureCompletePointer)(uint64_t, UniffiForeignFutureStructPointer
-    );
-
-#endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_RUST_BUFFER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_RUST_BUFFER
-typedef struct UniffiForeignFutureStructRustBuffer {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_RUST_BUFFER
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_RUST_BUFFER
+typedef struct UniffiForeignFutureResultRustBuffer {
     RustBuffer returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructRustBuffer;
+} UniffiForeignFutureResultRustBuffer;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_RUST_BUFFER
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_RUST_BUFFER
-typedef void (*UniffiForeignFutureCompleteRustBuffer)(uint64_t, UniffiForeignFutureStructRustBuffer
+typedef void (*UniffiForeignFutureCompleteRustBuffer)(uint64_t, UniffiForeignFutureResultRustBuffer
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_VOID
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_VOID
-typedef struct UniffiForeignFutureStructVoid {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_VOID
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_VOID
+typedef struct UniffiForeignFutureResultVoid {
     RustCallStatus callStatus;
-} UniffiForeignFutureStructVoid;
+} UniffiForeignFutureResultVoid;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_VOID
-typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStructVoid
+typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureResultVoid
     );
 
 #endif
@@ -303,179 +295,182 @@ typedef void (*UniffiCallbackInterfaceSegmentReencoderMethod0)(uint64_t, RustBuf
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FRAME_DECODER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FRAME_DECODER
 typedef struct UniffiVTableCallbackInterfaceFrameDecoder {
-    UniffiCallbackInterfaceFrameDecoderMethod0 _Nonnull decodeSegment;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceFrameDecoderMethod0 _Nonnull decodeSegment;
 } UniffiVTableCallbackInterfaceFrameDecoder;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HARDWARE_SIGNER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HARDWARE_SIGNER
 typedef struct UniffiVTableCallbackInterfaceHardwareSigner {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceHardwareSignerMethod0 _Nonnull publicKeys;
     UniffiCallbackInterfaceHardwareSignerMethod1 _Nonnull signerCertificate;
     UniffiCallbackInterfaceHardwareSignerMethod2 _Nonnull signP256;
     UniffiCallbackInterfaceHardwareSignerMethod3 _Nonnull signMldsa65;
     UniffiCallbackInterfaceHardwareSignerMethod4 _Nonnull destroy;
-    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceHardwareSigner;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SEGMENT_REENCODER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SEGMENT_REENCODER
 typedef struct UniffiVTableCallbackInterfaceSegmentReencoder {
-    UniffiCallbackInterfaceSegmentReencoderMethod0 _Nonnull reencode;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceSegmentReencoderMethod0 _Nonnull reencode;
 } UniffiVTableCallbackInterfaceSegmentReencoder;
 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_CAPTURESESSION
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_CAPTURESESSION
-void*_Nonnull uniffi_esper_ffi_fn_clone_capturesession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_clone_capturesession(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_CAPTURESESSION
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_CAPTURESESSION
-void uniffi_esper_ffi_fn_free_capturesession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_free_capturesession(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CONSTRUCTOR_CAPTURESESSION_START
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CONSTRUCTOR_CAPTURESESSION_START
-void*_Nonnull uniffi_esper_ffi_fn_constructor_capturesession_start(RustBuffer config, void*_Nonnull signer, RustBuffer t_min, RustBuffer journal_path, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_constructor_capturesession_start(RustBuffer config, uint64_t signer, RustBuffer t_min, RustBuffer journal_path, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_ON_INIT_SEGMENT
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_ON_INIT_SEGMENT
-void uniffi_esper_ffi_fn_method_capturesession_on_init_segment(void*_Nonnull ptr, RustBuffer bytes, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_method_capturesession_on_init_segment(uint64_t ptr, RustBuffer bytes, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_ON_MEDIA_SEGMENT
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_ON_MEDIA_SEGMENT
-RustBuffer uniffi_esper_ffi_fn_method_capturesession_on_media_segment(void*_Nonnull ptr, RustBuffer bytes, RustBuffer report, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_capturesession_on_media_segment(uint64_t ptr, RustBuffer bytes, RustBuffer report, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_PUSH_AUDIO_PCM
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_PUSH_AUDIO_PCM
-void uniffi_esper_ffi_fn_method_capturesession_push_audio_pcm(void*_Nonnull ptr, RustBuffer block, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_method_capturesession_push_audio_pcm(uint64_t ptr, RustBuffer block, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_PUSH_SEGMENT_FRAME
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_PUSH_SEGMENT_FRAME
-void uniffi_esper_ffi_fn_method_capturesession_push_segment_frame(void*_Nonnull ptr, RustBuffer frame, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_method_capturesession_push_segment_frame(uint64_t ptr, RustBuffer frame, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_PUSH_VIDEO_FRAME
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_PUSH_VIDEO_FRAME
-void uniffi_esper_ffi_fn_method_capturesession_push_video_frame(void*_Nonnull ptr, RustBuffer frame, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_method_capturesession_push_video_frame(uint64_t ptr, RustBuffer frame, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_STOP
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_CAPTURESESSION_STOP
-RustBuffer uniffi_esper_ffi_fn_method_capturesession_stop(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_capturesession_stop(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_FRAMEDECODER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_FRAMEDECODER
-void*_Nonnull uniffi_esper_ffi_fn_clone_framedecoder(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_clone_framedecoder(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_FRAMEDECODER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_FRAMEDECODER
-void uniffi_esper_ffi_fn_free_framedecoder(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_free_framedecoder(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_INIT_CALLBACK_VTABLE_FRAMEDECODER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_INIT_CALLBACK_VTABLE_FRAMEDECODER
-void uniffi_esper_ffi_fn_init_callback_vtable_framedecoder(UniffiVTableCallbackInterfaceFrameDecoder* _Nonnull vtable
+void uniffi_esper_ffi_fn_init_callback_vtable_framedecoder(const UniffiVTableCallbackInterfaceFrameDecoder* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_FRAMEDECODER_DECODE_SEGMENT
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_FRAMEDECODER_DECODE_SEGMENT
-RustBuffer uniffi_esper_ffi_fn_method_framedecoder_decode_segment(void*_Nonnull ptr, RustBuffer init, RustBuffer fragment, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_framedecoder_decode_segment(uint64_t ptr, RustBuffer init, RustBuffer fragment, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_HARDWARESIGNER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_HARDWARESIGNER
-void*_Nonnull uniffi_esper_ffi_fn_clone_hardwaresigner(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_clone_hardwaresigner(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_HARDWARESIGNER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_HARDWARESIGNER
-void uniffi_esper_ffi_fn_free_hardwaresigner(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_free_hardwaresigner(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_INIT_CALLBACK_VTABLE_HARDWARESIGNER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_INIT_CALLBACK_VTABLE_HARDWARESIGNER
-void uniffi_esper_ffi_fn_init_callback_vtable_hardwaresigner(UniffiVTableCallbackInterfaceHardwareSigner* _Nonnull vtable
+void uniffi_esper_ffi_fn_init_callback_vtable_hardwaresigner(const UniffiVTableCallbackInterfaceHardwareSigner* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_PUBLIC_KEYS
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_PUBLIC_KEYS
-RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_public_keys(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_public_keys(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_SIGNER_CERTIFICATE
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_SIGNER_CERTIFICATE
-RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_signer_certificate(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_signer_certificate(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_SIGN_P256
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_SIGN_P256
-RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_sign_p256(void*_Nonnull ptr, RustBuffer message, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_sign_p256(uint64_t ptr, RustBuffer message, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_SIGN_MLDSA65
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_SIGN_MLDSA65
-RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_sign_mldsa65(void*_Nonnull ptr, RustBuffer message, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_hardwaresigner_sign_mldsa65(uint64_t ptr, RustBuffer message, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_DESTROY
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_HARDWARESIGNER_DESTROY
-void uniffi_esper_ffi_fn_method_hardwaresigner_destroy(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_method_hardwaresigner_destroy(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_REDACTIONJOB
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_REDACTIONJOB
-void*_Nonnull uniffi_esper_ffi_fn_clone_redactionjob(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_clone_redactionjob(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_REDACTIONJOB
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_REDACTIONJOB
-void uniffi_esper_ffi_fn_free_redactionjob(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_free_redactionjob(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_REDACTIONJOB_SOURCE_PATH
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_REDACTIONJOB_SOURCE_PATH
-RustBuffer uniffi_esper_ffi_fn_method_redactionjob_source_path(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_redactionjob_source_path(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_REDACTIONJOB_TARGET_SEGMENT
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_REDACTIONJOB_TARGET_SEGMENT
-uint32_t uniffi_esper_ffi_fn_method_redactionjob_target_segment(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint32_t uniffi_esper_ffi_fn_method_redactionjob_target_segment(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_SEGMENTREENCODER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_CLONE_SEGMENTREENCODER
-void*_Nonnull uniffi_esper_ffi_fn_clone_segmentreencoder(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_clone_segmentreencoder(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_SEGMENTREENCODER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FREE_SEGMENTREENCODER
-void uniffi_esper_ffi_fn_free_segmentreencoder(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_free_segmentreencoder(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_INIT_CALLBACK_VTABLE_SEGMENTREENCODER
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_INIT_CALLBACK_VTABLE_SEGMENTREENCODER
-void uniffi_esper_ffi_fn_init_callback_vtable_segmentreencoder(UniffiVTableCallbackInterfaceSegmentReencoder* _Nonnull vtable
+void uniffi_esper_ffi_fn_init_callback_vtable_segmentreencoder(const UniffiVTableCallbackInterfaceSegmentReencoder* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_SEGMENTREENCODER_REENCODE
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_METHOD_SEGMENTREENCODER_REENCODE
-RustBuffer uniffi_esper_ffi_fn_method_segmentreencoder_reencode(void*_Nonnull ptr, RustBuffer init, RustBuffer fragment, RustBuffer blur_tiles, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_method_segmentreencoder_reencode(uint64_t ptr, RustBuffer init, RustBuffer fragment, RustBuffer blur_tiles, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_APPLY_REDACTION
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_APPLY_REDACTION
-void uniffi_esper_ffi_fn_func_apply_redaction(void*_Nonnull job, void*_Nonnull reencoder, RustBuffer out_path, RustCallStatus *_Nonnull out_status
+void uniffi_esper_ffi_fn_func_apply_redaction(uint64_t job, uint64_t reencoder, RustBuffer out_path, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_ATTACH_TMAX_RECEIPT
@@ -510,7 +505,7 @@ RustBuffer uniffi_esper_ffi_fn_func_build_tsa_request(RustBuffer digest, RustCal
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_CAPTURE_PHOTO
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_CAPTURE_PHOTO
-RustBuffer uniffi_esper_ffi_fn_func_capture_photo(RustBuffer input, void*_Nonnull signer, RustBuffer t_min, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_esper_ffi_fn_func_capture_photo(RustBuffer input, uint64_t signer, RustBuffer t_min, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_DECODE_LEAF0_CBOR
@@ -551,7 +546,7 @@ RustBuffer uniffi_esper_ffi_fn_func_mldsa65_sign_with_seed(RustBuffer seed, Rust
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_PLAN_REDACTION
 #define UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_PLAN_REDACTION
-void*_Nonnull uniffi_esper_ffi_fn_func_plan_redaction(RustBuffer path, RustBuffer plan, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_esper_ffi_fn_func_plan_redaction(RustBuffer path, RustBuffer plan, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ESPER_FFI_FN_FUNC_RECOVER_SESSION
@@ -802,26 +797,6 @@ void ffi_esper_ffi_rust_future_free_f64(uint64_t handle
 #ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_COMPLETE_F64
 #define UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_COMPLETE_F64
 double ffi_esper_ffi_rust_future_complete_f64(uint64_t handle, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_POLL_POINTER
-#define UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_POLL_POINTER
-void ffi_esper_ffi_rust_future_poll_pointer(uint64_t handle, UniffiRustFutureContinuationCallback _Nonnull callback, uint64_t callback_data
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_CANCEL_POINTER
-#define UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_CANCEL_POINTER
-void ffi_esper_ffi_rust_future_cancel_pointer(uint64_t handle
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_FREE_POINTER
-#define UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_FREE_POINTER
-void ffi_esper_ffi_rust_future_free_pointer(uint64_t handle
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_COMPLETE_POINTER
-#define UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_COMPLETE_POINTER
-void*_Nonnull ffi_esper_ffi_rust_future_complete_pointer(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_ESPER_FFI_RUST_FUTURE_POLL_RUST_BUFFER

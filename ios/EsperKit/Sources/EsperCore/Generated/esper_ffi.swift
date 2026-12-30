@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -281,7 +349,7 @@ private func makeRustCall<T, E: Swift.Error>(
     _ callback: (UnsafeMutablePointer<RustCallStatus>) -> T,
     errorHandler: ((RustBuffer) throws -> E)?
 ) throws -> T {
-    uniffiEnsureInitialized()
+    uniffiEnsureEsperFfiInitialized()
     var callStatus = RustCallStatus.init()
     let returnedVal = callback(&callStatus)
     try uniffiCheckCallStatus(callStatus: callStatus, errorHandler: errorHandler)
@@ -352,18 +420,29 @@ private func uniffiTraitInterfaceCallWithError<T, E>(
         callStatus.pointee.errorBuf = FfiConverterString.lower(String(describing: error))
     }
 }
-fileprivate class UniffiHandleMap<T> {
-    private var map: [UInt64: T] = [:]
+// Initial value and increment amount for handles. 
+// These ensure that SWIFT handles always have the lowest bit set
+fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
+fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
+
+fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
+    // All mutation happens with this lock held, which is why we implement @unchecked Sendable.
     private let lock = NSLock()
-    private var currentHandle: UInt64 = 1
+    private var map: [UInt64: T] = [:]
+    private var currentHandle: UInt64 = UNIFFI_HANDLEMAP_INITIAL
 
     func insert(obj: T) -> UInt64 {
         lock.withLock {
-            let handle = currentHandle
-            currentHandle += 1
-            map[handle] = obj
-            return handle
+            return doInsert(obj)
         }
+    }
+
+    // Low-level insert function, this assumes `lock` is held.
+    private func doInsert(_ obj: T) -> UInt64 {
+        let handle = currentHandle
+        currentHandle += UNIFFI_HANDLEMAP_DELTA
+        map[handle] = obj
+        return handle
     }
 
      func get(handle: UInt64) throws -> T {
@@ -372,6 +451,15 @@ fileprivate class UniffiHandleMap<T> {
                 throw UniffiInternalError.unexpectedStaleHandle
             }
             return obj
+        }
+    }
+
+     func clone(handle: UInt64) throws -> UInt64 {
+        try lock.withLock {
+            guard let obj = map[handle] else {
+                throw UniffiInternalError.unexpectedStaleHandle
+            }
+            return doInsert(obj)
         }
     }
 
@@ -394,7 +482,13 @@ fileprivate class UniffiHandleMap<T> {
 
 
 // Public interface members begin here.
-
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -515,7 +609,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -531,7 +629,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -562,7 +661,7 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
-public protocol CaptureSessionProtocol : AnyObject {
+public protocol CaptureSessionProtocol: AnyObject, Sendable {
     
     func onInitSegment(bytes: Data) throws 
     
@@ -580,87 +679,96 @@ public protocol CaptureSessionProtocol : AnyObject {
     func stop() throws  -> SessionSummary
     
 }
+open class CaptureSession: CaptureSessionProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class CaptureSession:
-    CaptureSessionProtocol {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_esper_ffi_fn_clone_capturesession(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_esper_ffi_fn_clone_capturesession(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_esper_ffi_fn_free_capturesession(pointer, $0) }
+        try! rustCall { uniffi_esper_ffi_fn_free_capturesession(handle, $0) }
     }
 
     
-public static func start(config: SessionConfig, signer: HardwareSigner, tMin: TimeToken, journalPath: String)throws  -> CaptureSession {
-    return try  FfiConverterTypeCaptureSession.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public static func start(config: SessionConfig, signer: HardwareSigner, tMin: TimeToken, journalPath: String)throws  -> CaptureSession  {
+    return try  FfiConverterTypeCaptureSession_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_constructor_capturesession_start(
-        FfiConverterTypeSessionConfig.lower(config),
-        FfiConverterTypeHardwareSigner.lower(signer),
-        FfiConverterTypeTimeToken.lower(tMin),
-        FfiConverterString.lower(journalPath),$0
+        FfiConverterTypeSessionConfig_lower(config),
+        FfiConverterTypeHardwareSigner_lower(signer),
+        FfiConverterTypeTimeToken_lower(tMin),
+        FfiConverterString.lower(journalPath),uniffiCallStatus
     )
 })
 }
     
 
     
-open func onInitSegment(bytes: Data)throws  {try rustCallWithError(FfiConverterTypeEsperError.lift) {
-    uniffi_esper_ffi_fn_method_capturesession_on_init_segment(self.uniffiClonePointer(),
-        FfiConverterData.lower(bytes),$0
+open func onInitSegment(bytes: Data)throws   {try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_capturesession_on_init_segment(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(bytes),uniffiCallStatus
     )
 }
 }
     
-open func onMediaSegment(bytes: Data, report: SegmentReport)throws  -> SegmentStatus {
-    return try  FfiConverterTypeSegmentStatus.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
-    uniffi_esper_ffi_fn_method_capturesession_on_media_segment(self.uniffiClonePointer(),
+open func onMediaSegment(bytes: Data, report: SegmentReport)throws  -> SegmentStatus  {
+    return try  FfiConverterTypeSegmentStatus_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_capturesession_on_media_segment(
+            self.uniffiCloneHandle(),
         FfiConverterData.lower(bytes),
-        FfiConverterTypeSegmentReport.lower(report),$0
+        FfiConverterTypeSegmentReport_lower(report),uniffiCallStatus
     )
 })
 }
     
-open func pushAudioPcm(block: PcmBlock) {try! rustCall() {
-    uniffi_esper_ffi_fn_method_capturesession_push_audio_pcm(self.uniffiClonePointer(),
-        FfiConverterTypePcmBlock.lower(block),$0
+open func pushAudioPcm(block: PcmBlock)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_capturesession_push_audio_pcm(
+            self.uniffiCloneHandle(),
+        FfiConverterTypePcmBlock_lower(block),uniffiCallStatus
     )
 }
 }
@@ -668,165 +776,180 @@ open func pushAudioPcm(block: PcmBlock) {try! rustCall() {
     /**
      * Accumulates a raw YUV420 frame from the recorded segment for D_k tile hashing.
      */
-open func pushSegmentFrame(frame: PlanarFrame)throws  {try rustCallWithError(FfiConverterTypeEsperError.lift) {
-    uniffi_esper_ffi_fn_method_capturesession_push_segment_frame(self.uniffiClonePointer(),
-        FfiConverterTypePlanarFrame.lower(frame),$0
+open func pushSegmentFrame(frame: PlanarFrame)throws   {try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_capturesession_push_segment_frame(
+            self.uniffiCloneHandle(),
+        FfiConverterTypePlanarFrame_lower(frame),uniffiCallStatus
     )
 }
 }
     
-open func pushVideoFrame(frame: PlanarFrame) {try! rustCall() {
-    uniffi_esper_ffi_fn_method_capturesession_push_video_frame(self.uniffiClonePointer(),
-        FfiConverterTypePlanarFrame.lower(frame),$0
+open func pushVideoFrame(frame: PlanarFrame)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_capturesession_push_video_frame(
+            self.uniffiCloneHandle(),
+        FfiConverterTypePlanarFrame_lower(frame),uniffiCallStatus
     )
 }
 }
     
-open func stop()throws  -> SessionSummary {
-    return try  FfiConverterTypeSessionSummary.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
-    uniffi_esper_ffi_fn_method_capturesession_stop(self.uniffiClonePointer(),$0
+open func stop()throws  -> SessionSummary  {
+    return try  FfiConverterTypeSessionSummary_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_capturesession_stop(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 
+    
 }
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeCaptureSession: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = CaptureSession
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> CaptureSession {
-        return CaptureSession(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> CaptureSession {
+        return CaptureSession(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: CaptureSession) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
+    public static func lower(_ value: CaptureSession) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CaptureSession {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: CaptureSession, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeCaptureSession_lift(_ pointer: UnsafeMutableRawPointer) throws -> CaptureSession {
-    return try FfiConverterTypeCaptureSession.lift(pointer)
+public func FfiConverterTypeCaptureSession_lift(_ handle: UInt64) throws -> CaptureSession {
+    return try FfiConverterTypeCaptureSession.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeCaptureSession_lower(_ value: CaptureSession) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeCaptureSession_lower(_ value: CaptureSession) -> UInt64 {
     return FfiConverterTypeCaptureSession.lower(value)
 }
 
 
 
 
-public protocol FrameDecoder : AnyObject {
+
+
+public protocol FrameDecoder: AnyObject, Sendable {
     
     func decodeSegment(`init`: Data, fragment: Data) throws  -> [PlanarFrame]
     
 }
+open class FrameDecoderImpl: FrameDecoder, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class FrameDecoderImpl:
-    FrameDecoder {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_esper_ffi_fn_clone_framedecoder(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_esper_ffi_fn_clone_framedecoder(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_esper_ffi_fn_free_framedecoder(pointer, $0) }
+        try! rustCall { uniffi_esper_ffi_fn_free_framedecoder(handle, $0) }
     }
 
     
 
     
-open func decodeSegment(`init`: Data, fragment: Data)throws  -> [PlanarFrame] {
-    return try  FfiConverterSequenceTypePlanarFrame.lift(try rustCallWithError(FfiConverterTypeDecodeError.lift) {
-    uniffi_esper_ffi_fn_method_framedecoder_decode_segment(self.uniffiClonePointer(),
+open func decodeSegment(`init`: Data, fragment: Data)throws  -> [PlanarFrame]  {
+    return try  FfiConverterSequenceTypePlanarFrame.lift(try rustCallWithError(FfiConverterTypeDecodeError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_framedecoder_decode_segment(
+            self.uniffiCloneHandle(),
         FfiConverterData.lower(`init`),
-        FfiConverterData.lower(fragment),$0
+        FfiConverterData.lower(fragment),uniffiCallStatus
     )
 })
 }
     
 
+    
 }
-// Magic number for the Rust proxy to call using the same mechanism as every other method,
-// to free the callback once it's dropped by Rust.
-private let IDX_CALLBACK_FREE: Int32 = 0
-// Callback return codes
-private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
-private let UNIFFI_CALLBACK_ERROR: Int32 = 1
-private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
 fileprivate struct UniffiCallbackInterfaceFrameDecoder {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceFrameDecoder = UniffiVTableCallbackInterfaceFrameDecoder(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceFrameDecoder = UniffiVTableCallbackInterfaceFrameDecoder(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeFrameDecoder.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface FrameDecoder: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeFrameDecoder.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface FrameDecoder: handle missing in uniffiClone")
+            }
+        },
         decodeSegment: { (
             uniffiHandle: UInt64,
             `init`: RustBuffer,
@@ -834,7 +957,10 @@ fileprivate struct UniffiCallbackInterfaceFrameDecoder {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let `init` = `init`
+            nonisolated(unsafe) let fragment = fragment
+
+            let makeCall: @Sendable () throws -> [PlanarFrame] = {
                 () throws -> [PlanarFrame] in
                 guard let uniffiObj = try? FfiConverterTypeFrameDecoder.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -851,81 +977,89 @@ fileprivate struct UniffiCallbackInterfaceFrameDecoder {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeDecodeError.lower
+                lowerError: FfiConverterTypeDecodeError_lower
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeFrameDecoder.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface FrameDecoder: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceFrameDecoder> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceFrameDecoder>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitFrameDecoder() {
-    uniffi_esper_ffi_fn_init_callback_vtable_framedecoder(&UniffiCallbackInterfaceFrameDecoder.vtable)
+    uniffi_esper_ffi_fn_init_callback_vtable_framedecoder(UniffiCallbackInterfaceFrameDecoder.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeFrameDecoder: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<FrameDecoder>()
+    fileprivate static let handleMap = UniffiHandleMap<FrameDecoder>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = FrameDecoder
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> FrameDecoder {
-        return FrameDecoderImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> FrameDecoder {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return FrameDecoderImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: FrameDecoder) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: FrameDecoder) -> UInt64 {
+         if let rustImpl = value as? FrameDecoderImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FrameDecoder {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: FrameDecoder, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFrameDecoder_lift(_ pointer: UnsafeMutableRawPointer) throws -> FrameDecoder {
-    return try FfiConverterTypeFrameDecoder.lift(pointer)
+public func FfiConverterTypeFrameDecoder_lift(_ handle: UInt64) throws -> FrameDecoder {
+    return try FfiConverterTypeFrameDecoder.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFrameDecoder_lower(_ value: FrameDecoder) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeFrameDecoder_lower(_ value: FrameDecoder) -> UInt64 {
     return FfiConverterTypeFrameDecoder.lower(value)
 }
 
 
 
 
-public protocol HardwareSigner : AnyObject {
+
+
+public protocol HardwareSigner: AnyObject, Sendable {
     
     func publicKeys()  -> HardwarePublicKeys
     
@@ -938,95 +1072,109 @@ public protocol HardwareSigner : AnyObject {
     func destroy() throws 
     
 }
+open class HardwareSignerImpl: HardwareSigner, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class HardwareSignerImpl:
-    HardwareSigner {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_esper_ffi_fn_clone_hardwaresigner(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_esper_ffi_fn_clone_hardwaresigner(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_esper_ffi_fn_free_hardwaresigner(pointer, $0) }
+        try! rustCall { uniffi_esper_ffi_fn_free_hardwaresigner(handle, $0) }
     }
 
     
 
     
-open func publicKeys() -> HardwarePublicKeys {
-    return try!  FfiConverterTypeHardwarePublicKeys.lift(try! rustCall() {
-    uniffi_esper_ffi_fn_method_hardwaresigner_public_keys(self.uniffiClonePointer(),$0
+open func publicKeys() -> HardwarePublicKeys  {
+    return try!  FfiConverterTypeHardwarePublicKeys_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_hardwaresigner_public_keys(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
-open func signerCertificate() -> SignerCertificate {
-    return try!  FfiConverterTypeSignerCertificate.lift(try! rustCall() {
-    uniffi_esper_ffi_fn_method_hardwaresigner_signer_certificate(self.uniffiClonePointer(),$0
+open func signerCertificate() -> SignerCertificate  {
+    return try!  FfiConverterTypeSignerCertificate_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_hardwaresigner_signer_certificate(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
-open func signP256(message: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeSignerError.lift) {
-    uniffi_esper_ffi_fn_method_hardwaresigner_sign_p256(self.uniffiClonePointer(),
-        FfiConverterData.lower(message),$0
+open func signP256(message: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeSignerError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_hardwaresigner_sign_p256(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(message),uniffiCallStatus
     )
 })
 }
     
-open func signMldsa65(message: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeSignerError.lift) {
-    uniffi_esper_ffi_fn_method_hardwaresigner_sign_mldsa65(self.uniffiClonePointer(),
-        FfiConverterData.lower(message),$0
+open func signMldsa65(message: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeSignerError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_hardwaresigner_sign_mldsa65(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(message),uniffiCallStatus
     )
 })
 }
     
-open func destroy()throws  {try rustCallWithError(FfiConverterTypeSignerError.lift) {
-    uniffi_esper_ffi_fn_method_hardwaresigner_destroy(self.uniffiClonePointer(),$0
+open func destroy()throws   {try rustCallWithError(FfiConverterTypeSignerError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_hardwaresigner_destroy(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
     
 
+    
 }
+
 
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
@@ -1034,13 +1182,30 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceHardwareSigner = UniffiVTableCallbackInterfaceHardwareSigner(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceHardwareSigner = UniffiVTableCallbackInterfaceHardwareSigner(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeHardwareSigner.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface HardwareSigner: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeHardwareSigner.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface HardwareSigner: handle missing in uniffiClone")
+            }
+        },
         publicKeys: { (
             uniffiHandle: UInt64,
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> HardwarePublicKeys = {
                 () throws -> HardwarePublicKeys in
                 guard let uniffiObj = try? FfiConverterTypeHardwareSigner.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1050,7 +1215,7 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
             }
 
             
-            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeHardwarePublicKeys.lower($0) }
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeHardwarePublicKeys_lower($0) }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
@@ -1062,7 +1227,8 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> SignerCertificate = {
                 () throws -> SignerCertificate in
                 guard let uniffiObj = try? FfiConverterTypeHardwareSigner.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1072,7 +1238,7 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
             }
 
             
-            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeSignerCertificate.lower($0) }
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeSignerCertificate_lower($0) }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
@@ -1085,7 +1251,9 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let message = message
+
+            let makeCall: @Sendable () throws -> Data = {
                 () throws -> Data in
                 guard let uniffiObj = try? FfiConverterTypeHardwareSigner.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1101,7 +1269,7 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeSignerError.lower
+                lowerError: FfiConverterTypeSignerError_lower
             )
         },
         signMldsa65: { (
@@ -1110,7 +1278,9 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let message = message
+
+            let makeCall: @Sendable () throws -> Data = {
                 () throws -> Data in
                 guard let uniffiObj = try? FfiConverterTypeHardwareSigner.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1126,7 +1296,7 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeSignerError.lower
+                lowerError: FfiConverterTypeSignerError_lower
             )
         },
         destroy: { (
@@ -1134,7 +1304,8 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeHardwareSigner.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1149,277 +1320,290 @@ fileprivate struct UniffiCallbackInterfaceHardwareSigner {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeSignerError.lower
+                lowerError: FfiConverterTypeSignerError_lower
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeHardwareSigner.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface HardwareSigner: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceHardwareSigner> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceHardwareSigner>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitHardwareSigner() {
-    uniffi_esper_ffi_fn_init_callback_vtable_hardwaresigner(&UniffiCallbackInterfaceHardwareSigner.vtable)
+    uniffi_esper_ffi_fn_init_callback_vtable_hardwaresigner(UniffiCallbackInterfaceHardwareSigner.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeHardwareSigner: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<HardwareSigner>()
+    fileprivate static let handleMap = UniffiHandleMap<HardwareSigner>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = HardwareSigner
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> HardwareSigner {
-        return HardwareSignerImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> HardwareSigner {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return HardwareSignerImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: HardwareSigner) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: HardwareSigner) -> UInt64 {
+         if let rustImpl = value as? HardwareSignerImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HardwareSigner {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: HardwareSigner, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeHardwareSigner_lift(_ pointer: UnsafeMutableRawPointer) throws -> HardwareSigner {
-    return try FfiConverterTypeHardwareSigner.lift(pointer)
+public func FfiConverterTypeHardwareSigner_lift(_ handle: UInt64) throws -> HardwareSigner {
+    return try FfiConverterTypeHardwareSigner.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeHardwareSigner_lower(_ value: HardwareSigner) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeHardwareSigner_lower(_ value: HardwareSigner) -> UInt64 {
     return FfiConverterTypeHardwareSigner.lower(value)
 }
 
 
 
 
-public protocol RedactionJobProtocol : AnyObject {
+
+
+public protocol RedactionJobProtocol: AnyObject, Sendable {
     
     func sourcePath()  -> String
     
     func targetSegment()  -> UInt32
     
 }
+open class RedactionJob: RedactionJobProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class RedactionJob:
-    RedactionJobProtocol {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_esper_ffi_fn_clone_redactionjob(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_esper_ffi_fn_clone_redactionjob(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_esper_ffi_fn_free_redactionjob(pointer, $0) }
+        try! rustCall { uniffi_esper_ffi_fn_free_redactionjob(handle, $0) }
     }
 
     
 
     
-open func sourcePath() -> String {
+open func sourcePath() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_esper_ffi_fn_method_redactionjob_source_path(self.uniffiClonePointer(),$0
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_redactionjob_source_path(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
-open func targetSegment() -> UInt32 {
+open func targetSegment() -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
-    uniffi_esper_ffi_fn_method_redactionjob_target_segment(self.uniffiClonePointer(),$0
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_redactionjob_target_segment(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 
+    
 }
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeRedactionJob: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = RedactionJob
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> RedactionJob {
-        return RedactionJob(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> RedactionJob {
+        return RedactionJob(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: RedactionJob) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
+    public static func lower(_ value: RedactionJob) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RedactionJob {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: RedactionJob, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRedactionJob_lift(_ pointer: UnsafeMutableRawPointer) throws -> RedactionJob {
-    return try FfiConverterTypeRedactionJob.lift(pointer)
+public func FfiConverterTypeRedactionJob_lift(_ handle: UInt64) throws -> RedactionJob {
+    return try FfiConverterTypeRedactionJob.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRedactionJob_lower(_ value: RedactionJob) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeRedactionJob_lower(_ value: RedactionJob) -> UInt64 {
     return FfiConverterTypeRedactionJob.lower(value)
 }
 
 
 
 
-public protocol SegmentReencoder : AnyObject {
+
+
+public protocol SegmentReencoder: AnyObject, Sendable {
     
     func reencode(`init`: Data, fragment: Data, blurTiles: [TileId]) throws  -> Data
     
 }
+open class SegmentReencoderImpl: SegmentReencoder, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class SegmentReencoderImpl:
-    SegmentReencoder {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_esper_ffi_fn_clone_segmentreencoder(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_esper_ffi_fn_clone_segmentreencoder(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_esper_ffi_fn_free_segmentreencoder(pointer, $0) }
+        try! rustCall { uniffi_esper_ffi_fn_free_segmentreencoder(handle, $0) }
     }
 
     
 
     
-open func reencode(`init`: Data, fragment: Data, blurTiles: [TileId])throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEncodeError.lift) {
-    uniffi_esper_ffi_fn_method_segmentreencoder_reencode(self.uniffiClonePointer(),
+open func reencode(`init`: Data, fragment: Data, blurTiles: [TileId])throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEncodeError_lift) {
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_method_segmentreencoder_reencode(
+            self.uniffiCloneHandle(),
         FfiConverterData.lower(`init`),
         FfiConverterData.lower(fragment),
-        FfiConverterSequenceTypeTileId.lower(blurTiles),$0
+        FfiConverterSequenceTypeTileId.lower(blurTiles),uniffiCallStatus
     )
 })
 }
     
 
+    
 }
+
 
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
@@ -1427,7 +1611,23 @@ fileprivate struct UniffiCallbackInterfaceSegmentReencoder {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceSegmentReencoder = UniffiVTableCallbackInterfaceSegmentReencoder(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceSegmentReencoder = UniffiVTableCallbackInterfaceSegmentReencoder(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeSegmentReencoder.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface SegmentReencoder: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeSegmentReencoder.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface SegmentReencoder: handle missing in uniffiClone")
+            }
+        },
         reencode: { (
             uniffiHandle: UInt64,
             `init`: RustBuffer,
@@ -1436,7 +1636,11 @@ fileprivate struct UniffiCallbackInterfaceSegmentReencoder {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let `init` = `init`
+            nonisolated(unsafe) let fragment = fragment
+            nonisolated(unsafe) let blurTiles = blurTiles
+
+            let makeCall: @Sendable () throws -> Data = {
                 () throws -> Data in
                 guard let uniffiObj = try? FfiConverterTypeSegmentReencoder.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1454,79 +1658,87 @@ fileprivate struct UniffiCallbackInterfaceSegmentReencoder {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeEncodeError.lower
+                lowerError: FfiConverterTypeEncodeError_lower
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeSegmentReencoder.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface SegmentReencoder: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceSegmentReencoder> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSegmentReencoder>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitSegmentReencoder() {
-    uniffi_esper_ffi_fn_init_callback_vtable_segmentreencoder(&UniffiCallbackInterfaceSegmentReencoder.vtable)
+    uniffi_esper_ffi_fn_init_callback_vtable_segmentreencoder(UniffiCallbackInterfaceSegmentReencoder.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeSegmentReencoder: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<SegmentReencoder>()
+    fileprivate static let handleMap = UniffiHandleMap<SegmentReencoder>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = SegmentReencoder
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> SegmentReencoder {
-        return SegmentReencoderImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> SegmentReencoder {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return SegmentReencoderImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: SegmentReencoder) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: SegmentReencoder) -> UInt64 {
+         if let rustImpl = value as? SegmentReencoderImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SegmentReencoder {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: SegmentReencoder, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSegmentReencoder_lift(_ pointer: UnsafeMutableRawPointer) throws -> SegmentReencoder {
-    return try FfiConverterTypeSegmentReencoder.lift(pointer)
+public func FfiConverterTypeSegmentReencoder_lift(_ handle: UInt64) throws -> SegmentReencoder {
+    return try FfiConverterTypeSegmentReencoder.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSegmentReencoder_lower(_ value: SegmentReencoder) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeSegmentReencoder_lower(_ value: SegmentReencoder) -> UInt64 {
     return FfiConverterTypeSegmentReencoder.lower(value)
 }
 
 
-public struct AudioRedactionSlice {
+
+
+public struct AudioRedactionSlice: Equatable, Hashable {
     public var sliceIndex: UInt8
     public var action: AudioSliceAction
 
@@ -1536,27 +1748,15 @@ public struct AudioRedactionSlice {
         self.sliceIndex = sliceIndex
         self.action = action
     }
+
+    
+
+    
 }
 
-
-
-extension AudioRedactionSlice: Equatable, Hashable {
-    public static func ==(lhs: AudioRedactionSlice, rhs: AudioRedactionSlice) -> Bool {
-        if lhs.sliceIndex != rhs.sliceIndex {
-            return false
-        }
-        if lhs.action != rhs.action {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(sliceIndex)
-        hasher.combine(action)
-    }
-}
-
+#if compiler(>=6)
+extension AudioRedactionSlice: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1587,12 +1787,12 @@ public func FfiConverterTypeAudioRedactionSlice_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAudioRedactionSlice_lower(_ value: AudioRedactionSlice) -> RustBuffer {
+@Sendable public func FfiConverterTypeAudioRedactionSlice_lower(_ value: AudioRedactionSlice) -> RustBuffer {
     return FfiConverterTypeAudioRedactionSlice.lower(value)
 }
 
 
-public struct DecodedLeaf0Report {
+public struct DecodedLeaf0Report: Equatable, Hashable {
     public var cborLen: UInt32
     public var cborHex: String
     public var schemaVer: UInt8
@@ -1658,139 +1858,15 @@ public struct DecodedLeaf0Report {
         self.tileMap6x4 = tileMap6x4
         self.eval = eval
     }
+
+    
+
+    
 }
 
-
-
-extension DecodedLeaf0Report: Equatable, Hashable {
-    public static func ==(lhs: DecodedLeaf0Report, rhs: DecodedLeaf0Report) -> Bool {
-        if lhs.cborLen != rhs.cborLen {
-            return false
-        }
-        if lhs.cborHex != rhs.cborHex {
-            return false
-        }
-        if lhs.schemaVer != rhs.schemaVer {
-            return false
-        }
-        if lhs.captureUs != rhs.captureUs {
-            return false
-        }
-        if lhs.maxSkewUs != rhs.maxSkewUs {
-            return false
-        }
-        if lhs.facing != rhs.facing {
-            return false
-        }
-        if lhs.captureStatus != rhs.captureStatus {
-            return false
-        }
-        if lhs.captureStatusCode != rhs.captureStatusCode {
-            return false
-        }
-        if lhs.flags != rhs.flags {
-            return false
-        }
-        if lhs.extId != rhs.extId {
-            return false
-        }
-        if lhs.lensPair != rhs.lensPair {
-            return false
-        }
-        if lhs.zoomD10 != rhs.zoomD10 {
-            return false
-        }
-        if lhs.wideLutApplied != rhs.wideLutApplied {
-            return false
-        }
-        if lhs.ultrawideGdcOn != rhs.ultrawideGdcOn {
-            return false
-        }
-        if lhs.nMatches != rhs.nMatches {
-            return false
-        }
-        if lhs.epiOkPct != rhs.epiOkPct {
-            return false
-        }
-        if lhs.sigmaPerpUrad != rhs.sigmaPerpUrad {
-            return false
-        }
-        if lhs.tauEpiUrad != rhs.tauEpiUrad {
-            return false
-        }
-        if lhs.tdAccuracyAbs != rhs.tdAccuracyAbs {
-            return false
-        }
-        if lhs.tdQualityHigh != rhs.tdQualityHigh {
-            return false
-        }
-        if lhs.tdValidPct != rhs.tdValidPct {
-            return false
-        }
-        if lhs.tdMedianMm != rhs.tdMedianMm {
-            return false
-        }
-        if lhs.tauMmX10 != rhs.tauMmX10 {
-            return false
-        }
-        if lhs.pNonplanarBp != rhs.pNonplanarBp {
-            return false
-        }
-        if lhs.centerPNonplanarBp != rhs.centerPNonplanarBp {
-            return false
-        }
-        if lhs.tilesPlanar != rhs.tilesPlanar {
-            return false
-        }
-        if lhs.tilesDepthStep != rhs.tilesDepthStep {
-            return false
-        }
-        if lhs.tilesUnobservable != rhs.tilesUnobservable {
-            return false
-        }
-        if lhs.tileMap6x4 != rhs.tileMap6x4 {
-            return false
-        }
-        if lhs.eval != rhs.eval {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(cborLen)
-        hasher.combine(cborHex)
-        hasher.combine(schemaVer)
-        hasher.combine(captureUs)
-        hasher.combine(maxSkewUs)
-        hasher.combine(facing)
-        hasher.combine(captureStatus)
-        hasher.combine(captureStatusCode)
-        hasher.combine(flags)
-        hasher.combine(extId)
-        hasher.combine(lensPair)
-        hasher.combine(zoomD10)
-        hasher.combine(wideLutApplied)
-        hasher.combine(ultrawideGdcOn)
-        hasher.combine(nMatches)
-        hasher.combine(epiOkPct)
-        hasher.combine(sigmaPerpUrad)
-        hasher.combine(tauEpiUrad)
-        hasher.combine(tdAccuracyAbs)
-        hasher.combine(tdQualityHigh)
-        hasher.combine(tdValidPct)
-        hasher.combine(tdMedianMm)
-        hasher.combine(tauMmX10)
-        hasher.combine(pNonplanarBp)
-        hasher.combine(centerPNonplanarBp)
-        hasher.combine(tilesPlanar)
-        hasher.combine(tilesDepthStep)
-        hasher.combine(tilesUnobservable)
-        hasher.combine(tileMap6x4)
-        hasher.combine(eval)
-    }
-}
-
+#if compiler(>=6)
+extension DecodedLeaf0Report: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1877,12 +1953,12 @@ public func FfiConverterTypeDecodedLeaf0Report_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecodedLeaf0Report_lower(_ value: DecodedLeaf0Report) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecodedLeaf0Report_lower(_ value: DecodedLeaf0Report) -> RustBuffer {
     return FfiConverterTypeDecodedLeaf0Report.lower(value)
 }
 
 
-public struct HardwarePublicKeys {
+public struct HardwarePublicKeys: Equatable, Hashable {
     public var p256Compressed: Data
     public var mldsa65: Data?
 
@@ -1892,27 +1968,15 @@ public struct HardwarePublicKeys {
         self.p256Compressed = p256Compressed
         self.mldsa65 = mldsa65
     }
+
+    
+
+    
 }
 
-
-
-extension HardwarePublicKeys: Equatable, Hashable {
-    public static func ==(lhs: HardwarePublicKeys, rhs: HardwarePublicKeys) -> Bool {
-        if lhs.p256Compressed != rhs.p256Compressed {
-            return false
-        }
-        if lhs.mldsa65 != rhs.mldsa65 {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(p256Compressed)
-        hasher.combine(mldsa65)
-    }
-}
-
+#if compiler(>=6)
+extension HardwarePublicKeys: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1943,12 +2007,12 @@ public func FfiConverterTypeHardwarePublicKeys_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeHardwarePublicKeys_lower(_ value: HardwarePublicKeys) -> RustBuffer {
+@Sendable public func FfiConverterTypeHardwarePublicKeys_lower(_ value: HardwarePublicKeys) -> RustBuffer {
     return FfiConverterTypeHardwarePublicKeys.lower(value)
 }
 
 
-public struct Leaf0EvalReport {
+public struct Leaf0EvalReport: Equatable, Hashable {
     public var verdict: String
     public var verdictCode: UInt8
     public var ruleSetId: String
@@ -1982,75 +2046,15 @@ public struct Leaf0EvalReport {
         self.tileMap6x4 = tileMap6x4
         self.reason = reason
     }
+
+    
+
+    
 }
 
-
-
-extension Leaf0EvalReport: Equatable, Hashable {
-    public static func ==(lhs: Leaf0EvalReport, rhs: Leaf0EvalReport) -> Bool {
-        if lhs.verdict != rhs.verdict {
-            return false
-        }
-        if lhs.verdictCode != rhs.verdictCode {
-            return false
-        }
-        if lhs.ruleSetId != rhs.ruleSetId {
-            return false
-        }
-        if lhs.facing != rhs.facing {
-            return false
-        }
-        if lhs.captureStatus != rhs.captureStatus {
-            return false
-        }
-        if lhs.captureStatusCode != rhs.captureStatusCode {
-            return false
-        }
-        if lhs.pNonplanarBp != rhs.pNonplanarBp {
-            return false
-        }
-        if lhs.centerPNonplanarBp != rhs.centerPNonplanarBp {
-            return false
-        }
-        if lhs.epiOkPct != rhs.epiOkPct {
-            return false
-        }
-        if lhs.tilesPlanar != rhs.tilesPlanar {
-            return false
-        }
-        if lhs.tilesDepthStep != rhs.tilesDepthStep {
-            return false
-        }
-        if lhs.tilesUnobservable != rhs.tilesUnobservable {
-            return false
-        }
-        if lhs.tileMap6x4 != rhs.tileMap6x4 {
-            return false
-        }
-        if lhs.reason != rhs.reason {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(verdict)
-        hasher.combine(verdictCode)
-        hasher.combine(ruleSetId)
-        hasher.combine(facing)
-        hasher.combine(captureStatus)
-        hasher.combine(captureStatusCode)
-        hasher.combine(pNonplanarBp)
-        hasher.combine(centerPNonplanarBp)
-        hasher.combine(epiOkPct)
-        hasher.combine(tilesPlanar)
-        hasher.combine(tilesDepthStep)
-        hasher.combine(tilesUnobservable)
-        hasher.combine(tileMap6x4)
-        hasher.combine(reason)
-    }
-}
-
+#if compiler(>=6)
+extension Leaf0EvalReport: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2105,12 +2109,12 @@ public func FfiConverterTypeLeaf0EvalReport_lift(_ buf: RustBuffer) throws -> Le
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeLeaf0EvalReport_lower(_ value: Leaf0EvalReport) -> RustBuffer {
+@Sendable public func FfiConverterTypeLeaf0EvalReport_lower(_ value: Leaf0EvalReport) -> RustBuffer {
     return FfiConverterTypeLeaf0EvalReport.lower(value)
 }
 
 
-public struct PcmBlock {
+public struct PcmBlock: Equatable, Hashable {
     public var timestampNs: UInt64
     public var sampleRate: UInt32
     public var channels: UInt16
@@ -2124,35 +2128,15 @@ public struct PcmBlock {
         self.channels = channels
         self.samples = samples
     }
+
+    
+
+    
 }
 
-
-
-extension PcmBlock: Equatable, Hashable {
-    public static func ==(lhs: PcmBlock, rhs: PcmBlock) -> Bool {
-        if lhs.timestampNs != rhs.timestampNs {
-            return false
-        }
-        if lhs.sampleRate != rhs.sampleRate {
-            return false
-        }
-        if lhs.channels != rhs.channels {
-            return false
-        }
-        if lhs.samples != rhs.samples {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(timestampNs)
-        hasher.combine(sampleRate)
-        hasher.combine(channels)
-        hasher.combine(samples)
-    }
-}
-
+#if compiler(>=6)
+extension PcmBlock: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2187,12 +2171,12 @@ public func FfiConverterTypePcmBlock_lift(_ buf: RustBuffer) throws -> PcmBlock 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePcmBlock_lower(_ value: PcmBlock) -> RustBuffer {
+@Sendable public func FfiConverterTypePcmBlock_lower(_ value: PcmBlock) -> RustBuffer {
     return FfiConverterTypePcmBlock.lower(value)
 }
 
 
-public struct PhotoInput {
+public struct PhotoInput: Equatable, Hashable {
     public var jpegBytes: Data
     public var leaf0Cbor: Data
     public var deviceModel: String
@@ -2206,35 +2190,15 @@ public struct PhotoInput {
         self.deviceModel = deviceModel
         self.cryptoSuiteId = cryptoSuiteId
     }
+
+    
+
+    
 }
 
-
-
-extension PhotoInput: Equatable, Hashable {
-    public static func ==(lhs: PhotoInput, rhs: PhotoInput) -> Bool {
-        if lhs.jpegBytes != rhs.jpegBytes {
-            return false
-        }
-        if lhs.leaf0Cbor != rhs.leaf0Cbor {
-            return false
-        }
-        if lhs.deviceModel != rhs.deviceModel {
-            return false
-        }
-        if lhs.cryptoSuiteId != rhs.cryptoSuiteId {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(jpegBytes)
-        hasher.combine(leaf0Cbor)
-        hasher.combine(deviceModel)
-        hasher.combine(cryptoSuiteId)
-    }
-}
-
+#if compiler(>=6)
+extension PhotoInput: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2269,12 +2233,12 @@ public func FfiConverterTypePhotoInput_lift(_ buf: RustBuffer) throws -> PhotoIn
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePhotoInput_lower(_ value: PhotoInput) -> RustBuffer {
+@Sendable public func FfiConverterTypePhotoInput_lower(_ value: PhotoInput) -> RustBuffer {
     return FfiConverterTypePhotoInput.lower(value)
 }
 
 
-public struct PlanarFrame {
+public struct PlanarFrame: Equatable, Hashable {
     public var width: UInt32
     public var height: UInt32
     public var yPlane: Data
@@ -2296,51 +2260,15 @@ public struct PlanarFrame {
         self.cStride = cStride
         self.ptsNs = ptsNs
     }
+
+    
+
+    
 }
 
-
-
-extension PlanarFrame: Equatable, Hashable {
-    public static func ==(lhs: PlanarFrame, rhs: PlanarFrame) -> Bool {
-        if lhs.width != rhs.width {
-            return false
-        }
-        if lhs.height != rhs.height {
-            return false
-        }
-        if lhs.yPlane != rhs.yPlane {
-            return false
-        }
-        if lhs.cbPlane != rhs.cbPlane {
-            return false
-        }
-        if lhs.crPlane != rhs.crPlane {
-            return false
-        }
-        if lhs.yStride != rhs.yStride {
-            return false
-        }
-        if lhs.cStride != rhs.cStride {
-            return false
-        }
-        if lhs.ptsNs != rhs.ptsNs {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(width)
-        hasher.combine(height)
-        hasher.combine(yPlane)
-        hasher.combine(cbPlane)
-        hasher.combine(crPlane)
-        hasher.combine(yStride)
-        hasher.combine(cStride)
-        hasher.combine(ptsNs)
-    }
-}
-
+#if compiler(>=6)
+extension PlanarFrame: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2383,12 +2311,12 @@ public func FfiConverterTypePlanarFrame_lift(_ buf: RustBuffer) throws -> Planar
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePlanarFrame_lower(_ value: PlanarFrame) -> RustBuffer {
+@Sendable public func FfiConverterTypePlanarFrame_lower(_ value: PlanarFrame) -> RustBuffer {
     return FfiConverterTypePlanarFrame.lower(value)
 }
 
 
-public struct RecoveryResult {
+public struct RecoveryResult: Equatable, Hashable {
     public var recoveredSegments: UInt32
     public var lastCheckpointIndex: UInt32
     public var isComplete: Bool
@@ -2400,31 +2328,15 @@ public struct RecoveryResult {
         self.lastCheckpointIndex = lastCheckpointIndex
         self.isComplete = isComplete
     }
+
+    
+
+    
 }
 
-
-
-extension RecoveryResult: Equatable, Hashable {
-    public static func ==(lhs: RecoveryResult, rhs: RecoveryResult) -> Bool {
-        if lhs.recoveredSegments != rhs.recoveredSegments {
-            return false
-        }
-        if lhs.lastCheckpointIndex != rhs.lastCheckpointIndex {
-            return false
-        }
-        if lhs.isComplete != rhs.isComplete {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(recoveredSegments)
-        hasher.combine(lastCheckpointIndex)
-        hasher.combine(isComplete)
-    }
-}
-
+#if compiler(>=6)
+extension RecoveryResult: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2457,12 +2369,12 @@ public func FfiConverterTypeRecoveryResult_lift(_ buf: RustBuffer) throws -> Rec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRecoveryResult_lower(_ value: RecoveryResult) -> RustBuffer {
+@Sendable public func FfiConverterTypeRecoveryResult_lower(_ value: RecoveryResult) -> RustBuffer {
     return FfiConverterTypeRecoveryResult.lower(value)
 }
 
 
-public struct RedactionPlan {
+public struct RedactionPlan: Equatable, Hashable {
     public var targetSegmentIndex: UInt32
     public var blurredTiles: [TileId]
     public var mutedAudioSlices: Data
@@ -2478,39 +2390,15 @@ public struct RedactionPlan {
         self.audioSliceActions = audioSliceActions
         self.apply8pxGuardBand = apply8pxGuardBand
     }
+
+    
+
+    
 }
 
-
-
-extension RedactionPlan: Equatable, Hashable {
-    public static func ==(lhs: RedactionPlan, rhs: RedactionPlan) -> Bool {
-        if lhs.targetSegmentIndex != rhs.targetSegmentIndex {
-            return false
-        }
-        if lhs.blurredTiles != rhs.blurredTiles {
-            return false
-        }
-        if lhs.mutedAudioSlices != rhs.mutedAudioSlices {
-            return false
-        }
-        if lhs.audioSliceActions != rhs.audioSliceActions {
-            return false
-        }
-        if lhs.apply8pxGuardBand != rhs.apply8pxGuardBand {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(targetSegmentIndex)
-        hasher.combine(blurredTiles)
-        hasher.combine(mutedAudioSlices)
-        hasher.combine(audioSliceActions)
-        hasher.combine(apply8pxGuardBand)
-    }
-}
-
+#if compiler(>=6)
+extension RedactionPlan: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2547,12 +2435,12 @@ public func FfiConverterTypeRedactionPlan_lift(_ buf: RustBuffer) throws -> Reda
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRedactionPlan_lower(_ value: RedactionPlan) -> RustBuffer {
+@Sendable public func FfiConverterTypeRedactionPlan_lower(_ value: RedactionPlan) -> RustBuffer {
     return FfiConverterTypeRedactionPlan.lower(value)
 }
 
 
-public struct SegmentReport {
+public struct SegmentReport: Equatable, Hashable {
     public var segmentIndex: UInt32
     public var durationMs: UInt16
     public var isIdr: Bool
@@ -2568,39 +2456,15 @@ public struct SegmentReport {
         self.startPtsNs = startPtsNs
         self.endPtsNs = endPtsNs
     }
+
+    
+
+    
 }
 
-
-
-extension SegmentReport: Equatable, Hashable {
-    public static func ==(lhs: SegmentReport, rhs: SegmentReport) -> Bool {
-        if lhs.segmentIndex != rhs.segmentIndex {
-            return false
-        }
-        if lhs.durationMs != rhs.durationMs {
-            return false
-        }
-        if lhs.isIdr != rhs.isIdr {
-            return false
-        }
-        if lhs.startPtsNs != rhs.startPtsNs {
-            return false
-        }
-        if lhs.endPtsNs != rhs.endPtsNs {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(segmentIndex)
-        hasher.combine(durationMs)
-        hasher.combine(isIdr)
-        hasher.combine(startPtsNs)
-        hasher.combine(endPtsNs)
-    }
-}
-
+#if compiler(>=6)
+extension SegmentReport: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2637,12 +2501,12 @@ public func FfiConverterTypeSegmentReport_lift(_ buf: RustBuffer) throws -> Segm
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSegmentReport_lower(_ value: SegmentReport) -> RustBuffer {
+@Sendable public func FfiConverterTypeSegmentReport_lower(_ value: SegmentReport) -> RustBuffer {
     return FfiConverterTypeSegmentReport.lower(value)
 }
 
 
-public struct SegmentStatus {
+public struct SegmentStatus: Equatable, Hashable {
     public var segmentIndex: UInt32
     public var chainHash: Data
     public var isCheckpoint: Bool
@@ -2654,31 +2518,15 @@ public struct SegmentStatus {
         self.chainHash = chainHash
         self.isCheckpoint = isCheckpoint
     }
+
+    
+
+    
 }
 
-
-
-extension SegmentStatus: Equatable, Hashable {
-    public static func ==(lhs: SegmentStatus, rhs: SegmentStatus) -> Bool {
-        if lhs.segmentIndex != rhs.segmentIndex {
-            return false
-        }
-        if lhs.chainHash != rhs.chainHash {
-            return false
-        }
-        if lhs.isCheckpoint != rhs.isCheckpoint {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(segmentIndex)
-        hasher.combine(chainHash)
-        hasher.combine(isCheckpoint)
-    }
-}
-
+#if compiler(>=6)
+extension SegmentStatus: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2711,12 +2559,12 @@ public func FfiConverterTypeSegmentStatus_lift(_ buf: RustBuffer) throws -> Segm
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSegmentStatus_lower(_ value: SegmentStatus) -> RustBuffer {
+@Sendable public func FfiConverterTypeSegmentStatus_lower(_ value: SegmentStatus) -> RustBuffer {
     return FfiConverterTypeSegmentStatus.lower(value)
 }
 
 
-public struct SessionConfig {
+public struct SessionConfig: Equatable, Hashable {
     public var profileId: UInt8
     public var cryptoSuiteId: UInt16
     public var frameWidth: UInt32
@@ -2734,43 +2582,15 @@ public struct SessionConfig {
         self.fps = fps
         self.deviceModel = deviceModel
     }
+
+    
+
+    
 }
 
-
-
-extension SessionConfig: Equatable, Hashable {
-    public static func ==(lhs: SessionConfig, rhs: SessionConfig) -> Bool {
-        if lhs.profileId != rhs.profileId {
-            return false
-        }
-        if lhs.cryptoSuiteId != rhs.cryptoSuiteId {
-            return false
-        }
-        if lhs.frameWidth != rhs.frameWidth {
-            return false
-        }
-        if lhs.frameHeight != rhs.frameHeight {
-            return false
-        }
-        if lhs.fps != rhs.fps {
-            return false
-        }
-        if lhs.deviceModel != rhs.deviceModel {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(profileId)
-        hasher.combine(cryptoSuiteId)
-        hasher.combine(frameWidth)
-        hasher.combine(frameHeight)
-        hasher.combine(fps)
-        hasher.combine(deviceModel)
-    }
-}
-
+#if compiler(>=6)
+extension SessionConfig: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2809,12 +2629,12 @@ public func FfiConverterTypeSessionConfig_lift(_ buf: RustBuffer) throws -> Sess
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSessionConfig_lower(_ value: SessionConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeSessionConfig_lower(_ value: SessionConfig) -> RustBuffer {
     return FfiConverterTypeSessionConfig.lower(value)
 }
 
 
-public struct SessionSummary {
+public struct SessionSummary: Equatable, Hashable {
     public var totalSegments: UInt32
     public var finalChainHash: Data
     public var complete: Bool
@@ -2826,31 +2646,15 @@ public struct SessionSummary {
         self.finalChainHash = finalChainHash
         self.complete = complete
     }
+
+    
+
+    
 }
 
-
-
-extension SessionSummary: Equatable, Hashable {
-    public static func ==(lhs: SessionSummary, rhs: SessionSummary) -> Bool {
-        if lhs.totalSegments != rhs.totalSegments {
-            return false
-        }
-        if lhs.finalChainHash != rhs.finalChainHash {
-            return false
-        }
-        if lhs.complete != rhs.complete {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(totalSegments)
-        hasher.combine(finalChainHash)
-        hasher.combine(complete)
-    }
-}
-
+#if compiler(>=6)
+extension SessionSummary: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2883,12 +2687,12 @@ public func FfiConverterTypeSessionSummary_lift(_ buf: RustBuffer) throws -> Ses
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSessionSummary_lower(_ value: SessionSummary) -> RustBuffer {
+@Sendable public func FfiConverterTypeSessionSummary_lower(_ value: SessionSummary) -> RustBuffer {
     return FfiConverterTypeSessionSummary.lower(value)
 }
 
 
-public struct SignerCertificate {
+public struct SignerCertificate: Equatable, Hashable {
     public var certType: UInt8
     public var bytes: Data
 
@@ -2898,27 +2702,15 @@ public struct SignerCertificate {
         self.certType = certType
         self.bytes = bytes
     }
+
+    
+
+    
 }
 
-
-
-extension SignerCertificate: Equatable, Hashable {
-    public static func ==(lhs: SignerCertificate, rhs: SignerCertificate) -> Bool {
-        if lhs.certType != rhs.certType {
-            return false
-        }
-        if lhs.bytes != rhs.bytes {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(certType)
-        hasher.combine(bytes)
-    }
-}
-
+#if compiler(>=6)
+extension SignerCertificate: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -2949,12 +2741,12 @@ public func FfiConverterTypeSignerCertificate_lift(_ buf: RustBuffer) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSignerCertificate_lower(_ value: SignerCertificate) -> RustBuffer {
+@Sendable public func FfiConverterTypeSignerCertificate_lower(_ value: SignerCertificate) -> RustBuffer {
     return FfiConverterTypeSignerCertificate.lower(value)
 }
 
 
-public struct TileId {
+public struct TileId: Equatable, Hashable {
     public var row: UInt8
     public var col: UInt8
 
@@ -2964,27 +2756,15 @@ public struct TileId {
         self.row = row
         self.col = col
     }
+
+    
+
+    
 }
 
-
-
-extension TileId: Equatable, Hashable {
-    public static func ==(lhs: TileId, rhs: TileId) -> Bool {
-        if lhs.row != rhs.row {
-            return false
-        }
-        if lhs.col != rhs.col {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(row)
-        hasher.combine(col)
-    }
-}
-
+#if compiler(>=6)
+extension TileId: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3015,12 +2795,12 @@ public func FfiConverterTypeTileId_lift(_ buf: RustBuffer) throws -> TileId {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTileId_lower(_ value: TileId) -> RustBuffer {
+@Sendable public func FfiConverterTypeTileId_lower(_ value: TileId) -> RustBuffer {
     return FfiConverterTypeTileId.lower(value)
 }
 
 
-public struct TimeBoundsInfo {
+public struct TimeBoundsInfo: Equatable, Hashable {
     public var tMin: UInt64
     public var tMinIso: String?
     public var tMinSource: String
@@ -3042,51 +2822,15 @@ public struct TimeBoundsInfo {
         self.verifiedOffline = verifiedOffline
         self.tsaPqProtected = tsaPqProtected
     }
+
+    
+
+    
 }
 
-
-
-extension TimeBoundsInfo: Equatable, Hashable {
-    public static func ==(lhs: TimeBoundsInfo, rhs: TimeBoundsInfo) -> Bool {
-        if lhs.tMin != rhs.tMin {
-            return false
-        }
-        if lhs.tMinIso != rhs.tMinIso {
-            return false
-        }
-        if lhs.tMinSource != rhs.tMinSource {
-            return false
-        }
-        if lhs.tMax != rhs.tMax {
-            return false
-        }
-        if lhs.tMaxIso != rhs.tMaxIso {
-            return false
-        }
-        if lhs.tMaxSource != rhs.tMaxSource {
-            return false
-        }
-        if lhs.verifiedOffline != rhs.verifiedOffline {
-            return false
-        }
-        if lhs.tsaPqProtected != rhs.tsaPqProtected {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(tMin)
-        hasher.combine(tMinIso)
-        hasher.combine(tMinSource)
-        hasher.combine(tMax)
-        hasher.combine(tMaxIso)
-        hasher.combine(tMaxSource)
-        hasher.combine(verifiedOffline)
-        hasher.combine(tsaPqProtected)
-    }
-}
-
+#if compiler(>=6)
+extension TimeBoundsInfo: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3129,12 +2873,12 @@ public func FfiConverterTypeTimeBoundsInfo_lift(_ buf: RustBuffer) throws -> Tim
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimeBoundsInfo_lower(_ value: TimeBoundsInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeTimeBoundsInfo_lower(_ value: TimeBoundsInfo) -> RustBuffer {
     return FfiConverterTypeTimeBoundsInfo.lower(value)
 }
 
 
-public struct TimeToken {
+public struct TimeToken: Equatable, Hashable {
     public var tokenType: UInt8
     public var bytes: Data
 
@@ -3144,27 +2888,15 @@ public struct TimeToken {
         self.tokenType = tokenType
         self.bytes = bytes
     }
+
+    
+
+    
 }
 
-
-
-extension TimeToken: Equatable, Hashable {
-    public static func ==(lhs: TimeToken, rhs: TimeToken) -> Bool {
-        if lhs.tokenType != rhs.tokenType {
-            return false
-        }
-        if lhs.bytes != rhs.bytes {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(tokenType)
-        hasher.combine(bytes)
-    }
-}
-
+#if compiler(>=6)
+extension TimeToken: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3195,12 +2927,12 @@ public func FfiConverterTypeTimeToken_lift(_ buf: RustBuffer) throws -> TimeToke
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimeToken_lower(_ value: TimeToken) -> RustBuffer {
+@Sendable public func FfiConverterTypeTimeToken_lower(_ value: TimeToken) -> RustBuffer {
     return FfiConverterTypeTimeToken.lower(value)
 }
 
 
-public struct VerificationReport {
+public struct VerificationReport: Equatable, Hashable {
     public var authenticityStatus: String
     public var hardwareTrustRoot: String
     public var identityMode: String
@@ -3242,91 +2974,15 @@ public struct VerificationReport {
         self.telemetryEvalJson = telemetryEvalJson
         self.reportJson = reportJson
     }
+
+    
+
+    
 }
 
-
-
-extension VerificationReport: Equatable, Hashable {
-    public static func ==(lhs: VerificationReport, rhs: VerificationReport) -> Bool {
-        if lhs.authenticityStatus != rhs.authenticityStatus {
-            return false
-        }
-        if lhs.hardwareTrustRoot != rhs.hardwareTrustRoot {
-            return false
-        }
-        if lhs.identityMode != rhs.identityMode {
-            return false
-        }
-        if lhs.cryptoSuite != rhs.cryptoSuite {
-            return false
-        }
-        if lhs.pqProtection != rhs.pqProtection {
-            return false
-        }
-        if lhs.tMin != rhs.tMin {
-            return false
-        }
-        if lhs.tMax != rhs.tMax {
-            return false
-        }
-        if lhs.timeBounds != rhs.timeBounds {
-            return false
-        }
-        if lhs.completeness != rhs.completeness {
-            return false
-        }
-        if lhs.overallVerdict != rhs.overallVerdict {
-            return false
-        }
-        if lhs.ruleSetId != rhs.ruleSetId {
-            return false
-        }
-        if lhs.deviceModel != rhs.deviceModel {
-            return false
-        }
-        if lhs.physicalContextSummary != rhs.physicalContextSummary {
-            return false
-        }
-        if lhs.latestLeaf0 != rhs.latestLeaf0 {
-            return false
-        }
-        if lhs.leaf0SummaryJson != rhs.leaf0SummaryJson {
-            return false
-        }
-        if lhs.segmentLeaf0Json != rhs.segmentLeaf0Json {
-            return false
-        }
-        if lhs.telemetryEvalJson != rhs.telemetryEvalJson {
-            return false
-        }
-        if lhs.reportJson != rhs.reportJson {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(authenticityStatus)
-        hasher.combine(hardwareTrustRoot)
-        hasher.combine(identityMode)
-        hasher.combine(cryptoSuite)
-        hasher.combine(pqProtection)
-        hasher.combine(tMin)
-        hasher.combine(tMax)
-        hasher.combine(timeBounds)
-        hasher.combine(completeness)
-        hasher.combine(overallVerdict)
-        hasher.combine(ruleSetId)
-        hasher.combine(deviceModel)
-        hasher.combine(physicalContextSummary)
-        hasher.combine(latestLeaf0)
-        hasher.combine(leaf0SummaryJson)
-        hasher.combine(segmentLeaf0Json)
-        hasher.combine(telemetryEvalJson)
-        hasher.combine(reportJson)
-    }
-}
-
+#if compiler(>=6)
+extension VerificationReport: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3389,12 +3045,12 @@ public func FfiConverterTypeVerificationReport_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerificationReport_lower(_ value: VerificationReport) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerificationReport_lower(_ value: VerificationReport) -> RustBuffer {
     return FfiConverterTypeVerificationReport.lower(value)
 }
 
 
-public struct VerifiedAppAttestInfo {
+public struct VerifiedAppAttestInfo: Equatable, Hashable {
     public var isProductionEnv: Bool
     public var usedTestRoot: Bool
     public var rpIdHashHex: String
@@ -3412,43 +3068,15 @@ public struct VerifiedAppAttestInfo {
         self.credNotBeforeMs = credNotBeforeMs
         self.credNotAfterMs = credNotAfterMs
     }
+
+    
+
+    
 }
 
-
-
-extension VerifiedAppAttestInfo: Equatable, Hashable {
-    public static func ==(lhs: VerifiedAppAttestInfo, rhs: VerifiedAppAttestInfo) -> Bool {
-        if lhs.isProductionEnv != rhs.isProductionEnv {
-            return false
-        }
-        if lhs.usedTestRoot != rhs.usedTestRoot {
-            return false
-        }
-        if lhs.rpIdHashHex != rhs.rpIdHashHex {
-            return false
-        }
-        if lhs.credentialIdHex != rhs.credentialIdHex {
-            return false
-        }
-        if lhs.credNotBeforeMs != rhs.credNotBeforeMs {
-            return false
-        }
-        if lhs.credNotAfterMs != rhs.credNotAfterMs {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(isProductionEnv)
-        hasher.combine(usedTestRoot)
-        hasher.combine(rpIdHashHex)
-        hasher.combine(credentialIdHex)
-        hasher.combine(credNotBeforeMs)
-        hasher.combine(credNotAfterMs)
-    }
-}
-
+#if compiler(>=6)
+extension VerifiedAppAttestInfo: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3487,12 +3115,12 @@ public func FfiConverterTypeVerifiedAppAttestInfo_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerifiedAppAttestInfo_lower(_ value: VerifiedAppAttestInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerifiedAppAttestInfo_lower(_ value: VerifiedAppAttestInfo) -> RustBuffer {
     return FfiConverterTypeVerifiedAppAttestInfo.lower(value)
 }
 
 
-public struct VerifiedTsaToken {
+public struct VerifiedTsaToken: Equatable, Hashable {
     public var tokenDer: Data
     public var genTimeUnixMs: UInt64
     public var genTimeIso: String
@@ -3506,35 +3134,15 @@ public struct VerifiedTsaToken {
         self.genTimeIso = genTimeIso
         self.tsaPqProtected = tsaPqProtected
     }
+
+    
+
+    
 }
 
-
-
-extension VerifiedTsaToken: Equatable, Hashable {
-    public static func ==(lhs: VerifiedTsaToken, rhs: VerifiedTsaToken) -> Bool {
-        if lhs.tokenDer != rhs.tokenDer {
-            return false
-        }
-        if lhs.genTimeUnixMs != rhs.genTimeUnixMs {
-            return false
-        }
-        if lhs.genTimeIso != rhs.genTimeIso {
-            return false
-        }
-        if lhs.tsaPqProtected != rhs.tsaPqProtected {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(tokenDer)
-        hasher.combine(genTimeUnixMs)
-        hasher.combine(genTimeIso)
-        hasher.combine(tsaPqProtected)
-    }
-}
-
+#if compiler(>=6)
+extension VerifiedTsaToken: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3569,12 +3177,12 @@ public func FfiConverterTypeVerifiedTsaToken_lift(_ buf: RustBuffer) throws -> V
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerifiedTsaToken_lower(_ value: VerifiedTsaToken) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerifiedTsaToken_lower(_ value: VerifiedTsaToken) -> RustBuffer {
     return FfiConverterTypeVerifiedTsaToken.lower(value)
 }
 
 
-public struct VerifyOptions {
+public struct VerifyOptions: Equatable, Hashable {
     public var allowTestRoots: Bool
     public var verifyRedacted: Bool
     public var allowedAppIds: [String]
@@ -3586,31 +3194,15 @@ public struct VerifyOptions {
         self.verifyRedacted = verifyRedacted
         self.allowedAppIds = allowedAppIds
     }
+
+    
+
+    
 }
 
-
-
-extension VerifyOptions: Equatable, Hashable {
-    public static func ==(lhs: VerifyOptions, rhs: VerifyOptions) -> Bool {
-        if lhs.allowTestRoots != rhs.allowTestRoots {
-            return false
-        }
-        if lhs.verifyRedacted != rhs.verifyRedacted {
-            return false
-        }
-        if lhs.allowedAppIds != rhs.allowedAppIds {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(allowTestRoots)
-        hasher.combine(verifyRedacted)
-        hasher.combine(allowedAppIds)
-    }
-}
-
+#if compiler(>=6)
+extension VerifyOptions: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3643,19 +3235,26 @@ public func FfiConverterTypeVerifyOptions_lift(_ buf: RustBuffer) throws -> Veri
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerifyOptions_lower(_ value: VerifyOptions) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerifyOptions_lower(_ value: VerifyOptions) -> RustBuffer {
     return FfiConverterTypeVerifyOptions.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
-public enum AudioSliceAction {
+
+public enum AudioSliceAction: Equatable, Hashable {
     
     case mute
     case beep
+
+
+
+
+
 }
 
+#if compiler(>=6)
+extension AudioSliceAction: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3701,25 +3300,34 @@ public func FfiConverterTypeAudioSliceAction_lift(_ buf: RustBuffer) throws -> A
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAudioSliceAction_lower(_ value: AudioSliceAction) -> RustBuffer {
+@Sendable public func FfiConverterTypeAudioSliceAction_lower(_ value: AudioSliceAction) -> RustBuffer {
     return FfiConverterTypeAudioSliceAction.lower(value)
 }
 
 
 
-extension AudioSliceAction: Equatable, Hashable {}
-
-
-
-
-public enum DecodeError {
+public 
+enum DecodeError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
     case DecodeFailed(reason: String
     )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension DecodeError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3758,23 +3366,43 @@ public struct FfiConverterTypeDecodeError: FfiConverterRustBuffer {
 }
 
 
-extension DecodeError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDecodeError_lift(_ buf: RustBuffer) throws -> DecodeError {
+    return try FfiConverterTypeDecodeError.lift(buf)
+}
 
-extension DecodeError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDecodeError_lower(_ value: DecodeError) -> RustBuffer {
+    return FfiConverterTypeDecodeError.lower(value)
 }
 
 
-public enum EncodeError {
+public 
+enum EncodeError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
     case EncodeFailed(reason: String
     )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension EncodeError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3813,16 +3441,23 @@ public struct FfiConverterTypeEncodeError: FfiConverterRustBuffer {
 }
 
 
-extension EncodeError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEncodeError_lift(_ buf: RustBuffer) throws -> EncodeError {
+    return try FfiConverterTypeEncodeError.lift(buf)
+}
 
-extension EncodeError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEncodeError_lower(_ value: EncodeError) -> RustBuffer {
+    return FfiConverterTypeEncodeError.lower(value)
 }
 
 
-public enum EsperError {
+public 
+enum EsperError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -3840,8 +3475,21 @@ public enum EsperError {
     )
     case IoError(reason: String
     )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension EsperError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3928,16 +3576,23 @@ public struct FfiConverterTypeEsperError: FfiConverterRustBuffer {
 }
 
 
-extension EsperError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEsperError_lift(_ buf: RustBuffer) throws -> EsperError {
+    return try FfiConverterTypeEsperError.lift(buf)
+}
 
-extension EsperError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEsperError_lower(_ value: EsperError) -> RustBuffer {
+    return FfiConverterTypeEsperError.lower(value)
 }
 
 
-public enum SignerError {
+public 
+enum SignerError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -3946,8 +3601,21 @@ public enum SignerError {
     case SignatureFailed(reason: String
     )
     case KeyDestroyed
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension SignerError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3999,12 +3667,18 @@ public struct FfiConverterTypeSignerError: FfiConverterRustBuffer {
 }
 
 
-extension SignerError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSignerError_lift(_ buf: RustBuffer) throws -> SignerError {
+    return try FfiConverterTypeSignerError.lift(buf)
+}
 
-extension SignerError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSignerError_lower(_ value: SignerError) -> RustBuffer {
+    return FfiConverterTypeSignerError.lower(value)
 }
 
 #if swift(>=5.8)
@@ -4323,34 +3997,38 @@ fileprivate struct FfiConverterSequenceTypeTileId: FfiConverterRustBuffer {
         return seq
     }
 }
-public func applyRedaction(job: RedactionJob, reencoder: SegmentReencoder, outPath: String)throws  {try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func applyRedaction(job: RedactionJob, reencoder: SegmentReencoder, outPath: String)throws   {try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_apply_redaction(
-        FfiConverterTypeRedactionJob.lower(job),
-        FfiConverterTypeSegmentReencoder.lower(reencoder),
-        FfiConverterString.lower(outPath),$0
+        FfiConverterTypeRedactionJob_lower(job),
+        FfiConverterTypeSegmentReencoder_lower(reencoder),
+        FfiConverterString.lower(outPath),uniffiCallStatus
     )
 }
 }
-public func attachTmaxReceipt(path: String, receipt: Data)throws  {try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func attachTmaxReceipt(path: String, receipt: Data)throws   {try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_attach_tmax_receipt(
         FfiConverterString.lower(path),
-        FfiConverterData.lower(receipt),$0
+        FfiConverterData.lower(receipt),uniffiCallStatus
     )
 }
 }
-public func attachTmaxReceiptWithOptions(path: String, receipt: Data, allowTestRoots: Bool)throws  {try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func attachTmaxReceiptWithOptions(path: String, receipt: Data, allowTestRoots: Bool)throws   {try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_attach_tmax_receipt_with_options(
         FfiConverterString.lower(path),
         FfiConverterData.lower(receipt),
-        FfiConverterBool.lower(allowTestRoots),$0
+        FfiConverterBool.lower(allowTestRoots),uniffiCallStatus
     )
 }
 }
-public func buildSyntheticPhoto(width: UInt32, height: UInt32) -> Data {
+public func buildSyntheticPhoto(width: UInt32, height: UInt32) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_build_synthetic_photo(
         FfiConverterUInt32.lower(width),
-        FfiConverterUInt32.lower(height),$0
+        FfiConverterUInt32.lower(height),uniffiCallStatus
     )
 })
 }
@@ -4358,15 +4036,16 @@ public func buildSyntheticPhoto(width: UInt32, height: UInt32) -> Data {
  * Builds a deterministic X.509 App Attest CBOR attestation envelope signed by the
  * Esper Test App Attestation PKI (permitted only under `allow_test_roots = true`).
  */
-public func buildTestAppAttestEnvelope(dskP256Compressed: Data, dskMldsa65: Data, appId: String, productionAaguid: Bool, notBeforeMs: UInt64, notAfterMs: UInt64)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func buildTestAppAttestEnvelope(dskP256Compressed: Data, dskMldsa65: Data, appId: String, productionAaguid: Bool, notBeforeMs: UInt64, notAfterMs: UInt64)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_build_test_app_attest_envelope(
         FfiConverterData.lower(dskP256Compressed),
         FfiConverterData.lower(dskMldsa65),
         FfiConverterString.lower(appId),
         FfiConverterBool.lower(productionAaguid),
         FfiConverterUInt64.lower(notBeforeMs),
-        FfiConverterUInt64.lower(notAfterMs),$0
+        FfiConverterUInt64.lower(notAfterMs),uniffiCallStatus
     )
 })
 }
@@ -4374,103 +4053,116 @@ public func buildTestAppAttestEnvelope(dskP256Compressed: Data, dskMldsa65: Data
  * Builds a deterministic software-mock ML-DSA-65 `TimeStampToken` (DER) for testing only.
  * Production verifiers (`allow_test_roots = false`) always reject tokens signed by this key.
  */
-public func buildTestTsaTokenMldsa65(digest: Data, genTimeUnixMs: UInt64)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func buildTestTsaTokenMldsa65(digest: Data, genTimeUnixMs: UInt64)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_build_test_tsa_token_mldsa65(
         FfiConverterData.lower(digest),
-        FfiConverterUInt64.lower(genTimeUnixMs),$0
+        FfiConverterUInt64.lower(genTimeUnixMs),uniffiCallStatus
     )
 })
 }
-public func buildTsaRequest(digest: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func buildTsaRequest(digest: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_build_tsa_request(
-        FfiConverterData.lower(digest),$0
+        FfiConverterData.lower(digest),uniffiCallStatus
     )
 })
 }
-public func capturePhoto(input: PhotoInput, signer: HardwareSigner, tMin: TimeToken)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func capturePhoto(input: PhotoInput, signer: HardwareSigner, tMin: TimeToken)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_capture_photo(
-        FfiConverterTypePhotoInput.lower(input),
-        FfiConverterTypeHardwareSigner.lower(signer),
-        FfiConverterTypeTimeToken.lower(tMin),$0
+        FfiConverterTypePhotoInput_lower(input),
+        FfiConverterTypeHardwareSigner_lower(signer),
+        FfiConverterTypeTimeToken_lower(tMin),uniffiCallStatus
     )
 })
 }
-public func decodeLeaf0Cbor(leaf0Cbor: Data)throws  -> DecodedLeaf0Report {
-    return try  FfiConverterTypeDecodedLeaf0Report.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func decodeLeaf0Cbor(leaf0Cbor: Data)throws  -> DecodedLeaf0Report  {
+    return try  FfiConverterTypeDecodedLeaf0Report_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_decode_leaf0_cbor(
-        FfiConverterData.lower(leaf0Cbor),$0
+        FfiConverterData.lower(leaf0Cbor),uniffiCallStatus
     )
 })
 }
-public func defaultUnavailableLeaf0Cbor(captureUs: UInt64) -> Data {
+public func defaultUnavailableLeaf0Cbor(captureUs: UInt64) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_default_unavailable_leaf0_cbor(
-        FfiConverterUInt64.lower(captureUs),$0
+        FfiConverterUInt64.lower(captureUs),uniffiCallStatus
     )
 })
 }
-public func esperVersion() -> String {
+public func esperVersion() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_esper_ffi_fn_func_esper_version($0
+        uniffiCallStatus in
+    uniffi_esper_ffi_fn_func_esper_version(uniffiCallStatus
     )
 })
 }
-public func evaluateLeaf0Cbor(leaf0Cbor: Data)throws  -> Leaf0EvalReport {
-    return try  FfiConverterTypeLeaf0EvalReport.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func evaluateLeaf0Cbor(leaf0Cbor: Data)throws  -> Leaf0EvalReport  {
+    return try  FfiConverterTypeLeaf0EvalReport_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_evaluate_leaf0_cbor(
-        FfiConverterData.lower(leaf0Cbor),$0
+        FfiConverterData.lower(leaf0Cbor),uniffiCallStatus
     )
 })
 }
 /**
  * Computes `Final_Chain_Hash` from the embedded `EsperManifest` in an `.mp4` or `.jpg` buffer.
  */
-public func extractFinalChainHash(mediaBytes: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func extractFinalChainHash(mediaBytes: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_extract_final_chain_hash(
-        FfiConverterData.lower(mediaBytes),$0
+        FfiConverterData.lower(mediaBytes),uniffiCallStatus
     )
 })
 }
-public func mldsa65PubkeyFromSeed(seed: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func mldsa65PubkeyFromSeed(seed: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_mldsa65_pubkey_from_seed(
-        FfiConverterData.lower(seed),$0
+        FfiConverterData.lower(seed),uniffiCallStatus
     )
 })
 }
-public func mldsa65SignWithSeed(seed: Data, message: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func mldsa65SignWithSeed(seed: Data, message: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_mldsa65_sign_with_seed(
         FfiConverterData.lower(seed),
-        FfiConverterData.lower(message),$0
+        FfiConverterData.lower(message),uniffiCallStatus
     )
 })
 }
-public func planRedaction(path: String, plan: RedactionPlan)throws  -> RedactionJob {
-    return try  FfiConverterTypeRedactionJob.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func planRedaction(path: String, plan: RedactionPlan)throws  -> RedactionJob  {
+    return try  FfiConverterTypeRedactionJob_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_plan_redaction(
         FfiConverterString.lower(path),
-        FfiConverterTypeRedactionPlan.lower(plan),$0
+        FfiConverterTypeRedactionPlan_lower(plan),uniffiCallStatus
     )
 })
 }
-public func recoverSession(journalPath: String, mediaPath: String)throws  -> RecoveryResult {
-    return try  FfiConverterTypeRecoveryResult.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func recoverSession(journalPath: String, mediaPath: String)throws  -> RecoveryResult  {
+    return try  FfiConverterTypeRecoveryResult_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_recover_session(
         FfiConverterString.lower(journalPath),
-        FfiConverterString.lower(mediaPath),$0
+        FfiConverterString.lower(mediaPath),uniffiCallStatus
     )
 })
 }
-public func redactJpegTiles(jpegBytes: Data, wipedTiles: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func redactJpegTiles(jpegBytes: Data, wipedTiles: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_redact_jpeg_tiles(
         FfiConverterData.lower(jpegBytes),
-        FfiConverterData.lower(wipedTiles),$0
+        FfiConverterData.lower(wipedTiles),uniffiCallStatus
     )
 })
 }
@@ -4479,42 +4171,46 @@ public func redactJpegTiles(jpegBytes: Data, wipedTiles: Data)throws  -> Data {
  * pinned Apple App Attestation Root CA (or Esper's deterministic test root when
  * `allow_test_roots = true`) and the caller's hybrid DSK public keys.
  */
-public func verifyAppAttestEnrollment(attestationCbor: Data, dskP256Compressed: Data, dskMldsa65: Data, expectedAppId: String?, allowDevEnv: Bool, allowTestRoots: Bool)throws  -> VerifiedAppAttestInfo {
-    return try  FfiConverterTypeVerifiedAppAttestInfo.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func verifyAppAttestEnrollment(attestationCbor: Data, dskP256Compressed: Data, dskMldsa65: Data, expectedAppId: String?, allowDevEnv: Bool, allowTestRoots: Bool)throws  -> VerifiedAppAttestInfo  {
+    return try  FfiConverterTypeVerifiedAppAttestInfo_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_verify_app_attest_enrollment(
         FfiConverterData.lower(attestationCbor),
         FfiConverterData.lower(dskP256Compressed),
         FfiConverterData.lower(dskMldsa65),
         FfiConverterOptionString.lower(expectedAppId),
         FfiConverterBool.lower(allowDevEnv),
-        FfiConverterBool.lower(allowTestRoots),$0
+        FfiConverterBool.lower(allowTestRoots),uniffiCallStatus
     )
 })
 }
-public func verifyFile(path: String, options: VerifyOptions, decoder: FrameDecoder?) -> VerificationReport {
-    return try!  FfiConverterTypeVerificationReport.lift(try! rustCall() {
+public func verifyFile(path: String, options: VerifyOptions, decoder: FrameDecoder?) -> VerificationReport  {
+    return try!  FfiConverterTypeVerificationReport_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_verify_file(
         FfiConverterString.lower(path),
-        FfiConverterTypeVerifyOptions.lower(options),
-        FfiConverterOptionTypeFrameDecoder.lower(decoder),$0
+        FfiConverterTypeVerifyOptions_lower(options),
+        FfiConverterOptionTypeFrameDecoder.lower(decoder),uniffiCallStatus
     )
 })
 }
-public func verifyMediaBytes(bytes: Data, options: VerifyOptions, decoder: FrameDecoder?) -> VerificationReport {
-    return try!  FfiConverterTypeVerificationReport.lift(try! rustCall() {
+public func verifyMediaBytes(bytes: Data, options: VerifyOptions, decoder: FrameDecoder?) -> VerificationReport  {
+    return try!  FfiConverterTypeVerificationReport_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_verify_media_bytes(
         FfiConverterData.lower(bytes),
-        FfiConverterTypeVerifyOptions.lower(options),
-        FfiConverterOptionTypeFrameDecoder.lower(decoder),$0
+        FfiConverterTypeVerifyOptions_lower(options),
+        FfiConverterOptionTypeFrameDecoder.lower(decoder),uniffiCallStatus
     )
 })
 }
-public func verifyTsaResponse(respBytes: Data, expectedDigest: Data?, allowTestRoots: Bool)throws  -> VerifiedTsaToken {
-    return try  FfiConverterTypeVerifiedTsaToken.lift(try rustCallWithError(FfiConverterTypeEsperError.lift) {
+public func verifyTsaResponse(respBytes: Data, expectedDigest: Data?, allowTestRoots: Bool)throws  -> VerifiedTsaToken  {
+    return try  FfiConverterTypeVerifiedTsaToken_lift(try rustCallWithError(FfiConverterTypeEsperError_lift) {
+        uniffiCallStatus in
     uniffi_esper_ffi_fn_func_verify_tsa_response(
         FfiConverterData.lower(respBytes),
         FfiConverterOptionData.lower(expectedDigest),
-        FfiConverterBool.lower(allowTestRoots),$0
+        FfiConverterBool.lower(allowTestRoots),uniffiCallStatus
     )
 })
 }
@@ -4526,126 +4222,126 @@ private enum InitializationResult {
 }
 // Use a global variable to perform the versioning checks. Swift ensures that
 // the code inside is only computed once.
-private var initializationResult: InitializationResult = {
+private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 26
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_esper_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_apply_redaction() != 16159) {
+    if (uniffi_esper_ffi_checksum_func_apply_redaction() != 5312) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_attach_tmax_receipt() != 54661) {
+    if (uniffi_esper_ffi_checksum_func_attach_tmax_receipt() != 41504) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_attach_tmax_receipt_with_options() != 35236) {
+    if (uniffi_esper_ffi_checksum_func_attach_tmax_receipt_with_options() != 6534) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_build_synthetic_photo() != 43493) {
+    if (uniffi_esper_ffi_checksum_func_build_synthetic_photo() != 12068) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_build_test_app_attest_envelope() != 45578) {
+    if (uniffi_esper_ffi_checksum_func_build_test_app_attest_envelope() != 16709) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_build_test_tsa_token_mldsa65() != 29897) {
+    if (uniffi_esper_ffi_checksum_func_build_test_tsa_token_mldsa65() != 8288) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_build_tsa_request() != 57887) {
+    if (uniffi_esper_ffi_checksum_func_build_tsa_request() != 13722) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_capture_photo() != 21677) {
+    if (uniffi_esper_ffi_checksum_func_capture_photo() != 2782) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_decode_leaf0_cbor() != 49670) {
+    if (uniffi_esper_ffi_checksum_func_decode_leaf0_cbor() != 40457) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_default_unavailable_leaf0_cbor() != 57190) {
+    if (uniffi_esper_ffi_checksum_func_default_unavailable_leaf0_cbor() != 42597) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_esper_version() != 45987) {
+    if (uniffi_esper_ffi_checksum_func_esper_version() != 41348) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_evaluate_leaf0_cbor() != 49045) {
+    if (uniffi_esper_ffi_checksum_func_evaluate_leaf0_cbor() != 297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_extract_final_chain_hash() != 26379) {
+    if (uniffi_esper_ffi_checksum_func_extract_final_chain_hash() != 59363) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_mldsa65_pubkey_from_seed() != 31504) {
+    if (uniffi_esper_ffi_checksum_func_mldsa65_pubkey_from_seed() != 40634) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_mldsa65_sign_with_seed() != 13739) {
+    if (uniffi_esper_ffi_checksum_func_mldsa65_sign_with_seed() != 188) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_plan_redaction() != 41943) {
+    if (uniffi_esper_ffi_checksum_func_plan_redaction() != 27534) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_recover_session() != 13520) {
+    if (uniffi_esper_ffi_checksum_func_recover_session() != 33094) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_redact_jpeg_tiles() != 58725) {
+    if (uniffi_esper_ffi_checksum_func_redact_jpeg_tiles() != 59533) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_verify_app_attest_enrollment() != 57507) {
+    if (uniffi_esper_ffi_checksum_func_verify_app_attest_enrollment() != 53786) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_verify_file() != 33367) {
+    if (uniffi_esper_ffi_checksum_func_verify_file() != 14272) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_verify_media_bytes() != 44220) {
+    if (uniffi_esper_ffi_checksum_func_verify_media_bytes() != 51401) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_func_verify_tsa_response() != 50061) {
+    if (uniffi_esper_ffi_checksum_func_verify_tsa_response() != 24834) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_capturesession_on_init_segment() != 18787) {
+    if (uniffi_esper_ffi_checksum_method_capturesession_on_init_segment() != 11991) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_capturesession_on_media_segment() != 65484) {
+    if (uniffi_esper_ffi_checksum_method_capturesession_on_media_segment() != 62876) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_capturesession_push_audio_pcm() != 54096) {
+    if (uniffi_esper_ffi_checksum_method_capturesession_push_audio_pcm() != 54430) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_capturesession_push_segment_frame() != 6001) {
+    if (uniffi_esper_ffi_checksum_method_capturesession_push_segment_frame() != 15104) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_capturesession_push_video_frame() != 2610) {
+    if (uniffi_esper_ffi_checksum_method_capturesession_push_video_frame() != 38058) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_capturesession_stop() != 11631) {
+    if (uniffi_esper_ffi_checksum_method_capturesession_stop() != 27831) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_framedecoder_decode_segment() != 31538) {
+    if (uniffi_esper_ffi_checksum_method_framedecoder_decode_segment() != 45259) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_hardwaresigner_public_keys() != 40510) {
+    if (uniffi_esper_ffi_checksum_method_hardwaresigner_public_keys() != 14671) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_hardwaresigner_signer_certificate() != 29055) {
+    if (uniffi_esper_ffi_checksum_method_hardwaresigner_signer_certificate() != 25860) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_hardwaresigner_sign_p256() != 42109) {
+    if (uniffi_esper_ffi_checksum_method_hardwaresigner_sign_p256() != 35942) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_hardwaresigner_sign_mldsa65() != 45714) {
+    if (uniffi_esper_ffi_checksum_method_hardwaresigner_sign_mldsa65() != 40964) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_hardwaresigner_destroy() != 17788) {
+    if (uniffi_esper_ffi_checksum_method_hardwaresigner_destroy() != 4761) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_redactionjob_source_path() != 54034) {
+    if (uniffi_esper_ffi_checksum_method_redactionjob_source_path() != 466) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_redactionjob_target_segment() != 12411) {
+    if (uniffi_esper_ffi_checksum_method_redactionjob_target_segment() != 2722) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_method_segmentreencoder_reencode() != 19395) {
+    if (uniffi_esper_ffi_checksum_method_segmentreencoder_reencode() != 57611) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_esper_ffi_checksum_constructor_capturesession_start() != 22541) {
+    if (uniffi_esper_ffi_checksum_constructor_capturesession_start() != 63138) {
         return InitializationResult.apiChecksumMismatch
     }
 
@@ -4655,7 +4351,9 @@ private var initializationResult: InitializationResult = {
     return InitializationResult.ok
 }()
 
-private func uniffiEnsureInitialized() {
+// Make the ensure init function public so that other modules which have external type references to
+// our types can call it.
+public func uniffiEnsureEsperFfiInitialized() {
     switch initializationResult {
     case .ok:
         break
