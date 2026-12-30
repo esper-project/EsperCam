@@ -98,10 +98,7 @@ private enum GalleryMediaHelpers {
     }
 
     static func formattedStandaloneTitle(for url: URL?, displayName: String? = nil) -> (title: String, subtitle: String?) {
-        let isPhoto: Bool = {
-            guard let ext = url?.pathExtension.lowercased() else { return true }
-            return ext == "jpg" || ext == "jpeg"
-        }()
+        let isPhoto: Bool = url.map { EsperMediaTypeHelper.isPhotoURL($0) } ?? true
         if let displayName {
             let clean = EsperImportValidator.sanitizedDisplayFilename(displayName, fallbackIsPhoto: isPhoto)
             return (clean, "Imported")
@@ -604,11 +601,25 @@ public struct GalleryViewerView: View {
         Task { @MainActor in
             do {
                 let baseDir = try EsperAlbumService.prepareProtectedImportDirectory()
-                let sourceURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
-                    for: asset,
-                    storageManager: storage,
-                    albumService: album
-                )
+                let hasEdits = album.hasPhotosEdits(for: asset)
+                let sourceURL: URL
+                var tempExportURL: URL? = nil
+                if hasEdits {
+                    let editedURL = try await album.exportEditedRenderBytes(for: asset)
+                    sourceURL = editedURL
+                    tempExportURL = editedURL
+                } else {
+                    sourceURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
+                        for: asset,
+                        storageManager: storage,
+                        albumService: album
+                    )
+                }
+                defer {
+                    if let tempExportURL {
+                        EsperAlbumService.cleanupTemporaryImportIfOwned(tempExportURL)
+                    }
+                }
                 let pkg = try await GalleryMediaHelpers.prepareSharePackage(
                     sourceURL: sourceURL,
                     isPhoto: asset.mediaType == .image,
@@ -700,7 +711,7 @@ private struct GalleryGridCell: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .task(id: asset.localIdentifier) {
+            .task(id: "\(asset.localIdentifier)_\(albumService.assetChangeTokens[asset.localIdentifier] ?? 0)") {
                 if let cached = albumService.cachedThumbnail(for: asset, targetSize: GalleryMediaHelpers.gridThumbnailTargetSize) {
                     thumbnail = cached
                     return
@@ -790,7 +801,14 @@ private struct GalleryPagedViewer: View {
     let onClose: () -> Void
     let onRecentlyDeletedNotice: (String, String) -> Void
 
-    private struct LoadedPageMetadata {
+    struct LoadedPageMetadata {
+        var editedURL: URL? = nil
+        var editedImage: UIImage? = nil
+        var editedReport: VerificationReport? = nil
+        var originalURL: URL? = nil
+        var originalImage: UIImage? = nil
+        var originalReport: VerificationReport? = nil
+        var hasVerifiedOriginal: Bool = false
         var mediaURL: URL?
         var displayImage: UIImage?
         var report: VerificationReport?
@@ -800,6 +818,7 @@ private struct GalleryPagedViewer: View {
     }
 
     @State private var currentAssetId: String
+    @State private var versionModeByAssetId: [String: EsperPhotoVersionMode] = [:]
     @State private var isChromeVisible: Bool = true
     @State private var activePageZoomScale: CGFloat = 1.0
     @State private var dragOffset: CGSize = .zero
@@ -855,16 +874,50 @@ private struct GalleryPagedViewer: View {
         metadataByAssetId[currentAssetId]
     }
 
+    private func versionMode(for assetId: String) -> EsperPhotoVersionMode {
+        guard metadataByAssetId[assetId]?.hasVerifiedOriginal == true else {
+            return .original
+        }
+        return versionModeByAssetId[assetId] ?? .edited
+    }
+
+    private var activeVersionMode: EsperPhotoVersionMode {
+        versionMode(for: currentAssetId)
+    }
+
+    private var activeHasVerifiedOriginal: Bool {
+        activeMetadata?.hasVerifiedOriginal ?? false
+    }
+
+    private var isViewingEditedFromVerifiedOriginal: Bool {
+        activeHasVerifiedOriginal && activeVersionMode == .edited
+    }
+
     private var activeReport: VerificationReport? {
-        activeMetadata?.report
+        if activeHasVerifiedOriginal {
+            return activeVersionMode == .edited
+                ? (activeMetadata?.editedReport ?? activeMetadata?.report)
+                : (activeMetadata?.originalReport ?? activeMetadata?.report)
+        }
+        return activeMetadata?.report
     }
 
     private var activeMediaURL: URL? {
-        activeMetadata?.mediaURL
+        if activeHasVerifiedOriginal {
+            return activeVersionMode == .edited
+                ? (activeMetadata?.editedURL ?? activeMetadata?.mediaURL)
+                : (activeMetadata?.originalURL ?? activeMetadata?.mediaURL)
+        }
+        return activeMetadata?.mediaURL
     }
 
     private var activeDisplayImage: UIImage? {
-        activeMetadata?.displayImage
+        if activeHasVerifiedOriginal {
+            return activeVersionMode == .edited
+                ? (activeMetadata?.editedImage ?? activeMetadata?.displayImage)
+                : (activeMetadata?.originalImage ?? activeMetadata?.displayImage)
+        }
+        return activeMetadata?.displayImage
     }
 
     private var activeIsPhoto: Bool {
@@ -872,11 +925,13 @@ private struct GalleryPagedViewer: View {
     }
 
     private var activeHasRedactions: Bool {
-        activeMetadata?.hasRedactions ?? false
+        guard !isViewingEditedFromVerifiedOriginal else { return false }
+        return activeMetadata?.hasRedactions ?? false
     }
 
     private var activeCanRedact: Bool {
-        activeIsPhoto
+        !isViewingEditedFromVerifiedOriginal
+            && activeIsPhoto
             && activeReport?.mediaClassification == .authentic
             && !(activeReport?.isVerifiedRedactedExact ?? false)
     }
@@ -916,6 +971,7 @@ private struct GalleryPagedViewer: View {
                     GalleryMediaPage(
                         asset: asset,
                         isActive: asset.localIdentifier == currentAssetId,
+                        versionMode: versionMode(for: asset.localIdentifier),
                         refreshToken: pageRefreshTokens[asset.localIdentifier] ?? 0,
                         albumService: albumService,
                         storageManager: storageManager,
@@ -957,15 +1013,11 @@ private struct GalleryPagedViewer: View {
                                 }
                             }
                         },
-                        onMetadataUpdated: { assetId, url, image, report, isPhoto, hasRedactions, errorMsg in
-                            metadataByAssetId[assetId] = LoadedPageMetadata(
-                                mediaURL: url,
-                                displayImage: image,
-                                report: report,
-                                isPhoto: isPhoto,
-                                hasRedactions: hasRedactions,
-                                errorMessage: errorMsg
-                            )
+                        onMetadataUpdated: { assetId, updatedMeta in
+                            metadataByAssetId[assetId] = updatedMeta
+                            if !updatedMeta.hasVerifiedOriginal {
+                                versionModeByAssetId.removeValue(forKey: assetId)
+                            }
                         }
                     )
                     .tag(asset.localIdentifier)
@@ -982,6 +1034,19 @@ private struct GalleryPagedViewer: View {
                 VStack(spacing: 0) {
                     topChromeBar
                     Spacer()
+                    if activeHasVerifiedOriginal {
+                        EsperVersionTogglePill(
+                            mode: Binding(
+                                get: { activeVersionMode },
+                                set: { newMode in
+                                    versionModeByAssetId[currentAssetId] = newMode
+                                    activePageZoomScale = 1.0
+                                }
+                            )
+                        )
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    }
                     bottomChromeBar
                 }
                 .transition(.opacity)
@@ -1044,7 +1109,10 @@ private struct GalleryPagedViewer: View {
                 }
             }
         }
-        .onChange(of: currentAssetId) { _, newId in
+        .onChange(of: currentAssetId) { oldId, newId in
+            if oldId != newId {
+                versionModeByAssetId.removeValue(forKey: oldId)
+            }
             selectedAssetId = newId
             activePageZoomScale = 1.0
             activeShowRedactionOverlay = true
@@ -1076,6 +1144,14 @@ private struct GalleryPagedViewer: View {
                     mediaURL: url,
                     isDeveloperMode: isDeveloperMode,
                     captureLeaf0s: [],
+                    isEditedFromVerifiedOriginal: isViewingEditedFromVerifiedOriginal,
+                    onViewEsperOriginal: isViewingEditedFromVerifiedOriginal ? {
+                        showDetailsSheet = false
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            versionModeByAssetId[currentAssetId] = .original
+                            activePageZoomScale = 1.0
+                        }
+                    } : nil,
                     onShare: {
                         showDetailsSheet = false
                         prepareAndPresentShare()
@@ -1153,7 +1229,11 @@ private struct GalleryPagedViewer: View {
                 Spacer(minLength: 8)
 
                 if let report = activeReport {
-                    SealBadgeView(report: report, compact: true) {
+                    SealBadgeView(
+                        report: report,
+                        compact: true,
+                        isEditedFromVerifiedOriginal: isViewingEditedFromVerifiedOriginal
+                    ) {
                         showDetailsSheet = true
                     }
                 } else if activeErrorMessage != nil {
@@ -1333,8 +1413,13 @@ private struct GalleryPagedViewer: View {
             do {
                 let baseDir = try EsperAlbumService.prepareProtectedImportDirectory()
                 let sourceURL: URL
+                var tempExportURL: URL? = nil
                 if let existing = activeMediaURL, FileManager.default.fileExists(atPath: existing.path) {
                     sourceURL = existing
+                } else if isViewingEditedFromVerifiedOriginal {
+                    let editedURL = try await album.exportEditedRenderBytes(for: asset)
+                    sourceURL = editedURL
+                    tempExportURL = editedURL
                 } else {
                     sourceURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
                         for: asset,
@@ -1342,6 +1427,11 @@ private struct GalleryPagedViewer: View {
                         albumService: album
                     )
                     updateCachedMediaURL(sourceURL, for: asset)
+                }
+                defer {
+                    if let tempExportURL {
+                        EsperAlbumService.cleanupTemporaryImportIfOwned(tempExportURL)
+                    }
                 }
                 let pkg = try await GalleryMediaHelpers.prepareSharePackage(
                     sourceURL: sourceURL,
@@ -1417,6 +1507,7 @@ private struct GalleryPagedViewer: View {
 private struct GalleryMediaPage: View {
     let asset: PHAsset
     let isActive: Bool
+    let versionMode: EsperPhotoVersionMode
     let refreshToken: UInt64
     let albumService: EsperAlbumService
     let storageManager: EsperStorageManager
@@ -1430,11 +1521,23 @@ private struct GalleryMediaPage: View {
     let onZoomChanged: (CGFloat) -> Void
     let onDismissDragChanged: (CGSize) -> Void
     let onDismissDragEnded: (CGSize, CGFloat) -> Void
-    let onMetadataUpdated: (String, URL?, UIImage?, VerificationReport?, Bool, Bool, String?) -> Void
+    let onMetadataUpdated: (String, GalleryPagedViewer.LoadedPageMetadata) -> Void
 
     @State private var mediaURL: URL?
     @State private var displayImage: UIImage?
     @State private var report: VerificationReport?
+    @State private var editedURL: URL?
+    @State private var editedImage: UIImage?
+    @State private var editedReport: VerificationReport?
+    @State private var originalURL: URL?
+    @State private var originalImage: UIImage?
+    @State private var originalReport: VerificationReport?
+    @State private var hasVerifiedOriginal: Bool = false
+    @State private var editedBufferTransform: CGAffineTransform = .identity
+    @State private var editedBufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
+    @State private var originalBufferTransform: CGAffineTransform = .identity
+    @State private var originalBufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
+    @State private var ownedTempURLs: [URL] = []
     @State private var isLoading: Bool = false
     @State private var player: AVPlayer?
     @State private var timeObserverToken: Any?
@@ -1444,6 +1547,8 @@ private struct GalleryMediaPage: View {
     @State private var bufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
     @State private var photoExifOrientation: UInt32 = 1
     @State private var photoTileGrid: EsperRedactionTileGrid = .uniform
+    @State private var originalPhotoExifOrientation: UInt32 = 1
+    @State private var originalPhotoTileGrid: EsperRedactionTileGrid = .uniform
     @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
@@ -1451,12 +1556,20 @@ private struct GalleryMediaPage: View {
         asset.mediaType == .image
     }
 
+    private var effectiveMode: EsperPhotoVersionMode {
+        hasVerifiedOriginal ? versionMode : .original
+    }
+
+    private var isViewingEditedFromVerifiedOriginal: Bool {
+        hasVerifiedOriginal && effectiveMode == .edited
+    }
+
     private var summary: EsperVerificationSummary? {
         report.map { EsperVerificationSummary(report: $0) }
     }
 
     private var activeRedactedUiTiles: Set<Int> {
-        guard isPhoto, let summary = summary else { return [] }
+        guard isPhoto, !isViewingEditedFromVerifiedOriginal, let summary = summary else { return [] }
         let bufTiles = summary.redactionMap.flatMap { $0.redactedTiles.map { Int($0) - 1 } }
         return Set(bufTiles.map {
             EsperTileOrientationMapper.bufferToUiIndex(bufIndex: $0, exifOrientation: photoExifOrientation)
@@ -1540,18 +1653,30 @@ private struct GalleryMediaPage: View {
                     }
                 )
                 .padding(.horizontal, 12)
-                .padding(.bottom, 76)
+                .padding(.bottom, hasVerifiedOriginal ? 128 : 76)
             }
         }
-        .task(id: "\(asset.localIdentifier)_\(refreshToken)") {
+        .task(id: "\(asset.localIdentifier)_\(refreshToken)_\(albumService.assetChangeTokens[asset.localIdentifier] ?? 0)") {
             await loadPage()
         }
+        .onChange(of: versionMode) { _, newMode in
+            guard hasVerifiedOriginal else { return }
+            applyVersionMode(newMode)
+            onZoomChanged(1.0)
+            publishMetadata()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .esperTMaxQueueUpgraded)) { _ in
-            guard isActive, let url = mediaURL, FileManager.default.fileExists(atPath: url.path) else { return }
+            let targetURL = originalURL ?? mediaURL
+            guard isActive, let url = targetURL, FileManager.default.fileExists(atPath: url.path) else { return }
             Task {
                 let updated = await EsperCore.verify(at: url, allowTestRoots: allowDevTestRoots, verifyRedacted: true)
                 guard !Task.isCancelled else { return }
-                self.report = updated
+                if originalURL == url {
+                    self.originalReport = updated
+                }
+                if self.mediaURL == url {
+                    self.report = updated
+                }
                 publishMetadata()
             }
         }
@@ -1599,14 +1724,78 @@ private struct GalleryMediaPage: View {
     }
 
     private func publishMetadata() {
-        let hasRedactions = !(summary?.redactionMap.isEmpty ?? true)
-        onMetadataUpdated(asset.localIdentifier, mediaURL, displayImage, report, isPhoto, hasRedactions, errorMessage)
+        let hasRedactions = !isViewingEditedFromVerifiedOriginal && !(summary?.redactionMap.isEmpty ?? true)
+        var meta = GalleryPagedViewer.LoadedPageMetadata(
+            editedURL: editedURL,
+            editedImage: editedImage,
+            editedReport: editedReport,
+            originalURL: originalURL,
+            originalImage: originalImage,
+            originalReport: originalReport,
+            hasVerifiedOriginal: hasVerifiedOriginal,
+            mediaURL: mediaURL,
+            displayImage: displayImage,
+            report: report,
+            isPhoto: isPhoto,
+            hasRedactions: hasRedactions,
+            errorMessage: errorMessage
+        )
+        if !isViewingEditedFromVerifiedOriginal, let orig = originalURL {
+            meta.originalURL = orig
+        }
+        onMetadataUpdated(asset.localIdentifier, meta)
+    }
+
+    private func cleanupOwnedTempURLs() {
+        for url in ownedTempURLs {
+            EsperAlbumService.cleanupTemporaryImportIfOwned(url)
+        }
+        ownedTempURLs.removeAll()
+    }
+
+    private func applyVersionMode(_ target: EsperPhotoVersionMode) {
+        if hasVerifiedOriginal && target == .edited {
+            self.mediaURL = editedURL
+            self.report = editedReport
+            if isPhoto {
+                self.displayImage = editedImage
+                self.photoExifOrientation = 1
+                self.photoTileGrid = .uniform
+            } else if let url = editedURL {
+                self.bufferTransform = editedBufferTransform
+                self.bufferNaturalSize = editedBufferNaturalSize
+                self.currentSegment = 1
+                self.configurePlayer(for: url)
+            }
+        } else {
+            self.mediaURL = originalURL
+            self.report = originalReport
+            if isPhoto {
+                self.displayImage = originalImage
+                self.photoExifOrientation = originalPhotoExifOrientation
+                self.photoTileGrid = originalPhotoTileGrid
+            } else if let url = originalURL {
+                self.bufferTransform = originalBufferTransform
+                self.bufferNaturalSize = originalBufferNaturalSize
+                self.currentSegment = 1
+                self.configurePlayer(for: url)
+            }
+        }
     }
 
     private func loadPage() async {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
+
+        // Clean temp exports from prior reload generation before re-exporting.
+        let previousTemps = ownedTempURLs
+        ownedTempURLs.removeAll()
+        defer {
+            for oldURL in previousTemps where !ownedTempURLs.contains(oldURL) {
+                EsperAlbumService.cleanupTemporaryImportIfOwned(oldURL)
+            }
+        }
 
         // 1. Seed display image immediately from thumbnail cache (0 ms perceived latency).
         if displayImage == nil,
@@ -1622,7 +1811,7 @@ private struct GalleryMediaPage: View {
                     for: asset,
                     targetSize: GalleryMediaHelpers.displayPreviewTargetSize
                 ), !Task.isCancelled {
-                    // Only apply preview if full master decode hasn't already populated a sharper image.
+                    // Only apply preview if full decode hasn't already populated a sharper image.
                     if mediaURL == nil || displayImage == nil {
                         displayImage = preview
                     }
@@ -1640,24 +1829,134 @@ private struct GalleryMediaPage: View {
         }
 
         do {
-            // 3. Resolve local EsperStorage master FIRST to avoid redundant PhotoKit byte copies.
+            let hasEdits = albumService.hasPhotosEdits(for: asset)
+            if hasEdits {
+                let exportedEditedURL = try await albumService.exportEditedRenderBytes(for: asset)
+                guard !Task.isCancelled else {
+                    EsperAlbumService.cleanupTemporaryImportIfOwned(exportedEditedURL)
+                    return
+                }
+                ownedTempURLs.append(exportedEditedURL)
+                self.editedURL = exportedEditedURL
+                self.hasVerifiedOriginal = false
+                self.originalURL = nil
+                self.originalImage = nil
+                self.originalReport = nil
+                self.mediaURL = exportedEditedURL
+
+                if isPhoto {
+                    self.photoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: exportedEditedURL)
+                    self.photoTileGrid = EsperRedactionTileGrid.fromJpeg(at: exportedEditedURL)
+                    if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: exportedEditedURL), !Task.isCancelled {
+                        self.editedImage = decoded
+                        self.displayImage = decoded
+                    }
+                } else {
+                    let geom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: exportedEditedURL)
+                    guard !Task.isCancelled else { return }
+                    self.editedBufferTransform = geom.transform
+                    self.editedBufferNaturalSize = geom.naturalSize
+                    self.bufferTransform = geom.transform
+                    self.bufferNaturalSize = geom.naturalSize
+                    self.configurePlayer(for: exportedEditedURL)
+                }
+
+                publishMetadata()
+
+                let verifiedEditedReport = await EsperCore.verify(
+                    at: exportedEditedURL,
+                    allowTestRoots: allowDevTestRoots,
+                    verifyRedacted: true
+                )
+                guard !Task.isCancelled else { return }
+                self.editedReport = verifiedEditedReport
+                self.report = verifiedEditedReport
+                self.errorMessage = nil
+                publishMetadata()
+
+                // Check untouched original only when edited render is not authentic.
+                if verifiedEditedReport.mediaClassification != .authentic {
+                    if let resolvedOrigURL = try? await GalleryMediaHelpers.resolveExistingAssetURL(
+                        for: asset,
+                        storageManager: storageManager,
+                        albumService: albumService
+                    ) {
+                        guard !Task.isCancelled else {
+                            EsperAlbumService.cleanupTemporaryImportIfOwned(resolvedOrigURL)
+                            return
+                        }
+                        let origReport = await EsperCore.verify(
+                            at: resolvedOrigURL,
+                            allowTestRoots: allowDevTestRoots,
+                            verifyRedacted: true
+                        )
+                        guard !Task.isCancelled else {
+                            EsperAlbumService.cleanupTemporaryImportIfOwned(resolvedOrigURL)
+                            return
+                        }
+                        let versionState = EsperVersionedMediaState(
+                            hasPhotosEdits: true,
+                            editedClassification: verifiedEditedReport.mediaClassification,
+                            originalClassification: origReport.mediaClassification
+                        )
+                        if versionState.hasVerifiedEsperOriginal {
+                            ownedTempURLs.append(resolvedOrigURL)
+                            self.originalURL = resolvedOrigURL
+                            self.originalReport = origReport
+                            if isPhoto {
+                                self.originalPhotoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: resolvedOrigURL)
+                                self.originalPhotoTileGrid = EsperRedactionTileGrid.fromJpeg(at: resolvedOrigURL)
+                                if let decodedOrig = await GalleryMediaHelpers.decodeImageOffMainThread(at: resolvedOrigURL), !Task.isCancelled {
+                                    self.originalImage = decodedOrig
+                                }
+                            } else {
+                                let origGeom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: resolvedOrigURL)
+                                guard !Task.isCancelled else { return }
+                                self.originalBufferTransform = origGeom.transform
+                                self.originalBufferNaturalSize = origGeom.naturalSize
+                            }
+                            self.hasVerifiedOriginal = true
+                            self.applyVersionMode(versionMode)
+                            publishMetadata()
+                        } else {
+                            EsperAlbumService.cleanupTemporaryImportIfOwned(resolvedOrigURL)
+                        }
+                    }
+                }
+                return
+            }
+
+            // 3. Unedited asset: resolve local EsperStorage master FIRST to avoid redundant PhotoKit byte copies.
             let resolvedURL = try await GalleryMediaHelpers.resolveExistingAssetURL(
                 for: asset,
                 storageManager: storageManager,
                 albumService: albumService
             )
             guard !Task.isCancelled else { return }
+            ownedTempURLs.append(resolvedURL)
+            self.editedURL = nil
+            self.editedImage = nil
+            self.editedReport = nil
+            self.hasVerifiedOriginal = false
+            self.originalURL = resolvedURL
             self.mediaURL = resolvedURL
 
             if isPhoto {
-                self.photoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: resolvedURL)
-                self.photoTileGrid = EsperRedactionTileGrid.fromJpeg(at: resolvedURL)
+                let exif = EsperTileOrientationMapper.exifOrientation(of: resolvedURL)
+                let grid = EsperRedactionTileGrid.fromJpeg(at: resolvedURL)
+                self.originalPhotoExifOrientation = exif
+                self.originalPhotoTileGrid = grid
+                self.photoExifOrientation = exif
+                self.photoTileGrid = grid
                 if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: resolvedURL), !Task.isCancelled {
+                    self.originalImage = decoded
                     self.displayImage = decoded
                 }
             } else {
                 let geom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: resolvedURL)
                 guard !Task.isCancelled else { return }
+                self.originalBufferTransform = geom.transform
+                self.originalBufferNaturalSize = geom.naturalSize
                 self.bufferTransform = geom.transform
                 self.bufferNaturalSize = geom.naturalSize
                 self.configurePlayer(for: resolvedURL)
@@ -1671,6 +1970,7 @@ private struct GalleryMediaPage: View {
                 verifyRedacted: true
             )
             guard !Task.isCancelled else { return }
+            self.originalReport = verifiedReport
             self.report = verifiedReport
             self.errorMessage = nil
             publishMetadata()
@@ -1724,6 +2024,10 @@ public struct AssetFullScreenViewer: View {
     public let initialAssetLocalId: String?
     public let initialReport: VerificationReport?
     public let initialDisplayName: String?
+    public let isPhotoHint: Bool?
+    public let hasPhotosEdits: Bool
+    public let verifiedOriginalURL: URL?
+    public let verifiedOriginalReport: VerificationReport?
     public let albumService: EsperAlbumService
     public let storageManager: EsperStorageManager
     public let allowDevTestRoots: Bool
@@ -1736,6 +2040,20 @@ public struct AssetFullScreenViewer: View {
     @State private var resolvedAssetLocalId: String?
     @State private var loadedImage: UIImage?
     @State private var report: VerificationReport?
+    @State private var versionMode: EsperPhotoVersionMode = .edited
+    @State private var editedURL: URL?
+    @State private var editedReport: VerificationReport?
+    @State private var editedImage: UIImage?
+    @State private var originalImage: UIImage?
+    @State private var editedPhotoExifOrientation: UInt32 = 1
+    @State private var editedPhotoTileGrid: EsperRedactionTileGrid = .uniform
+    @State private var originalPhotoExifOrientation: UInt32 = 1
+    @State private var originalPhotoTileGrid: EsperRedactionTileGrid = .uniform
+    @State private var editedBufferTransform: CGAffineTransform = .identity
+    @State private var editedBufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
+    @State private var originalBufferTransform: CGAffineTransform = .identity
+    @State private var originalBufferNaturalSize: CGSize = CGSize(width: 1920, height: 1080)
+    @State private var hasActiveRedactionReplacement: Bool = false
     @State private var player: AVPlayer?
     @State private var timeObserverToken: Any?
     @State private var observedPlayer: AVPlayer?
@@ -1772,6 +2090,10 @@ public struct AssetFullScreenViewer: View {
         initialAssetLocalId: String? = nil,
         initialReport: VerificationReport? = nil,
         initialDisplayName: String? = nil,
+        isPhotoHint: Bool? = nil,
+        hasPhotosEdits: Bool = false,
+        verifiedOriginalURL: URL? = nil,
+        verifiedOriginalReport: VerificationReport? = nil,
         albumService: EsperAlbumService,
         storageManager: EsperStorageManager,
         allowDevTestRoots: Bool,
@@ -1785,6 +2107,10 @@ public struct AssetFullScreenViewer: View {
         self.initialAssetLocalId = initialAssetLocalId
         self.initialReport = initialReport
         self.initialDisplayName = initialDisplayName
+        self.isPhotoHint = isPhotoHint
+        self.hasPhotosEdits = hasPhotosEdits
+        self.verifiedOriginalURL = verifiedOriginalURL
+        self.verifiedOriginalReport = verifiedOriginalReport
         self.albumService = albumService
         self.storageManager = storageManager
         self.allowDevTestRoots = allowDevTestRoots
@@ -1794,10 +2120,31 @@ public struct AssetFullScreenViewer: View {
         self.onDismiss = onDismiss
     }
 
+    private var hasVerifiedOriginal: Bool {
+        guard !hasActiveRedactionReplacement,
+              hasPhotosEdits,
+              verifiedOriginalURL != nil,
+              let origClass = verifiedOriginalReport?.mediaClassification else {
+            return false
+        }
+        let editedClass = (editedReport ?? initialReport)?.mediaClassification ?? .incompatible
+        return EsperVersionedMediaState(
+            hasPhotosEdits: true,
+            editedClassification: editedClass,
+            originalClassification: origClass
+        ).hasVerifiedEsperOriginal
+    }
+
+    private var isViewingEditedFromVerifiedOriginal: Bool {
+        hasVerifiedOriginal && versionMode == .edited
+    }
+
     private var isPhoto: Bool {
-        if let url = mediaURL {
-            let ext = url.pathExtension.lowercased()
-            return ext == "jpg" || ext == "jpeg"
+        if let isPhotoHint {
+            return isPhotoHint
+        }
+        if let url = mediaURL ?? initialURL {
+            return EsperMediaTypeHelper.isPhotoURL(url)
         }
         return asset?.mediaType == .image
     }
@@ -1811,7 +2158,7 @@ public struct AssetFullScreenViewer: View {
     }
 
     private var activeRedactedUiTiles: Set<Int> {
-        guard isPhoto, let summary = summary else { return [] }
+        guard isPhoto, !isViewingEditedFromVerifiedOriginal, let summary = summary else { return [] }
         let bufTiles = summary.redactionMap.flatMap { $0.redactedTiles.map { Int($0) - 1 } }
         return Set(bufTiles.map {
             EsperTileOrientationMapper.bufferToUiIndex(bufIndex: $0, exifOrientation: photoExifOrientation)
@@ -1839,7 +2186,8 @@ public struct AssetFullScreenViewer: View {
     }
 
     private var canRedact: Bool {
-        isPhoto
+        !isViewingEditedFromVerifiedOriginal
+            && isPhoto
             && report?.mediaClassification == .authentic
             && !(report?.isVerifiedRedactedExact ?? false)
     }
@@ -1975,6 +2323,14 @@ public struct AssetFullScreenViewer: View {
                         .padding(.bottom, 10)
                     }
 
+                    if hasVerifiedOriginal {
+                        EsperVersionTogglePill(
+                            mode: $versionMode
+                        )
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    }
+
                     bottomBar
                 }
                 .transition(.opacity)
@@ -1990,6 +2346,7 @@ public struct AssetFullScreenViewer: View {
                     storageManager: storageManager,
                     allowDevTestRoots: allowDevTestRoots,
                     onComplete: { newURL, newAssetId, newReport, _ in
+                        self.hasActiveRedactionReplacement = true
                         self.mediaURL = newURL
                         if let newAssetId = newAssetId {
                             self.resolvedAssetLocalId = newAssetId
@@ -2020,6 +2377,11 @@ public struct AssetFullScreenViewer: View {
         .preferredColorScheme(.dark)
         .task {
             await loadAndVerify()
+        }
+        .onChange(of: versionMode) { _, newMode in
+            guard hasVerifiedOriginal else { return }
+            zoomScale = 1.0
+            applyStandaloneVersionMode(newMode)
         }
         .onReceive(NotificationCenter.default.publisher(for: .esperTMaxQueueUpgraded)) { _ in
             guard let url = mediaURL, FileManager.default.fileExists(atPath: url.path) else { return }
@@ -2052,6 +2414,14 @@ public struct AssetFullScreenViewer: View {
                     mediaURL: url,
                     isDeveloperMode: isDeveloperMode,
                     captureLeaf0s: captureLeaf0s,
+                    isEditedFromVerifiedOriginal: isViewingEditedFromVerifiedOriginal,
+                    onViewEsperOriginal: isViewingEditedFromVerifiedOriginal ? {
+                        showDetailsSheet = false
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            zoomScale = 1.0
+                            versionMode = .original
+                        }
+                    } : nil,
                     onShare: {
                         showDetailsSheet = false
                         prepareAndPresentShare()
@@ -2147,7 +2517,11 @@ public struct AssetFullScreenViewer: View {
                 Spacer(minLength: 8)
 
                 if let report = report {
-                    SealBadgeView(report: report, compact: true) {
+                    SealBadgeView(
+                        report: report,
+                        compact: true,
+                        isEditedFromVerifiedOriginal: isViewingEditedFromVerifiedOriginal
+                    ) {
                         showDetailsSheet = true
                     }
                 }
@@ -2237,7 +2611,7 @@ public struct AssetFullScreenViewer: View {
                     .accessibilityLabel("Redact Photo")
                 }
 
-                if isPhoto, let summary = summary, !summary.redactionMap.isEmpty {
+                if isPhoto, !isViewingEditedFromVerifiedOriginal, let summary = summary, !summary.redactionMap.isEmpty {
                     Button {
                         showRedactionOverlay.toggle()
                     } label: {
@@ -2359,14 +2733,43 @@ public struct AssetFullScreenViewer: View {
     }
 
     private func refreshOrientationMetadata(for url: URL) async {
-        let ext = url.pathExtension.lowercased()
-        if ext == "jpg" || ext == "jpeg" {
+        if EsperMediaTypeHelper.isPhotoURL(url) {
             self.photoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: url)
             self.photoTileGrid = EsperRedactionTileGrid.fromJpeg(at: url)
         } else {
             let geom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: url)
             self.bufferTransform = geom.transform
             self.bufferNaturalSize = geom.naturalSize
+        }
+    }
+
+    private func applyStandaloneVersionMode(_ target: EsperPhotoVersionMode) {
+        if hasVerifiedOriginal && target == .edited {
+            self.mediaURL = editedURL ?? initialURL
+            self.report = editedReport ?? initialReport
+            if isPhoto {
+                self.loadedImage = editedImage
+                self.photoExifOrientation = editedPhotoExifOrientation
+                self.photoTileGrid = editedPhotoTileGrid
+            } else if let url = editedURL ?? initialURL {
+                self.bufferTransform = editedBufferTransform
+                self.bufferNaturalSize = editedBufferNaturalSize
+                self.currentSegment = 1
+                self.configurePlayer(for: url)
+            }
+        } else if let origURL = verifiedOriginalURL {
+            self.mediaURL = origURL
+            self.report = verifiedOriginalReport
+            if isPhoto {
+                self.loadedImage = originalImage
+                self.photoExifOrientation = originalPhotoExifOrientation
+                self.photoTileGrid = originalPhotoTileGrid
+            } else {
+                self.bufferTransform = originalBufferTransform
+                self.bufferNaturalSize = originalBufferNaturalSize
+                self.currentSegment = 1
+                self.configurePlayer(for: origURL)
+            }
         }
     }
 
@@ -2404,6 +2807,65 @@ public struct AssetFullScreenViewer: View {
 
     private func loadAndVerify() async {
         do {
+            if hasPhotosEdits, let initialURL = initialURL {
+                // Keep the edited render intact; never overwrite it with the unedited local master.
+                self.resolvedAssetLocalId = initialAssetLocalId
+                self.editedURL = initialURL
+                self.mediaURL = initialURL
+
+                if isPhoto {
+                    self.editedPhotoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: initialURL)
+                    self.editedPhotoTileGrid = EsperRedactionTileGrid.fromJpeg(at: initialURL)
+                    self.photoExifOrientation = self.editedPhotoExifOrientation
+                    self.photoTileGrid = self.editedPhotoTileGrid
+                    if let decoded = await GalleryMediaHelpers.decodeImageOffMainThread(at: initialURL) {
+                        self.editedImage = decoded
+                        self.loadedImage = decoded
+                    }
+                } else {
+                    let geom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: initialURL)
+                    self.editedBufferTransform = geom.transform
+                    self.editedBufferNaturalSize = geom.naturalSize
+                    self.bufferTransform = geom.transform
+                    self.bufferNaturalSize = geom.naturalSize
+                    self.configurePlayer(for: initialURL)
+                }
+
+                let resolvedEditedReport: VerificationReport
+                if let initialReport = initialReport {
+                    resolvedEditedReport = initialReport
+                } else {
+                    resolvedEditedReport = await EsperCore.verify(
+                        at: initialURL,
+                        allowTestRoots: allowDevTestRoots,
+                        verifyRedacted: true
+                    )
+                }
+                self.editedReport = resolvedEditedReport
+                self.report = resolvedEditedReport
+
+                if let origURL = verifiedOriginalURL,
+                   verifiedOriginalReport?.mediaClassification == .authentic {
+                    if isPhoto {
+                        self.originalPhotoExifOrientation = EsperTileOrientationMapper.exifOrientation(of: origURL)
+                        self.originalPhotoTileGrid = EsperRedactionTileGrid.fromJpeg(at: origURL)
+                        if let decodedOrig = await GalleryMediaHelpers.decodeImageOffMainThread(at: origURL) {
+                            self.originalImage = decodedOrig
+                        }
+                    } else {
+                        let origGeom = await EsperTileOrientationMapper.loadVideoTrackGeometry(at: origURL)
+                        self.originalBufferTransform = origGeom.transform
+                        self.originalBufferNaturalSize = origGeom.naturalSize
+                    }
+                }
+
+                self.versionMode = .edited
+                if self.hasVerifiedOriginal {
+                    self.applyStandaloneVersionMode(.edited)
+                }
+                return
+            }
+
             let resolvedURL: URL
             if let initialURL = initialURL {
                 resolvedURL = storageManager.resolveMasterURL(for: initialURL, assetLocalId: initialAssetLocalId) ?? initialURL

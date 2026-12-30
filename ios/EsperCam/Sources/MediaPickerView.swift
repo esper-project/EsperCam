@@ -4,20 +4,41 @@ import Photos
 import UniformTypeIdentifiers
 import EsperStorage
 
+/// Result emitted by `MediaPickerView` preserving whether Apple Photos has
+/// non-destructive edits on the selected asset.
+public struct PickedEsperMedia: Equatable, Sendable {
+    public let primaryURL: URL
+    public let assetLocalId: String?
+    public let hasPhotosEdits: Bool
+    public let isPhoto: Bool
+
+    public init(
+        primaryURL: URL,
+        assetLocalId: String?,
+        hasPhotosEdits: Bool,
+        isPhoto: Bool
+    ) {
+        self.primaryURL = primaryURL
+        self.assetLocalId = assetLocalId
+        self.hasPhotosEdits = hasPhotosEdits
+        self.isPhoto = isPhoto
+    }
+}
+
 /// UIKit PHPickerViewController wrapper configured for lossless raw Esper media import.
 ///
 /// Preserves custom ISO BMFF `uuid` boxes (MP4/MOV) and JPEG `APP11` JUMBF markers
 /// by retrieving the unmodified original master asset via `PHAssetResourceManager`
-/// (when `assetIdentifier` is available) or requesting concrete type representations
-/// (e.g. `public.jpeg`, `public.mpeg-4`) rather than abstract generic types like `public.image`.
+/// (when unedited and `assetIdentifier` is available), or the rendered edited asset
+/// (`.fullSizePhoto` / `.fullSizeVideo`) when Apple Photos edits are detected.
 public struct MediaPickerView: UIViewControllerRepresentable {
     @Binding public var isPresented: Bool
-    public let onMediaSelected: (URL, String?) -> Void
+    public let onMediaSelected: (PickedEsperMedia) -> Void
     public let onError: (Error) -> Void
 
     public init(
         isPresented: Binding<Bool>,
-        onMediaSelected: @escaping (URL, String?) -> Void,
+        onMediaSelected: @escaping (PickedEsperMedia) -> Void,
         onError: @escaping (Error) -> Void
     ) {
         self._isPresented = isPresented
@@ -51,6 +72,25 @@ public struct MediaPickerView: UIViewControllerRepresentable {
             self.parent = parent
         }
 
+        private static func resourceKind(for resource: PHAssetResource) -> EsperPhotosResourceKind {
+            switch resource.type {
+            case .photo:
+                return .originalPhoto
+            case .video:
+                return .originalVideo
+            case .pairedVideo:
+                return .pairedVideo
+            case .fullSizePhoto:
+                return .fullSizePhoto
+            case .fullSizeVideo:
+                return .fullSizeVideo
+            case .adjustmentData:
+                return .adjustmentData
+            default:
+                return .other
+            }
+        }
+
         public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
             DispatchQueue.main.async {
                 self.parent.isPresented = false
@@ -59,25 +99,99 @@ public struct MediaPickerView: UIViewControllerRepresentable {
             guard let result = results.first else { return }
             let assetId = result.assetIdentifier
 
-            // 1. If assetIdentifier is available, fetch the raw untouched master asset from Photos
-            // via PHAssetResourceManager (avoids NSItemProvider transcoding that strips APP11 / UUID boxes)
+            // 1. If assetIdentifier is available, inspect PHAssetResource entries for Apple Photos edits.
             if let assetIdentifier = assetId {
                 let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
                 if let asset = fetchResult.firstObject {
+                    let isPhoto = (asset.mediaType == .image)
                     let resources = PHAssetResource.assetResources(for: asset)
-                    let targetResource = resources.first(where: { $0.type == .photo })
-                        ?? resources.first(where: { $0.type == .video })
-                        ?? resources.first(where: { $0.type == .pairedVideo })
-                        ?? resources.first
+                    let selection = EsperPhotosEditResolver.resolve(
+                        resources: resources.map(Self.resourceKind(for:)),
+                        isPhoto: isPhoto
+                    )
+
+                    if selection.hasPhotosEdits {
+                        if let editedIdx = selection.editedResourceIndex, resources.indices.contains(editedIdx) {
+                            let resource = resources[editedIdx]
+                            guard let tempDir = try? EsperAlbumService.prepareProtectedImportDirectory() else {
+                                self.streamViaItemProvider(
+                                    result.itemProvider,
+                                    assetIdentifier: assetIdentifier,
+                                    hasPhotosEdits: true,
+                                    isPhotoHint: isPhoto
+                                )
+                                return
+                            }
+                            let origExt = (resource.originalFilename as NSString).pathExtension.lowercased()
+                            let ext = origExt.isEmpty ? (isPhoto ? "jpg" : "mp4") : origExt
+                            let localDestination = tempDir.appendingPathComponent("edited_\(UUID().uuidString).\(ext)")
+                            let options = PHAssetResourceRequestOptions()
+                            options.isNetworkAccessAllowed = true
+
+                            PHAssetResourceManager.default().writeData(
+                                for: resource,
+                                toFile: localDestination,
+                                options: options
+                            ) { [weak self] error in
+                                guard let self else { return }
+                                if error == nil && FileManager.default.fileExists(atPath: localDestination.path) {
+                                    EsperStorageManager.applySensitiveStorageAttributes(to: localDestination)
+                                    let picked = PickedEsperMedia(
+                                        primaryURL: localDestination,
+                                        assetLocalId: assetIdentifier,
+                                        hasPhotosEdits: true,
+                                        isPhoto: isPhoto
+                                    )
+                                    DispatchQueue.main.async {
+                                        self.parent.onMediaSelected(picked)
+                                    }
+                                } else {
+                                    self.streamViaItemProvider(
+                                        result.itemProvider,
+                                        assetIdentifier: assetIdentifier,
+                                        hasPhotosEdits: true,
+                                        isPhotoHint: isPhoto
+                                    )
+                                }
+                            }
+                            return
+                        }
+
+                        // `.adjustmentData` present without `.fullSizePhoto`/`.fullSizeVideo`:
+                        // stream `.current` rendered representation from NSItemProvider.
+                        streamViaItemProvider(
+                            result.itemProvider,
+                            assetIdentifier: assetIdentifier,
+                            hasPhotosEdits: true,
+                            isPhotoHint: isPhoto
+                        )
+                        return
+                    }
+
+                    // Unedited: fetch raw untouched master via PHAssetResourceManager to preserve APP11/uuid boxes.
+                    let targetResource: PHAssetResource?
+                    if let origIdx = selection.originalResourceIndex, resources.indices.contains(origIdx) {
+                        targetResource = resources[origIdx]
+                    } else {
+                        targetResource = resources.first(where: { $0.type == .photo })
+                            ?? resources.first(where: { $0.type == .video })
+                            ?? resources.first(where: { $0.type == .pairedVideo })
+                            ?? resources.first
+                    }
 
                     if let resource = targetResource {
                         guard let tempDir = try? EsperAlbumService.prepareProtectedImportDirectory() else {
-                            self.streamViaItemProvider(result.itemProvider, assetIdentifier: assetIdentifier)
+                            self.streamViaItemProvider(
+                                result.itemProvider,
+                                assetIdentifier: assetIdentifier,
+                                hasPhotosEdits: false,
+                                isPhotoHint: isPhoto
+                            )
                             return
                         }
 
                         let origExt = (resource.originalFilename as NSString).pathExtension.lowercased()
-                        let ext = origExt.isEmpty ? (resource.type == .photo ? "jpg" : "mp4") : origExt
+                        let ext = origExt.isEmpty ? (isPhoto ? "jpg" : "mp4") : origExt
                         let localDestination = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
 
                         if FileManager.default.fileExists(atPath: localDestination.path) {
@@ -95,12 +209,23 @@ public struct MediaPickerView: UIViewControllerRepresentable {
                             guard let self = self else { return }
                             if error == nil && FileManager.default.fileExists(atPath: localDestination.path) {
                                 EsperStorageManager.applySensitiveStorageAttributes(to: localDestination)
+                                let picked = PickedEsperMedia(
+                                    primaryURL: localDestination,
+                                    assetLocalId: assetIdentifier,
+                                    hasPhotosEdits: false,
+                                    isPhoto: isPhoto
+                                )
                                 DispatchQueue.main.async {
-                                    self.parent.onMediaSelected(localDestination, assetIdentifier)
+                                    self.parent.onMediaSelected(picked)
                                 }
                             } else {
                                 // Fall back to NSItemProvider streaming if PHAssetResourceManager failed
-                                self.streamViaItemProvider(result.itemProvider, assetIdentifier: assetIdentifier)
+                                self.streamViaItemProvider(
+                                    result.itemProvider,
+                                    assetIdentifier: assetIdentifier,
+                                    hasPhotosEdits: false,
+                                    isPhotoHint: isPhoto
+                                )
                             }
                         }
                         return
@@ -109,15 +234,29 @@ public struct MediaPickerView: UIViewControllerRepresentable {
             }
 
             // 2. Fallback: stream file representation via NSItemProvider with specific concrete UTTypes
-            streamViaItemProvider(result.itemProvider, assetIdentifier: assetId)
+            streamViaItemProvider(
+                result.itemProvider,
+                assetIdentifier: assetId,
+                hasPhotosEdits: false,
+                isPhotoHint: nil
+            )
         }
 
-        private func streamViaItemProvider(_ itemProvider: NSItemProvider, assetIdentifier: String?) {
+        private func streamViaItemProvider(
+            _ itemProvider: NSItemProvider,
+            assetIdentifier: String?,
+            hasPhotosEdits: Bool,
+            isPhotoHint: Bool?
+        ) {
             // ESSENTIAL: Select specific concrete UTTypes instead of abstract 'public.image'
             // or 'public.movie' to prevent iOS from transcoding and stripping custom APP11/UUID boxes.
             let typeIdentifier: String
             if itemProvider.hasItemConformingToTypeIdentifier(UTType.jpeg.identifier) {
                 typeIdentifier = UTType.jpeg.identifier
+            } else if itemProvider.hasItemConformingToTypeIdentifier(UTType.heic.identifier) {
+                typeIdentifier = UTType.heic.identifier
+            } else if itemProvider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
+                typeIdentifier = UTType.png.identifier
             } else if itemProvider.hasItemConformingToTypeIdentifier(UTType.mpeg4Movie.identifier) {
                 typeIdentifier = UTType.mpeg4Movie.identifier
             } else if itemProvider.hasItemConformingToTypeIdentifier(UTType.quickTimeMovie.identifier) {
@@ -162,9 +301,9 @@ public struct MediaPickerView: UIViewControllerRepresentable {
 
                     let ext: String
                     if !temporaryURL.pathExtension.isEmpty {
-                        ext = temporaryURL.pathExtension
-                    } else if typeIdentifier == UTType.jpeg.identifier {
-                        ext = "jpg"
+                        ext = temporaryURL.pathExtension.lowercased()
+                    } else if let preferred = UTType(typeIdentifier)?.preferredFilenameExtension {
+                        ext = preferred.lowercased()
                     } else if typeIdentifier == UTType.mpeg4Movie.identifier
                         || typeIdentifier == UTType.movie.identifier
                         || typeIdentifier == UTType.video.identifier {
@@ -173,18 +312,26 @@ public struct MediaPickerView: UIViewControllerRepresentable {
                         ext = "jpg"
                     }
 
-                    let localDestination = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+                    let prefix = hasPhotosEdits ? "edited_" : ""
+                    let localDestination = tempDir.appendingPathComponent("\(prefix)\(UUID().uuidString).\(ext)")
 
                     if FileManager.default.fileExists(atPath: localDestination.path) {
-                        try FileManager.default.removeItem(at: localDestination)
+                        try? FileManager.default.removeItem(at: localDestination)
                     }
 
                     // APFS copy-on-write clone: near zero-RAM overhead, fast clone
                     try FileManager.default.copyItem(at: temporaryURL, to: localDestination)
                     EsperStorageManager.applySensitiveStorageAttributes(to: localDestination)
 
+                    let resolvedIsPhoto = isPhotoHint ?? EsperMediaTypeHelper.isPhotoURL(localDestination)
+                    let picked = PickedEsperMedia(
+                        primaryURL: localDestination,
+                        assetLocalId: assetIdentifier,
+                        hasPhotosEdits: hasPhotosEdits,
+                        isPhoto: resolvedIsPhoto
+                    )
                     DispatchQueue.main.async {
-                        self.parent.onMediaSelected(localDestination, assetIdentifier)
+                        self.parent.onMediaSelected(picked)
                     }
                 } catch {
                     DispatchQueue.main.async {
