@@ -1170,41 +1170,6 @@ main section[id] {
   white-space: nowrap;
 }
 
-/* Calm, Monochrome Verifier Instrument Panel (Zero Colored Borders or Tinted Fills) */
-.exhibit-report {
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  transition: border-color 0.25s ease;
-}
-
-.report-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 22px;
-  border-bottom: 1px solid var(--border);
-}
-
-.report-label {
-  font-family: var(--font-mono);
-  font-size: 0.71rem;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-tertiary);
-}
-
-.report-meta {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
 .timing-readout {
   font-family: var(--font-mono);
   font-size: 0.72rem;
@@ -1213,156 +1178,7 @@ main section[id] {
   white-space: nowrap;
 }
 
-.json-toggle-btn {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  font-weight: 600;
-  color: var(--text-tertiary);
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 2px 8px;
-  cursor: pointer;
-  transition: color 0.14s ease, border-color 0.14s ease;
-}
-
-.json-toggle-btn:hover,
-.json-toggle-btn[aria-expanded="true"] {
-  color: var(--text);
-  border-color: var(--border-strong);
-}
-
-.json-panel {
-  border-bottom: 1px solid var(--border);
-  background: #050507;
-  padding: 12px 22px;
-}
-
-.json-panel pre {
-  margin: 0;
-  max-height: 190px;
-  overflow: auto;
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  line-height: 1.45;
-  color: #d4d4d8;
-}
-
-.verdict-bar {
-  padding: 20px 22px;
-  border-bottom: 1px solid var(--border);
-}
-
-.verdict-heading-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.verdict-title {
-  font-size: 1.08rem;
-  font-weight: 660;
-  letter-spacing: -0.015em;
-  color: var(--text);
-  line-height: 1.25;
-}
-
-.verdict-code {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 0.69rem;
-  font-weight: 650;
-  letter-spacing: 0.08em;
-  color: var(--text-tertiary);
-}
-
-/* Verdict state: colour the headline and its code, nothing else */
-.verdict-bar.verified .verdict-title,
-.verdict-bar.verified .verdict-code {
-  color: var(--ok-text);
-}
-
-.verdict-bar.warning .verdict-title,
-.verdict-bar.warning .verdict-code {
-  color: var(--warn-text);
-}
-
-.verdict-bar.tampered .verdict-title,
-.verdict-bar.tampered .verdict-code {
-  color: var(--fail-text);
-}
-
-.verdict-desc {
-  margin: 7px 0 0;
-  font-size: 0.87rem;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-/* Clean Two-Column Instrument Ledger Rows */
-.checks-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.check-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 13px 22px;
-  border-bottom: 1px solid var(--border);
-}
-
-.exhibit-report > .checks-list:last-child .check-row:last-child {
-  border-bottom: none;
-}
-
-.check-name {
-  font-size: 0.81rem;
-  color: var(--text-tertiary);
-  flex-shrink: 0;
-}
-
-.check-val-wrap {
-  min-width: 0;
-  text-align: right;
-}
-
-.check-val {
-  font-size: 0.85rem;
-  font-weight: 540;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-/* Row values: quieter weight than the verdict so hierarchy holds */
-.check-row.ok .check-val {
-  color: var(--ok-text);
-}
-
-.check-row.warn .check-val {
-  color: var(--warn-text);
-}
-
-.check-row.fail .check-val {
-  color: var(--fail-text);
-}
-
-.check-row.muted .check-val {
-  color: var(--text-tertiary);
-  font-weight: 460;
-}
-
-.report-note {
-  margin: auto 0 0;
-  padding: 14px 22px;
-  font-size: 0.78rem;
-  color: var(--text-tertiary);
-  line-height: 1.48;
-}
-
-/* Round-Trip Tamper & Verification Lab (Open Hairline Band, No Heavy Outer Card) */
+/* Offline Verifier & Tamper Challenge */
 .verify-own-section {
   padding: 84px 0;
   border-top: 1px solid var(--border);
@@ -2025,32 +1841,6 @@ main section[id] {
   color: #d4d4d8;
 }
 
-.json-drawer summary {
-  cursor: pointer;
-  font-size: 0.78rem;
-  font-weight: 560;
-  color: var(--text-tertiary);
-  user-select: none;
-}
-
-.json-drawer summary:hover {
-  color: var(--text);
-}
-
-.json-drawer pre {
-  margin: 8px 0 0;
-  max-height: 180px;
-  overflow: auto;
-  padding: 12px;
-  border-radius: var(--radius-sm);
-  background: #050507;
-  border: 1px solid var(--border);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  line-height: 1.45;
-  color: #d4d4d8;
-}
-
 /* Where It Matters — Clean Documentary Photography & Specimen File Ledger */
 .usecases-section {
   padding: 88px 0;
@@ -2474,14 +2264,6 @@ main section[id] {
 
   .exhibit-band {
     padding: 40px 0 44px;
-  }
-
-  .report-topbar,
-  .verdict-bar,
-  .check-row,
-  .report-note {
-    padding-left: 16px;
-    padding-right: 16px;
   }
 
   .sheet-item {
