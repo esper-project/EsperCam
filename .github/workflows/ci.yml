@@ -146,7 +146,9 @@ jobs:
   ios-xcframework-swift:
     name: iOS XCFramework & Swift Tests
     needs: changes
-    if: needs.changes.outputs.ios == 'true'
+    # PRs and manual dispatches still gate on macos-26 (and testflight.yml builds Release).
+    # Skip duplicate post-merge push runs on main to avoid congesting GitHub Free's macos-26 pool.
+    if: needs.changes.outputs.ios == 'true' && github.event_name != 'push'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

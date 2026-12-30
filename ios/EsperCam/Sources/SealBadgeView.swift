@@ -1,5 +1,7 @@
 import SwiftUI
+import UIKit
 import EsperCore
+import EsperStorage
 
 /// Parsed segment redaction metadata extracted from `VerificationReport.reportJson`.
 public struct EsperRedactedSegmentInfo: Identifiable, Equatable {
@@ -315,15 +317,26 @@ public struct EsperVerificationSummary {
 public struct SealBadgeView: View {
     public let report: VerificationReport
     public let compact: Bool
+    public let isEditedFromVerifiedOriginal: Bool
     public let onTap: () -> Void
 
     private var summary: EsperVerificationSummary {
         EsperVerificationSummary(report: report)
     }
 
-    public init(report: VerificationReport, compact: Bool = false, onTap: @escaping () -> Void) {
+    private var showEditedFromVerifiedWarning: Bool {
+        isEditedFromVerifiedOriginal && report.mediaClassification != .authentic
+    }
+
+    public init(
+        report: VerificationReport,
+        compact: Bool = false,
+        isEditedFromVerifiedOriginal: Bool = false,
+        onTap: @escaping () -> Void
+    ) {
         self.report = report
         self.compact = compact
+        self.isEditedFromVerifiedOriginal = isEditedFromVerifiedOriginal
         self.onTap = onTap
     }
 
@@ -344,7 +357,11 @@ public struct SealBadgeView: View {
                         if let compactSubtitle = compactSubtitle {
                             Text(compactSubtitle)
                                 .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(summary.isTestRoot ? .orange.opacity(0.95) : .white.opacity(0.75))
+                                .foregroundColor(
+                                    showEditedFromVerifiedWarning
+                                        ? .red.opacity(0.95)
+                                        : (summary.isTestRoot ? .orange.opacity(0.95) : .white.opacity(0.75))
+                                )
                                 .lineLimit(1)
                         }
                     }
@@ -367,12 +384,16 @@ public struct SealBadgeView: View {
                         .foregroundColor(badgeColor)
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(summary.primaryLabel)
+                        Text(showEditedFromVerifiedWarning ? "Edited After Capture" : summary.primaryLabel)
                             .font(.caption.weight(.semibold))
                             .foregroundColor(.white)
                             .lineLimit(1)
 
-                        if summary.isRedacted && summary.isTestRoot && summary.sealState != .unverified {
+                        if showEditedFromVerifiedWarning {
+                            Text("Edited in Photos • Tap for details")
+                                .font(.caption2)
+                                .foregroundColor(.red.opacity(0.95))
+                        } else if summary.isRedacted && summary.isTestRoot && summary.sealState != .unverified {
                             Text("Redacted • \(summary.trustRootBadgeLabel)")
                                 .font(.caption2)
                                 .foregroundColor(.orange.opacity(0.95))
@@ -408,6 +429,9 @@ public struct SealBadgeView: View {
     }
 
     private var compactLabel: String {
+        if showEditedFromVerifiedWarning {
+            return "Altered"
+        }
         switch report.mediaClassification {
         case .authentic:
             if report.isVerifiedIncomplete {
@@ -429,6 +453,9 @@ public struct SealBadgeView: View {
     }
 
     private var compactSubtitle: String? {
+        if showEditedFromVerifiedWarning {
+            return "Edited in Photos"
+        }
         guard summary.sealState != .unverified else { return nil }
         if summary.isRedacted && summary.isTestRoot {
             return "Redacted • Dev"
@@ -443,6 +470,9 @@ public struct SealBadgeView: View {
     }
 
     private var iconName: String {
+        if showEditedFromVerifiedWarning {
+            return "xmark.seal.fill"
+        }
         switch summary.sealState {
         case .verified:
             return summary.isRedacted ? "checkmark.shield.fill" : "checkmark.seal.fill"
@@ -454,6 +484,9 @@ public struct SealBadgeView: View {
     }
 
     private var badgeColor: Color {
+        if showEditedFromVerifiedWarning {
+            return .red
+        }
         switch summary.sealState {
         case .verified:
             return .green
@@ -462,5 +495,90 @@ public struct SealBadgeView: View {
         case .unverified:
             return .red
         }
+    }
+}
+
+/// Frosted 2-segment toggle pill allowing instant A/B cycling between an Apple Photos
+/// edited render and its untouched verified Esper original.
+public struct EsperVersionTogglePill: View {
+    @Binding public var mode: EsperPhotoVersionMode
+    public var onToggle: ((EsperPhotoVersionMode) -> Void)?
+
+    public init(
+        mode: Binding<EsperPhotoVersionMode>,
+        onToggle: ((EsperPhotoVersionMode) -> Void)? = nil
+    ) {
+        self._mode = mode
+        self.onToggle = onToggle
+    }
+
+    public var body: some View {
+        HStack(spacing: 3) {
+            segmentButton(
+                target: .edited,
+                title: "Edited",
+                icon: "xmark.seal.fill",
+                activeTint: .red,
+                accessibilityLabel: "View Edited Version"
+            )
+            segmentButton(
+                target: .original,
+                title: "Esper Original",
+                icon: "checkmark.seal.fill",
+                activeTint: .green,
+                accessibilityLabel: "View Esper Original"
+            )
+        }
+        .padding(3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+    }
+
+    private func segmentButton(
+        target: EsperPhotoVersionMode,
+        title: String,
+        icon: String,
+        activeTint: Color,
+        accessibilityLabel: String
+    ) -> some View {
+        let isSelected = (mode == target)
+        return Button {
+            guard mode != target else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(.easeInOut(duration: 0.16)) {
+                mode = target
+            }
+            onToggle?(target)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(isSelected ? activeTint : .white.opacity(0.55))
+                Text(title)
+                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                    .foregroundColor(isSelected ? .white : .white.opacity(0.68))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(activeTint.opacity(0.24))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(activeTint.opacity(0.55), lineWidth: 1)
+                        )
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 }

@@ -5,6 +5,40 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      rust-patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+    # Hold back coordinated major / 0.x breaking migrations so Dependabot PRs stay green.
+    # Upgrade RustCrypto + rand_core together once rsa/ml-dsa align on the same generation,
+    # and upgrade uniffi in its own PR with regenerated Swift bindings.
+    ignore:
+      - dependency-name: "sha2"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "hmac"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "ed25519-dalek"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "p256"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "p384"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "signature"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "const-oid"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "der"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "spki"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "x509-cert"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "rand_core"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "uniffi"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
